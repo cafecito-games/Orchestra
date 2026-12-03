@@ -148,7 +148,7 @@ func (service *Service) WaitForActivity(
 		}
 
 		if rawEventCursor != "" {
-			decodedSequence, decodeErr := decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
+			decodedSequence, decodeErr := service.decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -227,7 +227,7 @@ func (service *Service) WaitForActivity(
 
 				stream := state.EventStreams[threadID]
 				if eventBaselineSequence < stream.Floor {
-					nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
+					nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
 					if cursorErr != nil {
 						return cursorErr
 					}
@@ -291,7 +291,7 @@ func (service *Service) WaitForActivity(
 					lastScanned = stream.Head
 				}
 
-				nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
+				nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -482,8 +482,8 @@ func eventCursorAuthority(caller CallerIdentity) protocol.EventCursorAuthority {
 	}
 }
 
-func encodeThreadEventCursor(threadID string, caller CallerIdentity, readerKey string, sequence int64) (string, error) {
-	return protocol.EncodeScopedEventCursor(threadID, readerKey, eventCursorAuthority(caller), sequence)
+func (service *Service) encodeThreadEventCursor(threadID string, caller CallerIdentity, readerKey string, sequence int64) (string, error) {
+	return protocol.EncodeAuthenticatedEventCursor(threadID, readerKey, eventCursorAuthority(caller), sequence, service.cursorSigningKey)
 }
 
 func payloadHasAuthority(payload protocol.EventCursorPayload) bool {
@@ -496,25 +496,37 @@ func payloadAuthorityMatchesCaller(payload protocol.EventCursorPayload, caller C
 		payload.GrantID == caller.GrantID
 }
 
-func decodeThreadEventCursor(
+func (service *Service) decodeThreadEventCursor(
 	state *store.State,
 	caller CallerIdentity,
 	threadID string,
 	rawCursor string,
 	readerKey string,
 ) (int64, error) {
-	payload, err := protocol.DecodeEventCursorPayload(rawCursor, threadID)
+	payload, authenticated, err := protocol.DecodeAuthenticatedEventCursorPayload(rawCursor, threadID, service.cursorSigningKey)
 	if err != nil {
 		return 0, invalidRequest(err.Error())
 	}
 
-	if payloadHasAuthority(payload) && !payloadAuthorityMatchesCaller(payload, caller) {
+	if authenticated {
+		if !payloadAuthorityMatchesCaller(payload, caller) {
+			return 0, invalidRequest("event cursor belongs to another caller")
+		}
+		if payload.ReaderKey == readerKey {
+			return payload.Sequence, nil
+		}
+		if state != nil && canResumeCoordinatorEventCursor(state, caller, threadID, payload) {
+			return payload.Sequence, nil
+		}
+		return 0, invalidRequest("event cursor belongs to another caller")
+	}
+
+	// Legacy unsigned tev1 cursors never carry authority claims and cannot be
+	// handed off across sessions; accept only exact same-readerKey continuity.
+	if payloadHasAuthority(payload) {
 		return 0, invalidRequest("event cursor belongs to another caller")
 	}
 	if payload.ReaderKey == readerKey {
-		return payload.Sequence, nil
-	}
-	if canResumeCoordinatorEventCursor(state, caller, threadID, payload) {
 		return payload.Sequence, nil
 	}
 	return 0, invalidRequest("event cursor belongs to another caller")
@@ -542,20 +554,5 @@ func canResumeCoordinatorEventCursor(
 		return false
 	}
 
-	if payloadHasAuthority(payload) {
-		return payloadAuthorityMatchesCaller(payload, caller)
-	}
-
-	if caller.GrantID != "" || caller.Scope != nil || caller.PrincipalKind != "" || caller.PrincipalID != "" {
-		return false
-	}
-	for _, candidate := range state.Attachments {
-		if candidate.ThreadID != threadID || candidate.ClientID != cursorClientID {
-			continue
-		}
-		if candidate.GrantID != "" || candidate.PrincipalKind != "" || candidate.PrincipalID != "" {
-			return false
-		}
-	}
-	return true
+	return payloadAuthorityMatchesCaller(payload, caller)
 }

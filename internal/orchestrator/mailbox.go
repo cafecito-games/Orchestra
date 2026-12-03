@@ -216,7 +216,7 @@ func (service *Service) GetThreadEvents(
 	err := service.store.Read(func(state *store.State) error {
 		var cursorSequence int64
 		if input.Cursor != "" {
-			decoded, decodeErr := decodeThreadEventCursor(state, caller, input.ThreadID, input.Cursor, readerKey)
+			decoded, decodeErr := service.decodeThreadEventCursor(state, caller, input.ThreadID, input.Cursor, readerKey)
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -230,7 +230,7 @@ func (service *Service) GetThreadEvents(
 		response.HeadSequence = stream.Head
 
 		if cursorSequence < stream.Floor {
-			nextCursor, cursorErr := encodeThreadEventCursor(input.ThreadID, caller, readerKey, stream.Floor)
+			nextCursor, cursorErr := service.encodeThreadEventCursor(input.ThreadID, caller, readerKey, stream.Floor)
 			if cursorErr != nil {
 				return cursorErr
 			}
@@ -265,7 +265,7 @@ func (service *Service) GetThreadEvents(
 			lastScannedSequence = stream.Head
 		}
 
-		nextCursor, cursorErr := encodeThreadEventCursor(input.ThreadID, caller, readerKey, lastScannedSequence)
+		nextCursor, cursorErr := service.encodeThreadEventCursor(input.ThreadID, caller, readerKey, lastScannedSequence)
 		if cursorErr != nil {
 			return cursorErr
 		}
@@ -327,12 +327,12 @@ func (service *Service) WaitForTaskEvents(
 		limit = protocol.MaximumEventsPerWait
 	}
 
-	readerKey := caller.SourceKey()
+	readerKey := eventCursorReaderKey(caller, "run:default")
 	var cursorSequence int64
 	if input.Cursor != "" {
-		decoded, err := protocol.DecodeEventCursor(input.Cursor, caller.ThreadID, readerKey)
+		decoded, err := service.decodeThreadEventCursor(nil, caller, caller.ThreadID, input.Cursor, readerKey)
 		if err != nil {
-			return ThreadEventsResponse{}, invalidRequest(err.Error())
+			return ThreadEventsResponse{}, err
 		}
 		cursorSequence = decoded
 	}
@@ -348,7 +348,7 @@ func (service *Service) WaitForTaskEvents(
 			result.HeadSequence = stream.Head
 
 			if cursorSequence < stream.Floor {
-				nextCursor, cursorErr := encodeThreadEventCursor(caller.ThreadID, caller, readerKey, stream.Floor)
+				nextCursor, cursorErr := service.encodeThreadEventCursor(caller.ThreadID, caller, readerKey, stream.Floor)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -401,7 +401,7 @@ func (service *Service) WaitForTaskEvents(
 				lastScanned = stream.Head
 			}
 
-			nextCursor, cursorErr := encodeThreadEventCursor(caller.ThreadID, caller, readerKey, lastScanned)
+			nextCursor, cursorErr := service.encodeThreadEventCursor(caller.ThreadID, caller, readerKey, lastScanned)
 			if cursorErr != nil {
 				return cursorErr
 			}

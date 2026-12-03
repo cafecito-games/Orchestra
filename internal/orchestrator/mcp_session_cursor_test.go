@@ -3,6 +3,9 @@ package orchestrator
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -396,7 +399,7 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 
 	service, err := NewService(ServiceOptions{
 		Store:             openedStore,
-		MCPSessionTimeout: 100 * time.Millisecond,
+		MCPSessionTimeout: 500 * time.Millisecond,
 	})
 	require.NoError(t, err)
 	defer service.Close()
@@ -459,7 +462,7 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 	savedCursor := firstWait.EventCursor
 
 	// 2. Let session S1 expire while new events commit to the thread.
-	time.Sleep(170 * time.Millisecond)
+	time.Sleep(650 * time.Millisecond)
 
 	postTwo, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       threadID,
@@ -682,9 +685,9 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	aliceCursorAlpha, err := encodeThreadEventCursor(threadAlpha.ID, aliceSessionOne, aliceSessionOne.SourceKey(), 0)
+	aliceCursorAlpha, err := service.encodeThreadEventCursor(threadAlpha.ID, aliceSessionOne, aliceSessionOne.SourceKey(), 0)
 	require.NoError(t, err)
-	aliceCursorBeta, err := encodeThreadEventCursor(threadBeta.ID, aliceSessionOne, aliceSessionOne.SourceKey(), 0)
+	aliceCursorBeta, err := service.encodeThreadEventCursor(threadBeta.ID, aliceSessionOne, aliceSessionOne.SourceKey(), 0)
 	require.NoError(t, err)
 
 	nowText := service.nowUTC()
@@ -746,7 +749,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		ThreadID:   threadAlpha.ID,
 		InstanceID: "inst-alpha-2",
 	}
-	runOneCursor, err := protocol.EncodeEventCursor(threadAlpha.ID, workerRunOne.SourceKey(), 0)
+	runOneCursor, err := service.encodeThreadEventCursor(threadAlpha.ID, workerRunOne, workerRunOne.SourceKey(), 0)
 	require.NoError(t, err)
 
 	t.Run("worker run cannot use coordinator cursor or another worker run cursor", func(t *testing.T) {
@@ -946,8 +949,9 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		require.NoError(t, alphaWaitErr)
 		require.NotEmpty(t, alphaWait.EventCursor)
 
-		decodedPayload, decodeErr := protocol.DecodeEventCursorPayload(alphaWait.EventCursor, threadAlpha.ID)
+		decodedPayload, authenticated, decodeErr := protocol.DecodeAuthenticatedEventCursorPayload(alphaWait.EventCursor, threadAlpha.ID, service.cursorSigningKey)
 		require.NoError(t, decodeErr)
+		assert.True(t, authenticated)
 		assert.Equal(t, "orchestrator-client:alpha:", decodedPayload.ReaderKey)
 
 		// Unattached beta: session must be rejected when passing alpha:'s cursor.
@@ -1169,7 +1173,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		narrowedService, serviceErr := NewService(ServiceOptions{
 			Store:             narrowedStore,
 			Token:             masterSecret,
-			MCPSessionTimeout: 100 * time.Millisecond,
+			MCPSessionTimeout: 500 * time.Millisecond,
 		})
 		require.NoError(t, serviceErr)
 		defer narrowedService.Close()
@@ -1250,7 +1254,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		savedCursor := attachOnePayload.EventCursor
 
 		// Expire session 1 while a new room message is posted.
-		time.Sleep(170 * time.Millisecond)
+		time.Sleep(650 * time.Millisecond)
 		postedAfterExpiry, postErr := narrowedService.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 			ThreadID:       narrowedThread.ID,
 			IdempotencyKey: "narrowed-post-1",
@@ -1643,4 +1647,151 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		)
 		require.Equal(t, http.StatusForbidden, differentGrantResult.StatusCode, string(differentGrantResult.Body))
 	})
+
+	t.Run("forged cursor with mutated grantId and recomputed unkeyed SHA-256 is rejected", func(t *testing.T) {
+		grantScope := &protocol.AccessGrantScope{
+			ThreadIDs:    []string{threadAlpha.ID},
+			RoomChannels: []string{"main"},
+			Operations:   []string{protocol.AccessOpRead},
+		}
+		grantACaller := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      "sess-forge-a",
+			SessionID:     "sess-forge-a",
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-forge-a",
+			Scope:         grantScope,
+		}
+		grantBCaller := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      "sess-forge-b",
+			SessionID:     "sess-forge-b",
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-forge-b",
+			Scope:         grantScope,
+		}
+
+		_, grantACursor, attachAErr := service.AttachThread(grantACaller, AttachThreadInput{ThreadID: threadAlpha.ID})
+		require.NoError(t, attachAErr)
+		require.True(t, strings.HasPrefix(grantACursor, "tev2."))
+
+		// Decode Grant A's cursor payload and forge GrantID = grant-forge-b.
+		originalPayload, authenticated, decodeErr := protocol.DecodeAuthenticatedEventCursorPayload(grantACursor, threadAlpha.ID, service.cursorSigningKey)
+		require.NoError(t, decodeErr)
+		require.True(t, authenticated)
+
+		// 1. Forged tev1 cursor carrying mutated GrantID with recomputed unkeyed SHA-256.
+		forgedTev1Cursor, forgeErr := protocol.EncodeScopedEventCursor(
+			originalPayload.ThreadID,
+			originalPayload.ReaderKey,
+			protocol.EventCursorAuthority{
+				PrincipalKind: grantBCaller.PrincipalKind,
+				PrincipalID:   grantBCaller.PrincipalID,
+				GrantID:       grantBCaller.GrantID,
+			},
+			originalPayload.Sequence,
+		)
+		require.NoError(t, forgeErr)
+
+		// 2. Forged tev2 cursor carrying mutated GrantID with unkeyed SHA-256 tag (no server HMAC key).
+		mutatedPayload := originalPayload
+		mutatedPayload.GrantID = grantBCaller.GrantID
+		mutatedBytes, marshalErr := json.Marshal(mutatedPayload)
+		require.NoError(t, marshalErr)
+		mutatedBase64 := base64.RawURLEncoding.EncodeToString(mutatedBytes)
+		unkeyedSum := sha256.Sum256([]byte("tev2." + mutatedBase64))
+		forgedTev2Cursor := "tev2." + mutatedBase64 + "." + hex.EncodeToString(unkeyedSum[:16])
+
+		// 3. Forged unsigned tev1 cursor without authority claims carrying Grant A's ReaderKey.
+		forgedLegacyCursor, legacyErr := protocol.EncodeEventCursor(originalPayload.ThreadID, originalPayload.ReaderKey, originalPayload.Sequence)
+		require.NoError(t, legacyErr)
+
+		// Grant B attaches and attempts to resume using each forged cursor.
+		_, _, attachBErr := service.AttachThread(grantBCaller, AttachThreadInput{ThreadID: threadAlpha.ID})
+		require.NoError(t, attachBErr)
+
+		for _, forgedCase := range []struct {
+			name   string
+			cursor string
+		}{
+			{name: "forged tev1 with mutated grantId", cursor: forgedTev1Cursor},
+			{name: "forged tev2 with invalid HMAC", cursor: forgedTev2Cursor},
+			{name: "forged legacy tev1 cross-reader", cursor: forgedLegacyCursor},
+		} {
+			t.Run(forgedCase.name, func(t *testing.T) {
+				_, waitErr := service.WaitForActivity(t.Context(), grantBCaller, WaitForActivityInput{
+					ThreadID:            threadAlpha.ID,
+					EventCursor:         forgedCase.cursor,
+					TimeoutMilliseconds: 0,
+				})
+				assertOperationErrorCodeValue(t, waitErr, "invalid_request")
+
+				_, eventsErr := service.GetThreadEvents(grantBCaller, GetThreadEventsInput{
+					ThreadID: threadAlpha.ID,
+					Cursor:   forgedCase.cursor,
+				})
+				assertOperationErrorCodeValue(t, eventsErr, "invalid_request")
+			})
+		}
+	})
+}
+
+func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T) {
+	liveSessions := map[string]struct{}{
+		"sess-raced": {},
+	}
+	var liveMutex sync.Mutex
+
+	stubHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Mcp-Session-Id") == "" {
+			writer.Header().Set("Mcp-Session-Id", "sess-raced")
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(http.StatusOK)
+			_, _ = writer.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+			return
+		}
+		// Simulate go-sdk servePOST racing session.Close(): sets response headers,
+		// session disappears from live set, and handler returns without writing body or status.
+		writer.Header().Set("Cache-Control", "no-cache, no-transform")
+		writer.Header().Set("Content-Type", "application/json")
+		liveMutex.Lock()
+		delete(liveSessions, "sess-raced")
+		liveMutex.Unlock()
+	})
+
+	wrappedHandler, clearBindings := wrapMCPHTTPHandler(stubHandler, func() map[string]struct{} {
+		liveMutex.Lock()
+		defer liveMutex.Unlock()
+		snapshot := make(map[string]struct{}, len(liveSessions))
+		for sessionID := range liveSessions {
+			snapshot[sessionID] = struct{}{}
+		}
+		return snapshot
+	})
+	defer clearBindings()
+
+	auth := AuthContext{
+		PrincipalKind: protocol.PrincipalKindLocal,
+		PrincipalID:   "local",
+		FullAuthority: true,
+	}
+
+	initRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	initRecorder := httptest.NewRecorder()
+	wrappedHandler.ServeHTTP(initRecorder, initRequest)
+	require.Equal(t, http.StatusOK, initRecorder.Code)
+	require.Equal(t, "sess-raced", initRecorder.Header().Get("Mcp-Session-Id"))
+
+	racedRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	racedRequest.Header.Set("Mcp-Session-Id", "sess-raced")
+	racedRecorder := httptest.NewRecorder()
+	wrappedHandler.ServeHTTP(racedRecorder, racedRequest)
+
+	require.Equal(t, http.StatusNotFound, racedRecorder.Code, racedRecorder.Body.String())
+	assert.Contains(t, racedRecorder.Header().Get("Content-Type"), "application/json")
+	var errorEnvelope testMCPErrorEnvelope
+	require.NoError(t, json.Unmarshal(racedRecorder.Body.Bytes(), &errorEnvelope))
+	assert.Equal(t, "session_expired", errorEnvelope.Error.Code)
 }

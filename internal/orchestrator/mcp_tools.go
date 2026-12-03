@@ -693,9 +693,6 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			SessionTimeout:      sessionTimeout,
 		},
 	)
-	var bindingsMutex sync.RWMutex
-	sessionBindings := map[string]mcpSessionBinding{}
-
 	liveSessionSet := func() map[string]struct{} {
 		live := map[string]struct{}{}
 		for session := range protocolServer.Sessions() {
@@ -704,6 +701,39 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			}
 		}
 		return live
+	}
+
+	handler, clearBindings := wrapMCPHTTPHandler(streamableHandler, liveSessionSet)
+	closeSessions := func() {
+		for session := range protocolServer.Sessions() {
+			_ = session.Close()
+		}
+		clearBindings()
+	}
+	return handler, closeSessions
+}
+
+func wrapMCPHTTPHandler(
+	streamableHandler http.Handler,
+	liveSessionSet func() map[string]struct{},
+) (http.Handler, func()) {
+	var bindingsMutex sync.RWMutex
+	sessionBindings := map[string]mcpSessionBinding{}
+
+	writeSessionExpired := func(writer http.ResponseWriter, sessionID string) {
+		bindingsMutex.Lock()
+		delete(sessionBindings, sessionID)
+		bindingsMutex.Unlock()
+		writer.Header().Del("Cache-Control")
+		writer.Header().Del("Content-Type")
+		writer.Header().Del("Content-Length")
+		writer.Header().Del("X-Content-Type-Options")
+		writeJSONError(
+			writer,
+			http.StatusNotFound,
+			"session_expired",
+			"MCP session expired or not found; re-initialize without Mcp-Session-Id",
+		)
 	}
 
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -758,19 +788,15 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		}
 		streamableHandler.ServeHTTP(wrapped, request)
 		if wrapped.intercepted {
-			bindingsMutex.Lock()
-			delete(sessionBindings, sessionID)
-			bindingsMutex.Unlock()
-			writer.Header().Del("Content-Type")
-			writer.Header().Del("Content-Length")
-			writer.Header().Del("X-Content-Type-Options")
-			writeJSONError(
-				writer,
-				http.StatusNotFound,
-				"session_expired",
-				"MCP session expired or not found; re-initialize without Mcp-Session-Id",
-			)
+			writeSessionExpired(writer, sessionID)
 			return
+		}
+		if !wrapped.wroteHeader && request.Method == http.MethodPost {
+			live := liveSessionSet()
+			if _, active := live[sessionID]; !active {
+				writeSessionExpired(writer, sessionID)
+				return
+			}
 		}
 		if request.Method == http.MethodDelete && wrapped.statusCode >= 200 && wrapped.statusCode < 300 {
 			bindingsMutex.Lock()
@@ -778,15 +804,12 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			bindingsMutex.Unlock()
 		}
 	})
-	closeSessions := func() {
-		for session := range protocolServer.Sessions() {
-			_ = session.Close()
-		}
+	clearBindings := func() {
 		bindingsMutex.Lock()
 		clear(sessionBindings)
 		bindingsMutex.Unlock()
 	}
-	return handler, closeSessions
+	return handler, clearBindings
 }
 
 func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) (CallerIdentity, error) {

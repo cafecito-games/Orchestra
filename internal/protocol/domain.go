@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -737,7 +738,10 @@ type EventCursorPayload struct {
 	Sequence      int64  `json:"sequence"`
 }
 
-const cursorPrefix = "tev1."
+const (
+	cursorPrefix              = "tev1."
+	authenticatedCursorPrefix = "tev2."
+)
 
 func EncodeEventCursor(threadID, readerKey string, sequence int64) (string, error) {
 	return EncodeScopedEventCursor(threadID, readerKey, EventCursorAuthority{}, sequence)
@@ -768,6 +772,85 @@ func EncodeScopedEventCursor(
 	encodedPayload := base64.RawURLEncoding.EncodeToString(encodedBytes)
 	checksum := sha256.Sum256([]byte(encodedPayload))
 	return fmt.Sprintf("%s%s.%s", cursorPrefix, encodedPayload, hex.EncodeToString(checksum[:8])), nil
+}
+
+func EncodeAuthenticatedEventCursor(
+	threadID string,
+	readerKey string,
+	authority EventCursorAuthority,
+	sequence int64,
+	signingKey []byte,
+) (string, error) {
+	if !IsIdentifier(threadID) || readerKey == "" || sequence < 0 || len(signingKey) == 0 {
+		return "", errors.New("cursor parameters are malformed")
+	}
+	payload := EventCursorPayload{
+		Version:       2,
+		ThreadID:      threadID,
+		ReaderKey:     readerKey,
+		PrincipalKind: authority.PrincipalKind,
+		PrincipalID:   authority.PrincipalID,
+		GrantID:       authority.GrantID,
+		Sequence:      sequence,
+	}
+	encodedBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	encodedPayload := base64.RawURLEncoding.EncodeToString(encodedBytes)
+	mac := hmac.New(sha256.New, signingKey)
+	mac.Write([]byte(authenticatedCursorPrefix))
+	mac.Write([]byte(encodedPayload))
+	signature := hex.EncodeToString(mac.Sum(nil)[:16])
+	return fmt.Sprintf("%s%s.%s", authenticatedCursorPrefix, encodedPayload, signature), nil
+}
+
+func DecodeAuthenticatedEventCursorPayload(
+	cursor string,
+	expectedThreadID string,
+	signingKey []byte,
+) (EventCursorPayload, bool, error) {
+	if remainder, isAuthenticated := strings.CutPrefix(cursor, authenticatedCursorPrefix); isAuthenticated {
+		if len(signingKey) == 0 {
+			return EventCursorPayload{}, false, errors.New("event cursor checksum mismatch")
+		}
+		encodedPayload, providedSignature, found := strings.Cut(remainder, ".")
+		if !found || encodedPayload == "" || providedSignature == "" {
+			return EventCursorPayload{}, false, errors.New("event cursor is malformed")
+		}
+		providedBytes, hexErr := hex.DecodeString(providedSignature)
+		if hexErr != nil || len(providedBytes) != 16 {
+			return EventCursorPayload{}, false, errors.New("event cursor checksum mismatch")
+		}
+		mac := hmac.New(sha256.New, signingKey)
+		mac.Write([]byte(authenticatedCursorPrefix))
+		mac.Write([]byte(encodedPayload))
+		expectedTag := mac.Sum(nil)[:16]
+		if !hmac.Equal(providedBytes, expectedTag) {
+			return EventCursorPayload{}, false, errors.New("event cursor checksum mismatch")
+		}
+		decodedBytes, err := base64.RawURLEncoding.DecodeString(encodedPayload)
+		if err != nil {
+			return EventCursorPayload{}, false, errors.New("event cursor base64 payload is malformed")
+		}
+		var payload EventCursorPayload
+		if err := json.Unmarshal(decodedBytes, &payload); err != nil {
+			return EventCursorPayload{}, false, errors.New("event cursor JSON payload is malformed")
+		}
+		if payload.Version != 2 || payload.Sequence < 0 {
+			return EventCursorPayload{}, false, errors.New("event cursor version or sequence is invalid")
+		}
+		if expectedThreadID != "" && payload.ThreadID != expectedThreadID {
+			return EventCursorPayload{}, false, errors.New("event cursor belongs to another thread")
+		}
+		return payload, true, nil
+	}
+
+	payload, err := DecodeEventCursorPayload(cursor, expectedThreadID)
+	if err != nil {
+		return EventCursorPayload{}, false, err
+	}
+	return payload, false, nil
 }
 
 func DecodeEventCursorPayload(cursor string, expectedThreadID string) (EventCursorPayload, error) {

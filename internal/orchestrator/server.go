@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
@@ -152,6 +153,7 @@ type Service struct {
 	backgroundGroup  sync.WaitGroup
 	mcpHandler       http.Handler
 	closeMCP         func()
+	cursorSigningKey []byte
 }
 
 func NewService(options ServiceOptions) (*Service, error) {
@@ -224,6 +226,11 @@ func NewService(options ServiceOptions) (*Service, error) {
 		}
 	}
 
+	cursorSigningKey := make([]byte, 32)
+	if _, err := rand.Read(cursorSigningKey); err != nil {
+		return nil, fmt.Errorf("generate cursor signing key: %w", err)
+	}
+
 	service := &Service{
 		baseContext:       context.Background(),
 		mode:              mode,
@@ -249,6 +256,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		clients:           map[string]*orchestratorClientSession{},
 		replayWindows:     map[string]*replayWindow{},
 		mailSubscribers:   map[int64]chan protocol.MailMessage{},
+		cursorSigningKey:  cursorSigningKey,
 	}
 	service.mcpHandler, service.closeMCP = service.newMCPHTTPHandler()
 
@@ -2599,7 +2607,7 @@ func (service *Service) WaitRoom(
 			roomBaselineSequence = state.RoomHeads[threadID].HeadSequence
 		}
 		if rawEventCursor != "" {
-			decodedSequence, decodeErr := decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
+			decodedSequence, decodeErr := service.decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
 			if decodeErr != nil {
 				return decodeErr
 			}
@@ -2673,7 +2681,7 @@ func (service *Service) WaitRoom(
 
 			stream := state.EventStreams[threadID]
 			if eventBaselineSequence < stream.Floor {
-				nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
+				nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -2705,7 +2713,7 @@ func (service *Service) WaitRoom(
 			if !hasMoreEvents && stream.Head > lastScanned {
 				lastScanned = stream.Head
 			}
-			nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
+			nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 			if cursorErr != nil {
 				return cursorErr
 			}

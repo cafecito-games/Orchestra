@@ -249,7 +249,7 @@ func (service *Service) AttachThread(
 				state.Attachments[attachmentID] = existing
 				attached = existing
 				stream := state.EventStreams[input.ThreadID]
-				cursor, _ := encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
+				cursor, _ := service.encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
 				latestCursor = cursor
 				return nil
 			}
@@ -277,7 +277,7 @@ func (service *Service) AttachThread(
 			UpdatedAt:       nowText,
 		}
 		state.Attachments[attached.ID] = attached
-		cursor, _ := encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
+		cursor, _ := service.encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
 		latestCursor = cursor
 
 		if displacedSessionID != "" {
@@ -629,7 +629,7 @@ func (service *Service) GetThreadContextForCaller(caller CallerIdentity, threadI
 		return ThreadContextResponse{}, err
 	}
 	readerKey := eventCursorReaderKey(caller, "orchestrator-client:default")
-	if cursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, response.EventStream.Head); cursorErr == nil {
+	if cursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, response.EventStream.Head); cursorErr == nil {
 		response.EventCursor = cursor
 	}
 	return response, nil
