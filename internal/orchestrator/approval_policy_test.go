@@ -38,7 +38,7 @@ func registerTestLiveNode(
 		Platform:         "darwin-arm64",
 		Status:           "online",
 		LastSeen:         nowText,
-		Concurrency:      2,
+		Concurrency:      4,
 		InstanceCapacity: &instanceCapacity,
 		ActiveInstances:  &activeInstances,
 		WorkspaceRoots:   []string{workspaceRoot},
@@ -579,6 +579,60 @@ func TestApprovalPolicy_ProjectProfilePersistsOnInstanceAndPathOnlyWorkspaceIsNo
 	require.NotNil(t, dispatchedPathOnly.Run)
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, dispatchedPathOnly.Run.ApprovalPolicy)
 	assert.False(t, dispatchedPathOnly.Run.ReadOnlyWorkspace)
+
+	// API-ingress SpawnInstanceInput with explicit writable:false must set ExplicitReadOnly=true,
+	// persist it through State.Clone(), and dispatch pinned tasks with ReadOnlyWorkspace=true.
+	var explicitReadOnlySpawnInput SpawnInstanceInput
+	rawExplicitReadOnlySpawn, err := json.Marshal(map[string]any{
+		"threadId":       thread.ID,
+		"idempotencyKey": "spawn-explicit-ro-instance",
+		"approvalPolicy": protocol.ApprovalPolicyAutoReadOnly,
+		"requirements": map[string]any{
+			"harnessIds": []string{protocol.HarnessCodexCLI},
+			"workspace": map[string]any{
+				"path":     workspaceRoot,
+				"writable": false,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawExplicitReadOnlySpawn, &explicitReadOnlySpawnInput))
+	require.NotNil(t, explicitReadOnlySpawnInput.Requirements)
+	require.NotNil(t, explicitReadOnlySpawnInput.Requirements.Workspace)
+	assert.True(t, explicitReadOnlySpawnInput.Requirements.Workspace.IsExplicitlyReadOnly())
+
+	spawnedExplicitRO, err := service.SpawnInstance(caller, explicitReadOnlySpawnInput)
+	require.NoError(t, err)
+
+	var clonedExplicitRO bool
+	_, err = service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+		clonedState := state.Clone()
+		clonedExplicitRO = clonedState.Instances[spawnedExplicitRO.Instance.ID].Requirements.Workspace.IsExplicitlyReadOnly()
+
+		instance := state.Instances[spawnedExplicitRO.Instance.ID]
+		instance.Status = "ready"
+		state.Instances[instance.ID] = instance
+		allocation := state.Allocations[spawnedExplicitRO.Allocation.ID]
+		allocation.Status = "active"
+		state.Allocations[allocation.ID] = allocation
+		return nil
+	})
+	require.NoError(t, err)
+	assert.True(t, clonedExplicitRO, "explicit writable:false from API ingress must persist ExplicitReadOnly across State.Clone")
+
+	submittedToExplicitRO, err := service.SubmitTasks(caller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "submit-to-explicit-ro-instance",
+		Tasks: []SubmittedTaskSpec{{
+			Title:        "Pinned to explicit read-only instance",
+			Instructions: "Inspect workspace",
+			InstanceID:   spawnedExplicitRO.Instance.ID,
+		}},
+	})
+	require.NoError(t, err)
+	dispatchedExplicitRO := waitForDispatchedRunForTask(t, bypassInbound, submittedToExplicitRO.Tasks[0].ID)
+	require.NotNil(t, dispatchedExplicitRO.Run)
+	assert.True(t, dispatchedExplicitRO.Run.ReadOnlyWorkspace)
 }
 
 func TestApprovalPolicy_PreUpgradeIdempotencyReceiptsReplayCleanly(t *testing.T) {
@@ -1007,6 +1061,29 @@ func TestApprovalPolicy_ChooseTransportFiltersByEffectivePolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, spawnedCodexACP.Allocation)
 	assert.Equal(t, protocol.TransportACP, spawnedCodexACP.Allocation.Transport)
+
+	// Antigravity ACP bridge does not emit ACP permission callbacks, so auto-read-only must be rejected.
+	registerTestLiveNode(t, httpServer, service, "node-antigravity-acp", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessAntigravityCLI,
+		Label:                          "Antigravity",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gemini-2.5-pro"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	_, antigravityROErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-antigravity-auto-ro-denied",
+		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessAntigravityCLI},
+		},
+	})
+	require.Error(t, antigravityROErr)
+	assert.Contains(t, antigravityROErr.Error(), "cannot enforce approvalPolicy")
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

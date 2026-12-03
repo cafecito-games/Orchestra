@@ -90,7 +90,7 @@ func (policies ApprovalPolicies) For(harnessID string) string {
 func ApprovalPolicyEffect(policy string) string {
 	switch policy {
 	case protocol.ApprovalPolicyAutoReadOnly:
-		return "read-only ACP permission requests and non-escalated verification commands in read-only workspaces are auto-approved, while mutating, network, or escalated requests are sent to Orchestra"
+		return "local read-only ACP permission requests and read-only Orchestra MCP tools in read-only workspaces are auto-approved, while command execution, mutating, network, or escalated requests are sent to Orchestra"
 	case protocol.ApprovalPolicyAuto:
 		return "the harness decides permission requests itself, and only requests it still escalates are sent to Orchestra"
 	case protocol.ApprovalPolicyBypass:
@@ -339,10 +339,6 @@ func payloadIndicatesNetworkApproval(payload map[string]any) bool {
 	return false
 }
 
-func harnessEnforcesReadOnlyCommandSandbox(harnessID string) bool {
-	return harnessID == protocol.HarnessCodexCLI
-}
-
 func jsonPayloadIndicatesNetworkApproval(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -353,27 +349,6 @@ func jsonPayloadIndicatesNetworkApproval(raw json.RawMessage) bool {
 		return true
 	}
 	return payloadIndicatesNetworkApproval(payload)
-}
-
-func isSafeReadOnlyCommandExecution(request acp.PermissionRequest) bool {
-	if requestIndicatesMCPElicitation(request) {
-		return false
-	}
-	if jsonPayloadIndicatesNetworkApproval(request.RawInput) || jsonPayloadIndicatesNetworkApproval(request.CorrelatedToolRawInput) {
-		return false
-	}
-	effectiveRawInput := bytes.TrimSpace(request.RawInput)
-	if len(effectiveRawInput) == 0 || bytes.Equal(effectiveRawInput, []byte("null")) {
-		effectiveRawInput = bytes.TrimSpace(request.CorrelatedToolRawInput)
-	}
-	if len(effectiveRawInput) == 0 || bytes.Equal(effectiveRawInput, []byte("null")) {
-		return false
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(effectiveRawInput, &payload); err != nil || payload == nil {
-		return false
-	}
-	return payloadHasShellCommandField(payload)
 }
 
 func extractAllowedReadOnlyMCPToolName(raw string) string {
@@ -389,6 +364,11 @@ func extractAllowedReadOnlyMCPToolName(raw string) string {
 	candidate = strings.TrimSpace(candidate)
 	for _, serverPrefix := range []string{
 		"mcp__orchestra_hub__",
+		"mcp.orchestra_hub.",
+		"mcp:orchestra_hub:",
+		"mcp:orchestra_hub.",
+		"mcp.orchestra_hub:",
+		"orchestra_hub__",
 		"orchestra_hub:",
 		"orchestra_hub/",
 		"orchestra_hub.",
@@ -526,7 +506,7 @@ func matchesAllowedReadOnlyMCPTool(request acp.PermissionRequest) bool {
 	return matchedAllowed
 }
 
-func autoApproveReadOnlyPermission(harnessID string, request acp.PermissionRequest, readOnlyWorkspace bool) bool {
+func autoApproveReadOnlyPermission(request acp.PermissionRequest, readOnlyWorkspace bool) bool {
 	if request.CorrelatedToolInputTruncated {
 		return false
 	}
@@ -553,12 +533,6 @@ func autoApproveReadOnlyPermission(harnessID string, request acp.PermissionReque
 	if !readOnlyWorkspace {
 		return false
 	}
-	if request.Kind == "execute" {
-		if harnessEnforcesReadOnlyCommandSandbox(harnessID) && isSafeReadOnlyCommandExecution(request) {
-			return true
-		}
-		return matchesAllowedReadOnlyMCPTool(request)
-	}
 	if request.Kind == "other" || request.Kind == "" {
 		return matchesAllowedReadOnlyMCPTool(request)
 	}
@@ -576,17 +550,17 @@ func selectAutoApproveOption(options []protocol.ApprovalOption) (acp.PermissionD
 	return acp.PermissionDecision{}, false
 }
 
-func autoReadOnlyLocalPermissionHandler(harnessID string, readOnlyWorkspace bool) acp.LocalPermissionHandler {
+func autoReadOnlyLocalPermissionHandler(readOnlyWorkspace bool) acp.LocalPermissionHandler {
 	return func(request acp.PermissionRequest) (acp.PermissionDecision, bool) {
-		if !autoApproveReadOnlyPermission(harnessID, request, readOnlyWorkspace) {
+		if !autoApproveReadOnlyPermission(request, readOnlyWorkspace) {
 			return acp.PermissionDecision{}, false
 		}
 		return selectAutoApproveOption(request.Options)
 	}
 }
 
-func autoReadOnlyPermissionHandler(harnessID string, readOnlyWorkspace bool, fallback PermissionHandler) PermissionHandler {
-	localHandler := autoReadOnlyLocalPermissionHandler(harnessID, readOnlyWorkspace)
+func autoReadOnlyPermissionHandler(readOnlyWorkspace bool, fallback PermissionHandler) PermissionHandler {
+	localHandler := autoReadOnlyLocalPermissionHandler(readOnlyWorkspace)
 	return func(requestContext context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
 		if decision, handled := localHandler(request); handled {
 			return decision, nil

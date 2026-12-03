@@ -247,7 +247,7 @@ done
 	assert.Equal(t, protocol.ACPAdapterSourceExternal, provenance.Source)
 }
 
-func TestACPDriver_CodexAutoReadOnlyWorkspaceApprovesVerificationAndEscalatesEdits(t *testing.T) {
+func TestACPDriver_CodexAutoReadOnlyWorkspaceApprovesReadOnlyAndEscalatesExecuteAndEdits(t *testing.T) {
 	if os.PathSeparator == '\\' {
 		t.Skip("POSIX shell fixture")
 	}
@@ -271,10 +271,13 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$request_id"
       ;;
     *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":100,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-read","title":"Read README.md","kind":"read","rawInput":{"path":"README.md"}},"options":[{"optionId":"opt-allow-read","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-read","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_0
+      echo "resp0:$permission_response_0" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute","rawInput":{"command":["go","test","./..."]}},"options":[{"optionId":"opt-allow-exec","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-exec","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_1
       echo "resp1:$permission_response_1" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-read","title":"orchestra_hub:get_task_context","kind":"other"},"options":[{"optionId":"opt-allow-mcp","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp","name":"Reject","kind":"reject_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-read","title":"mcp.orchestra_hub.get_task_context","kind":"other","rawInput":{"server":"orchestra_hub","tool":"get_task_context","arguments":{}}},"options":[{"optionId":"opt-allow-mcp","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_2
       echo "resp2:$permission_response_2" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","id":103,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-write-grant","title":"Approve additional permissions","kind":"other","rawInput":{"additionalPermissions":{"fileSystem":{"write":["/repo"]}}}},"options":[{"optionId":"opt-allow-grant","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-grant","name":"Reject","kind":"reject_once"}]}}\n'
@@ -359,6 +362,7 @@ done
 	assert.Equal(t, "verified clean", result)
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, startedSelection.ApprovalPolicy)
 	expectedEscalated := []string{
+		"go test ./...",
 		"Approve additional permissions",
 		"https network access to example.com",
 		"Run command",
@@ -373,7 +377,8 @@ done
 	require.NoError(t, readErr)
 	recordedText := string(recordedBytes)
 	assert.Contains(t, recordedText, "env:read-only")
-	assert.Contains(t, recordedText, `"optionId":"opt-allow-exec"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-allow-read"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-exec"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-allow-mcp"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-grant"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-net"`)

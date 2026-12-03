@@ -1837,32 +1837,27 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
 	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
-	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
 
-	var pathOnlyWorkspace protocol.WorkspaceRequirements
-	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo"}`), &pathOnlyWorkspace))
-	assert.False(t, pathOnlyWorkspace.Writable)
-	assert.False(t, pathOnlyWorkspace.ExplicitReadOnly)
-	assert.False(t, pathOnlyWorkspace.IsExplicitlyReadOnly())
+	// Pre-upgrade SQLite rows persisted {"path":"/repo","writable":false} without explicitReadOnly;
+	// loading them directly into protocol domain types must NOT infer ExplicitReadOnly.
+	var preUpgradeWorkspace protocol.WorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &preUpgradeWorkspace))
+	assert.False(t, preUpgradeWorkspace.Writable)
+	assert.False(t, preUpgradeWorkspace.ExplicitReadOnly)
+	assert.False(t, preUpgradeWorkspace.IsExplicitlyReadOnly())
 
-	var explicitReadOnlyWorkspace protocol.WorkspaceRequirements
-	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &explicitReadOnlyWorkspace))
-	assert.False(t, explicitReadOnlyWorkspace.Writable)
-	assert.True(t, explicitReadOnlyWorkspace.ExplicitReadOnly)
-	assert.True(t, explicitReadOnlyWorkspace.IsExplicitlyReadOnly())
+	var preUpgradeInstanceWorkspace protocol.InstanceWorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &preUpgradeInstanceWorkspace))
+	assert.False(t, preUpgradeInstanceWorkspace.Writable)
+	assert.False(t, preUpgradeInstanceWorkspace.ExplicitReadOnly)
+	assert.False(t, preUpgradeInstanceWorkspace.IsExplicitlyReadOnly())
 
-	var explicitWritableWorkspace protocol.InstanceWorkspaceRequirements
-	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":true}`), &explicitWritableWorkspace))
-	assert.True(t, explicitWritableWorkspace.Writable)
-	assert.False(t, explicitWritableWorkspace.ExplicitReadOnly)
-	assert.False(t, explicitWritableWorkspace.IsExplicitlyReadOnly())
-
-	// InstanceWorkspaceRequirements round-trip through JSON (as in State.Clone) must preserve
-	// omitted writable as non-read-only while preserving explicit writable:false as read-only.
-	var pathOnlyInstanceWorkspace protocol.InstanceWorkspaceRequirements
-	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo"}`), &pathOnlyInstanceWorkspace))
-	assert.False(t, pathOnlyInstanceWorkspace.IsExplicitlyReadOnly())
+	// ExplicitReadOnly persists faithfully across JSON round-trips (such as State.Clone), while
+	// path-only workspaces remain non-read-only.
+	repoPath := "/repo"
+	pathOnlyInstanceWorkspace := protocol.InstanceWorkspaceRequirements{Path: &repoPath}
 	marshaledPathOnly, err := json.Marshal(pathOnlyInstanceWorkspace)
 	require.NoError(t, err)
 	assert.NotContains(t, string(marshaledPathOnly), `"writable"`)
@@ -1870,11 +1865,11 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 	require.NoError(t, json.Unmarshal(marshaledPathOnly, &roundTrippedPathOnly))
 	assert.False(t, roundTrippedPathOnly.IsExplicitlyReadOnly())
 
-	var readOnlyInstanceWorkspace protocol.InstanceWorkspaceRequirements
-	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &readOnlyInstanceWorkspace))
+	readOnlyInstanceWorkspace := protocol.InstanceWorkspaceRequirements{Path: &repoPath, ExplicitReadOnly: true}
 	assert.True(t, readOnlyInstanceWorkspace.IsExplicitlyReadOnly())
 	marshaledReadOnly, err := json.Marshal(readOnlyInstanceWorkspace)
 	require.NoError(t, err)
+	assert.Contains(t, string(marshaledReadOnly), `"explicitReadOnly":true`)
 	var roundTrippedReadOnly protocol.InstanceWorkspaceRequirements
 	require.NoError(t, json.Unmarshal(marshaledReadOnly, &roundTrippedReadOnly))
 	assert.True(t, roundTrippedReadOnly.IsExplicitlyReadOnly())

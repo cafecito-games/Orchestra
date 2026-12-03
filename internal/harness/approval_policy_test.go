@@ -152,7 +152,8 @@ func TestApprovalPolicies_AutoReadOnlyAdvertisingAndEffect(t *testing.T) {
 		protocol.HarnessCodexCLI: protocol.ApprovalPolicyAutoReadOnly,
 	}
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, policies.For(protocol.HarnessCodexCLI))
-	assert.Contains(t, ApprovalPolicyEffect(protocol.ApprovalPolicyAutoReadOnly), "read-only")
+	assert.Contains(t, ApprovalPolicyEffect(protocol.ApprovalPolicyAutoReadOnly), "local read-only")
+	assert.Contains(t, ApprovalPolicyEffect(protocol.ApprovalPolicyAutoReadOnly), "command execution")
 
 	advertised := AdvertiseApprovalPolicies([]protocol.HarnessProfile{
 		{ID: protocol.HarnessCodexCLI},
@@ -261,15 +262,14 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectAutoApprove:            false,
 		},
 		{
-			name:              "codex execute non-escalated command with rawInput auto-approved in read-only workspace",
+			name:              "codex execute command escalates even in read-only workspace",
 			harnessID:         protocol.HarnessCodexCLI,
 			kind:              "execute",
 			title:             "go test ./...",
-			rawInput:          json.RawMessage(`{"command":["go","test","./..."]}`),
+			rawInput:          json.RawMessage(`{"command":["go","test","./..."],"cwd":"/repo"}`),
 			readOnlyWorkspace: true,
 			options:           standardOptions,
-			expectAutoApprove: true,
-			expectedOptionID:  "allow-once-1",
+			expectAutoApprove: false,
 		},
 		{
 			name:              "claude execute command escalates even in read-only workspace",
@@ -450,6 +450,35 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectAutoApprove: false,
 		},
 		{
+			name:              "codex McpToolReporter mcp.orchestra_hub.get_task_context auto-approved in read-only workspace",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "mcp.orchestra_hub.get_task_context",
+			rawInput:          json.RawMessage(`{"server":"orchestra_hub","tool":"get_task_context","arguments":{}}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: true,
+			expectedOptionID:  "allow-once-1",
+		},
+		{
+			name:              "non-orchestra mcp.other_server.get_task_context escalates in read-only workspace",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "mcp.other_server.get_task_context",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "unscoped mcp.get_task_context without orchestra_hub server escalates",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "mcp.get_task_context",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
 			name:              "pure read-only orchestra hub get_thread_context auto-approved in read-only workspace",
 			harnessID:         protocol.HarnessCodexCLI,
 			kind:              "other",
@@ -584,7 +613,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 				fallbackCalled = true
 				return acp.PermissionDecision{OptionID: "fallback-decision"}, nil
 			}
-			handler := autoReadOnlyPermissionHandler(testCase.harnessID, testCase.readOnlyWorkspace, fallback)
+			handler := autoReadOnlyPermissionHandler(testCase.readOnlyWorkspace, fallback)
 			decision, err := handler(t.Context(), acp.PermissionRequest{
 				Kind:                         testCase.kind,
 				Title:                        testCase.title,
@@ -655,7 +684,7 @@ func TestAutoReadOnlyLocalPermission_CorrelatedReadOmittingKindAutoApproves(t *t
 		Events: func(event protocol.HarnessEvent) {
 			events = append(events, event)
 		},
-		LocalPermission: autoReadOnlyLocalPermissionHandler(protocol.HarnessCodexCLI, false),
+		LocalPermission: autoReadOnlyLocalPermissionHandler(false),
 		Permission: func(_ context.Context, _ acp.PermissionRequest) (acp.PermissionDecision, error) {
 			fallbackCalled = true
 			return acp.PermissionDecision{OptionID: "reject-once"}, nil

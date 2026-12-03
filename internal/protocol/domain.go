@@ -202,26 +202,6 @@ type WorkspaceRequirements struct {
 	SourceLeaseID    string `json:"sourceLeaseId,omitempty"`
 }
 
-func (requirements *WorkspaceRequirements) UnmarshalJSON(data []byte) error {
-	type alias WorkspaceRequirements
-	var decoded alias
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rawFields); err != nil {
-		return err
-	}
-	if _, hasWritable := rawFields["writable"]; hasWritable {
-		decoded.ExplicitReadOnly = !decoded.Writable
-	}
-	if decoded.Writable {
-		decoded.ExplicitReadOnly = false
-	}
-	*requirements = WorkspaceRequirements(decoded)
-	return nil
-}
-
 // IsExplicitlyReadOnly reports whether the workspace requirements explicitly
 // requested a read-only workspace (writable: false), as opposed to omitting writable.
 func (requirements *WorkspaceRequirements) IsExplicitlyReadOnly() bool {
@@ -416,51 +396,6 @@ type InstanceWorkspaceRequirements struct {
 	Path             *string `json:"path,omitempty"`
 	Writable         bool    `json:"writable,omitempty"`
 	ExplicitReadOnly bool    `json:"explicitReadOnly,omitempty"`
-}
-
-func (requirements InstanceWorkspaceRequirements) MarshalJSON() ([]byte, error) {
-	if requirements.ExplicitReadOnly && !requirements.Writable {
-		return json.Marshal(struct {
-			Repository       *string `json:"repository,omitempty"`
-			Path             *string `json:"path,omitempty"`
-			Writable         bool    `json:"writable"`
-			ExplicitReadOnly bool    `json:"explicitReadOnly,omitempty"`
-		}{
-			Repository:       requirements.Repository,
-			Path:             requirements.Path,
-			Writable:         false,
-			ExplicitReadOnly: true,
-		})
-	}
-	return json.Marshal(struct {
-		Repository *string `json:"repository,omitempty"`
-		Path       *string `json:"path,omitempty"`
-		Writable   bool    `json:"writable,omitempty"`
-	}{
-		Repository: requirements.Repository,
-		Path:       requirements.Path,
-		Writable:   requirements.Writable,
-	})
-}
-
-func (requirements *InstanceWorkspaceRequirements) UnmarshalJSON(data []byte) error {
-	type alias InstanceWorkspaceRequirements
-	var decoded alias
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rawFields); err != nil {
-		return err
-	}
-	if _, hasWritable := rawFields["writable"]; hasWritable {
-		decoded.ExplicitReadOnly = !decoded.Writable
-	}
-	if decoded.Writable {
-		decoded.ExplicitReadOnly = false
-	}
-	*requirements = InstanceWorkspaceRequirements(decoded)
-	return nil
 }
 
 // IsExplicitlyReadOnly reports whether the instance workspace requirements explicitly

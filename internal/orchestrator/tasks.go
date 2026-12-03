@@ -30,6 +30,23 @@ type SubmittedTaskSpec struct {
 	InstanceID        string                         `json:"instanceId,omitempty"`
 }
 
+func (specification *SubmittedTaskSpec) UnmarshalJSON(data []byte) error {
+	type alias SubmittedTaskSpec
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Requirements.Workspace != nil {
+		if decoded.Requirements.Workspace.Writable {
+			decoded.Requirements.Workspace.ExplicitReadOnly = false
+		} else if rawRequirementsWorkspaceHasWritableKey(data) {
+			decoded.Requirements.Workspace.ExplicitReadOnly = true
+		}
+	}
+	*specification = SubmittedTaskSpec(decoded)
+	return nil
+}
+
 type SubmitTasksInput struct {
 	ThreadID       string              `json:"threadId,omitempty"`
 	IdempotencyKey string              `json:"idempotencyKey"`
@@ -54,6 +71,36 @@ type DelegateTaskInput struct {
 	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
+}
+
+func (input *DelegateTaskInput) UnmarshalJSON(data []byte) error {
+	type alias DelegateTaskInput
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Requirements.Workspace != nil {
+		if decoded.Requirements.Workspace.Writable {
+			decoded.Requirements.Workspace.ExplicitReadOnly = false
+		} else if rawRequirementsWorkspaceHasWritableKey(data) {
+			decoded.Requirements.Workspace.ExplicitReadOnly = true
+		}
+	}
+	*input = DelegateTaskInput(decoded)
+	return nil
+}
+
+func rawRequirementsWorkspaceHasWritableKey(rawPayload []byte) bool {
+	var envelope struct {
+		Requirements struct {
+			Workspace map[string]json.RawMessage `json:"workspace"`
+		} `json:"requirements"`
+	}
+	if err := json.Unmarshal(rawPayload, &envelope); err != nil {
+		return false
+	}
+	_, hasWritable := envelope.Requirements.Workspace["writable"]
+	return hasWritable
 }
 
 type TaskCompletionInput struct {

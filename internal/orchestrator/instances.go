@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -31,6 +32,23 @@ type SpawnInstanceInput struct {
 	IdleTimeoutSeconds *int                                    `json:"idleTimeoutSeconds,omitempty"`
 	InitialTask        *protocol.InstanceInitialTask           `json:"initialTask,omitempty"`
 	Coordinator        bool                                    `json:"coordinator,omitempty"`
+}
+
+func (input *SpawnInstanceInput) UnmarshalJSON(data []byte) error {
+	type alias SpawnInstanceInput
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Requirements != nil && decoded.Requirements.Workspace != nil {
+		if decoded.Requirements.Workspace.Writable {
+			decoded.Requirements.Workspace.ExplicitReadOnly = false
+		} else if rawRequirementsWorkspaceHasWritableKey(data) {
+			decoded.Requirements.Workspace.ExplicitReadOnly = true
+		}
+	}
+	*input = SpawnInstanceInput(decoded)
+	return nil
 }
 
 type GetInstanceInput struct {
