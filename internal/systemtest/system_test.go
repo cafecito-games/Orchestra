@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/selfupdate"
@@ -230,6 +231,7 @@ func (writer lockedLogWriter) Write(chunk []byte) (int, error) {
 
 func startManagedProcess(t *testing.T, name string, binaryPath string, arguments []string, environment []string) *managedProcess {
 	t.Helper()
+	require.NotEmpty(t, environment, "managed process %s must use an isolated environment", name)
 	processContext, cancelProcess := context.WithCancel(context.Background())
 	command := exec.CommandContext(processContext, binaryPath, arguments...)
 	command.Env = environment
@@ -337,8 +339,12 @@ func startMCPStdioSession(t *testing.T, orchestraBinary string, endpoint string,
 	if !slices.Contains(extraArguments, "--config") {
 		commandArguments = append(commandArguments, "--config", "none")
 	}
+	if !slices.Contains(extraArguments, "--connection-file") {
+		commandArguments = append(commandArguments, "--connection-file", "none")
+	}
 	commandArguments = append(commandArguments, extraArguments...)
 	command := exec.CommandContext(sessionContext, orchestraBinary, commandArguments...)
+	command.Env = buildIsolatedBaseEnvironment(t)
 	stdinPipe, err := command.StdinPipe()
 	require.NoError(t, err)
 	stdoutPipe, err := command.StdoutPipe()
@@ -481,6 +487,7 @@ func (session *mcpStdioSession) notificationsSnapshot() []map[string]any {
 
 func invokeOrchestraCLI(t *testing.T, orchestraBinary string, environment []string, arguments ...string) (string, string) {
 	t.Helper()
+	require.NotEmpty(t, environment, "orchestra CLI invocation must use an isolated environment")
 	command := exec.CommandContext(t.Context(), orchestraBinary, arguments...)
 	command.Env = environment
 	var stdout, stderr bytes.Buffer
@@ -498,32 +505,64 @@ func formatFakeScript(t *testing.T, steps ...map[string]any) string {
 	return "<fake-script>" + string(encodedBytes) + "</fake-script>"
 }
 
-func buildWorkerEnvironment(fakeHarnesses fakeHarnessInstallation, extra ...string) []string {
-	var filtered []string
-	overridesHome := slices.ContainsFunc(extra, func(item string) bool {
-		return strings.HasPrefix(item, "HOME=")
-	})
-	overridesConfig := slices.ContainsFunc(extra, func(item string) bool {
-		return strings.HasPrefix(item, "ORCHESTRA_CONFIG=")
-	})
+func buildIsolatedBaseEnvironment(t *testing.T, extra ...string) []string {
+	t.Helper()
+	findExtraValue := func(targetKey string) (string, bool) {
+		upperTarget := strings.ToUpper(targetKey)
+		for _, item := range extra {
+			key, value, hasEquals := strings.Cut(item, "=")
+			if hasEquals && strings.ToUpper(key) == upperTarget {
+				return value, true
+			}
+		}
+		return "", false
+	}
+
+	explicitHome, overridesHome := findExtraValue("HOME")
+	_, overridesUserProfile := findExtraValue("USERPROFILE")
+	_, overridesXDGConfigHome := findExtraValue("XDG_CONFIG_HOME")
+	_, overridesXDGDataHome := findExtraValue("XDG_DATA_HOME")
+	_, overridesAppData := findExtraValue("APPDATA")
+	_, overridesLocalAppData := findExtraValue("LOCALAPPDATA")
+	_, overridesConfig := findExtraValue("ORCHESTRA_CONFIG")
+	_, overridesConnectionFile := findExtraValue("ORCHESTRA_CONNECTION_FILE")
+	_, overridesDataRoot := findExtraValue("ORCHESTRA_DATA_ROOT")
+	_, overridesPath := findExtraValue("PATH")
+
+	blockedExactKeys := map[string]bool{
+		"AWS_REGION":      true,
+		"CLOUD_ML_REGION": true,
+		"WORKSPACE_ROOTS": true,
+		"HOME":            true,
+		"USERPROFILE":     true,
+		"XDG_CONFIG_HOME": true,
+		"XDG_DATA_HOME":   true,
+		"APPDATA":         true,
+		"LOCALAPPDATA":    true,
+	}
 	blockedPrefixes := []string{
 		"ANTHROPIC_",
 		"CLAUDE_CODE_",
-		"AWS_REGION=",
-		"CLOUD_ML_REGION=",
 		"ORCHESTRA_",
-		"WORKSPACE_ROOTS=",
+		"CONTROL_",
 	}
-	if overridesHome {
-		blockedPrefixes = append(blockedPrefixes, "HOME=", "XDG_CONFIG_HOME=")
-	}
+
+	var filtered []string
 	for _, entry := range os.Environ() {
-		if strings.HasPrefix(entry, "PATH=") {
+		key, _, hasEquals := strings.Cut(entry, "=")
+		if !hasEquals {
+			continue
+		}
+		upperKey := strings.ToUpper(key)
+		if overridesPath && upperKey == "PATH" {
+			continue
+		}
+		if blockedExactKeys[upperKey] {
 			continue
 		}
 		skip := false
 		for _, prefix := range blockedPrefixes {
-			if strings.HasPrefix(entry, prefix) {
+			if strings.HasPrefix(upperKey, prefix) {
 				skip = true
 				break
 			}
@@ -532,16 +571,47 @@ func buildWorkerEnvironment(fakeHarnesses fakeHarnessInstallation, extra ...stri
 			filtered = append(filtered, entry)
 		}
 	}
-	filtered = append(filtered,
+
+	effectiveHome := explicitHome
+	if !overridesHome {
+		effectiveHome = t.TempDir()
+		filtered = append(filtered, "HOME="+effectiveHome)
+	}
+	if !overridesUserProfile {
+		filtered = append(filtered, "USERPROFILE="+effectiveHome)
+	}
+	if !overridesXDGConfigHome {
+		filtered = append(filtered, "XDG_CONFIG_HOME="+filepath.Join(effectiveHome, ".config"))
+	}
+	if !overridesXDGDataHome {
+		filtered = append(filtered, "XDG_DATA_HOME="+filepath.Join(effectiveHome, ".local", "share"))
+	}
+	if !overridesAppData {
+		filtered = append(filtered, "APPDATA="+filepath.Join(effectiveHome, "AppData", "Roaming"))
+	}
+	if !overridesLocalAppData {
+		filtered = append(filtered, "LOCALAPPDATA="+filepath.Join(effectiveHome, "AppData", "Local"))
+	}
+	if !overridesConfig && !overridesHome {
+		filtered = append(filtered, "ORCHESTRA_CONFIG=none")
+	}
+	if !overridesConnectionFile && !overridesHome && !overridesDataRoot && !overridesXDGDataHome {
+		filtered = append(filtered, "ORCHESTRA_CONNECTION_FILE=none")
+	}
+	return append(filtered, extra...)
+}
+
+func buildWorkerEnvironment(t *testing.T, fakeHarnesses fakeHarnessInstallation, extra ...string) []string {
+	t.Helper()
+	workerExtras := make([]string, 0, len(extra)+4)
+	workerExtras = append(workerExtras,
 		"PATH="+fakeHarnesses.binDirectory+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"ORCHESTRA_FAKE_RECORD_DIRECTORY="+fakeHarnesses.recordDirectory,
 		"ORCHESTRA_FAKE_SESSION_DIRECTORY="+fakeHarnesses.sessionDirectory,
 		"ORCHESTRA_FAKE_GATE_DIRECTORY="+fakeHarnesses.gateDirectory,
 	)
-	if !overridesConfig && !overridesHome {
-		filtered = append(filtered, "ORCHESTRA_CONFIG=none")
-	}
-	return append(filtered, extra...)
+	workerExtras = append(workerExtras, extra...)
+	return buildIsolatedBaseEnvironment(t, workerExtras...)
 }
 
 func TestMultiNodeEndToEndSystem(t *testing.T) {
@@ -585,6 +655,7 @@ func TestMultiNodeEndToEndSystem(t *testing.T) {
 	require.NoError(t, os.WriteFile(adapterManifestPath, adapterManifestBytes, 0o600))
 
 	cliEnvironment := buildWorkerEnvironment(
+		t,
 		fakeHarnesses,
 		"ORCHESTRA_ENDPOINT="+masterBaseURL,
 		"ORCHESTRA_TOKEN="+bearerToken,
@@ -622,7 +693,7 @@ func TestMultiNodeEndToEndSystem(t *testing.T) {
 		"--version", "1.12.0",
 	)
 
-	masterEnvironment := buildWorkerEnvironment(fakeHarnesses)
+	masterEnvironment := buildWorkerEnvironment(t, fakeHarnesses)
 	startMasterProcess := func() *managedProcess {
 		t.Helper()
 		process := startManagedProcess(t, "orchestra-master", binaries.orchestraPath, []string{
@@ -665,7 +736,7 @@ func TestMultiNodeEndToEndSystem(t *testing.T) {
 			"--claude-acp-auth-mode", "local-subscription",
 			"--acp-adapter", fakeHarnesses.claudeACPArgument,
 			"--acp-adapter", fakeHarnesses.codexACPArgument,
-		}, buildWorkerEnvironment(fakeHarnesses, "ANTHROPIC_MOCK_LOCAL=1"))
+		}, buildWorkerEnvironment(t, fakeHarnesses, "ANTHROPIC_MOCK_LOCAL=1"))
 	}
 
 	startWorkerLinux := func() *managedProcess {
@@ -684,7 +755,7 @@ func TestMultiNodeEndToEndSystem(t *testing.T) {
 			"--instance-capacity", "4",
 			"--data-root", workerLinuxDataRoot,
 			"--claude-acp-auth-mode", "local-subscription",
-		}, buildWorkerEnvironment(fakeHarnesses, "OPENAI_API_KEY=sk-local-worker-only-secret", "ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath))
+		}, buildWorkerEnvironment(t, fakeHarnesses, "OPENAI_API_KEY=sk-local-worker-only-secret", "ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath))
 	}
 
 	workerMac := startWorkerMac()
@@ -731,7 +802,7 @@ func TestMultiNodeEndToEndSystem(t *testing.T) {
 		"--name", "Duplicate Mac",
 		"--workspace-root", macWorkspaceRoot,
 		"--data-root", filepath.Join(t.TempDir(), "dup-data"),
-	}, buildWorkerEnvironment(fakeHarnesses, "ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath))
+	}, buildWorkerEnvironment(t, fakeHarnesses, "ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath))
 	if !assert.Eventually(t, func() bool {
 		duplicateLogs := fencingDuplicate.logs()
 		return strings.Contains(duplicateLogs, "StatusPolicyViolation") && strings.Contains(duplicateLogs, "node already has a live connection")
@@ -1448,6 +1519,7 @@ func TestTLSEndToEndWithEmbeddedLocalWorker(t *testing.T) {
 	require.NoError(t, err)
 
 	baseEnvironment := buildWorkerEnvironment(
+		t,
 		fakeHarnesses,
 		"ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath,
 		"ORCHESTRA_DATA_ROOT="+filepath.Join(t.TempDir(), "embedded-worker-data"),
@@ -1498,7 +1570,7 @@ func TestTLSEndToEndWithEmbeddedLocalWorker(t *testing.T) {
 		"--data-root", filepath.Join(t.TempDir(), "remote-tls-data"),
 		"--claude-acp-auth-mode", "local-subscription",
 		"--acp-adapter", fakeHarnesses.codexACPArgument,
-	}, buildWorkerEnvironment(fakeHarnesses, "ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath))
+	}, buildWorkerEnvironment(t, fakeHarnesses, "ORCHESTRA_ADAPTER_MANIFEST="+adapterManifestPath))
 
 	mcpSession := startMCPStdioSession(t, binaries.orchestraPath, masterHTTPSURL, bearerToken, "tls-orchestrator", "--tls-ca", certificatePath)
 
@@ -1519,6 +1591,7 @@ func TestTLSEndToEndWithEmbeddedLocalWorker(t *testing.T) {
 	}
 
 	cliEnvironment := buildWorkerEnvironment(
+		t,
 		fakeHarnesses,
 		"ORCHESTRA_ENDPOINT="+masterHTTPSURL,
 		"ORCHESTRA_TOKEN="+bearerToken,
@@ -1597,7 +1670,7 @@ func TestAntigravityBuiltInACPAndNativeEndToEnd(t *testing.T) {
 	initializeGitRepository(t, canonicalRepositoryPath)
 
 	workerDataRoot := filepath.Join(t.TempDir(), "agy-worker-data")
-	workerEnvironment := buildWorkerEnvironment(fakeHarnesses, "ORCHESTRA_DATA_ROOT="+workerDataRoot)
+	workerEnvironment := buildWorkerEnvironment(t, fakeHarnesses, "ORCHESTRA_DATA_ROOT="+workerDataRoot)
 
 	masterProcess := startManagedProcess(t, "agy-master", binaries.orchestraPath, []string{
 		"master",
@@ -1870,7 +1943,7 @@ func TestSystemAgentRoomsJSONLMirrorAndEndOfTurnNudgeFollowUp(t *testing.T) {
 	initializeGitRepository(t, repositoryBeta)
 
 	workerDataRoot := filepath.Join(t.TempDir(), "room-worker-data")
-	workerEnvironment := buildWorkerEnvironment(fakeHarnesses, "ORCHESTRA_DATA_ROOT="+workerDataRoot)
+	workerEnvironment := buildWorkerEnvironment(t, fakeHarnesses, "ORCHESTRA_DATA_ROOT="+workerDataRoot)
 
 	masterProcess := startManagedProcess(t, "room-master", binaries.orchestraPath, []string{
 		"master",
@@ -2127,7 +2200,7 @@ func TestSystemAgentMailCrossSessionPushAndInstanceWakeReply(t *testing.T) {
 	initializeGitRepository(t, repositoryBackend)
 
 	workerDataRoot := filepath.Join(t.TempDir(), "mail-worker-data")
-	workerEnvironment := buildWorkerEnvironment(fakeHarnesses, "ORCHESTRA_DATA_ROOT="+workerDataRoot)
+	workerEnvironment := buildWorkerEnvironment(t, fakeHarnesses, "ORCHESTRA_DATA_ROOT="+workerDataRoot)
 
 	masterProcess := startManagedProcess(t, "mail-master", binaries.orchestraPath, []string{
 		"master",
@@ -2551,7 +2624,7 @@ func TestSlaveSelfUpdateInPlacePreservesPIDAndACPResidentSession(t *testing.T) {
 	repositoryPath := filepath.Join(canonicalRoots[0], "service-repo")
 	initializeGitRepository(t, repositoryPath)
 
-	workerEnvironment := buildWorkerEnvironment(fakeHarnesses)
+	workerEnvironment := buildWorkerEnvironment(t, fakeHarnesses)
 	masterEnvironment := append(
 		slices.Clone(workerEnvironment),
 		"ORCHESTRA_RELEASE_API_URL="+releaseServer.URL,
@@ -2935,7 +3008,7 @@ concurrency = 6
 `, masterBaseURL, listenAddress)
 	require.NoError(t, os.WriteFile(configPath, []byte(configContent), 0o600))
 
-	sharedEnvironment := buildWorkerEnvironment(fakeHarnesses, "HOME="+homeDirectory)
+	sharedEnvironment := buildWorkerEnvironment(t, fakeHarnesses, "HOME="+homeDirectory)
 
 	// Start master and default slave with zero flags (`orchestra master` and `orchestra slave`),
 	// plus a second slave selecting `--profile gpu`.
@@ -2981,4 +3054,137 @@ concurrency = 6
 			gpuDetail.RepositoryReport != nil &&
 			len(gpuDetail.RepositoryReport.Repositories) == 1
 	}, 15*time.Second, 100*time.Millisecond, "master:\n%s\ndefault-slave:\n%s\ngpu-slave:\n%s", masterProcess.logs(), defaultSlaveProcess.logs(), gpuSlaveProcess.logs())
+}
+
+func TestSystemTestIsolationAndSlaveRemoteDiscovery(t *testing.T) {
+	binaries := ensureCompiledBinaries(t)
+	fakeHarnesses := installFakeHarnesses(t, binaries.fakeHarnessPath)
+
+	// Guard parent process HOME and XDG_DATA_HOME with sentinel connection.json files
+	// to prove default systemtest environments never touch the host's real discovery state.
+	parentHome := t.TempDir()
+	parentXDGData := filepath.Join(t.TempDir(), "parent-xdg-data")
+	parentHomeConnectionPath := filepath.Join(parentHome, ".local", "share", "orchestra", "connection.json")
+	parentXDGConnectionPath := filepath.Join(parentXDGData, "orchestra", "connection.json")
+	t.Setenv("HOME", parentHome)
+	t.Setenv("XDG_DATA_HOME", parentXDGData)
+	t.Setenv("orchestra_connection_file", parentHomeConnectionPath)
+	t.Setenv("CONTROL_ENDPOINT", "http://127.0.0.1:1")
+
+	sanitizedEnvironment := buildIsolatedBaseEnvironment(t)
+	for _, entry := range sanitizedEnvironment {
+		key, _, _ := strings.Cut(entry, "=")
+		assert.NotEqual(t, "CONTROL_ENDPOINT", strings.ToUpper(key), "CONTROL_ENDPOINT must be stripped")
+		if strings.EqualFold(key, "ORCHESTRA_CONNECTION_FILE") {
+			assert.Equal(t, "ORCHESTRA_CONNECTION_FILE=none", entry, "lowercase orchestra_connection_file must not leak through")
+		}
+	}
+
+	sentinelContent := []byte("{\"endpoint\":\"http://100.77.10.50:8787\",\"authMode\":\"tailscale\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}\n")
+	require.NoError(t, os.MkdirAll(filepath.Dir(parentHomeConnectionPath), 0o700))
+	require.NoError(t, os.WriteFile(parentHomeConnectionPath, sentinelContent, 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Dir(parentXDGConnectionPath), 0o700))
+	require.NoError(t, os.WriteFile(parentXDGConnectionPath, sentinelContent, 0o600))
+
+	// 1. Start a remote master using default isolated buildWorkerEnvironment (no explicit --connection-file).
+	const remoteToken = "remote-master-system-token"
+	remoteListenAddress := allocateFreeLoopbackAddress(t)
+	remoteBaseURL := "http://" + remoteListenAddress
+	remoteMasterProcess := startManagedProcess(t, "remote-master", binaries.orchestraPath, []string{
+		"master",
+		"--listen", remoteListenAddress,
+		"--token", remoteToken,
+		"--data-dir", filepath.Join(t.TempDir(), "remote-master-state"),
+	}, buildWorkerEnvironment(t, fakeHarnesses))
+	waitForMasterReady(t, remoteBaseURL, remoteMasterProcess)
+
+	// 2. Simulate a worker host with its own isolated HOME/XDG_DATA_HOME running `orchestra slave`
+	// connected to the remote master.
+	workerHostHome := t.TempDir()
+	workerHostXDGData := filepath.Join(t.TempDir(), "worker-host-xdg-data")
+	workerHostEnvironment := buildWorkerEnvironment(
+		t,
+		fakeHarnesses,
+		"HOME="+workerHostHome,
+		"XDG_DATA_HOME="+workerHostXDGData,
+		"ORCHESTRA_CONFIG=none",
+	)
+
+	workspaceRoot := filepath.Join(t.TempDir(), "worker-workspaces")
+	require.NoError(t, os.MkdirAll(workspaceRoot, 0o755))
+	canonicalRoots, err := slave.CanonicalizeWorkspaceRoots([]string{workspaceRoot})
+	require.NoError(t, err)
+
+	slaveProcess := startManagedProcess(t, "remote-connected-slave", binaries.orchestraPath, []string{
+		"slave",
+		"--endpoint", remoteBaseURL,
+		"--token", remoteToken,
+		"--id", "worker-remote-box",
+		"--name", "Remote Box",
+		"--workspace-root", canonicalRoots[0],
+		"--data-root", filepath.Join(t.TempDir(), "worker-data"),
+		"--claude-acp-auth-mode", "local-subscription",
+		"--acp-adapter", fakeHarnesses.claudeACPArgument,
+	}, workerHostEnvironment)
+
+	workerHostMasterConn := filepath.Join(workerHostXDGData, "orchestra", "connection.json")
+	workerHostSlaveConn := localstate.SlaveProcessConnectionFilePath(workerHostMasterConn, slaveProcess.command.Process.Pid)
+
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(workerHostSlaveConn)
+		return readErr == nil && found && state.Endpoint == remoteBaseURL && state.ProcessID == slaveProcess.command.Process.Pid
+	}, 15*time.Second, 50*time.Millisecond, "slave logs:\n%s", slaveProcess.logs())
+
+	_, statErr := os.Stat(workerHostMasterConn)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
+
+	// Zero-flag `orchestra status` on the worker host discovers the remote master via slave-connection.json.
+	require.Eventually(t, func() bool {
+		statusOut, _ := invokeOrchestraCLI(t, binaries.orchestraPath, workerHostEnvironment, "status")
+		return strings.Contains(statusOut, "worker-remote-box")
+	}, 15*time.Second, 100*time.Millisecond)
+
+	// 3. Start a real local master OS process on the same worker host -> live local master takes precedence.
+	const localToken = "local-master-system-token"
+	localListenAddress := allocateFreeLoopbackAddress(t)
+	localBaseURL := "http://" + localListenAddress
+	localMasterProcess := startManagedProcess(t, "local-master", binaries.orchestraPath, []string{
+		"master",
+		"--listen", localListenAddress,
+		"--token", localToken,
+		"--data-dir", filepath.Join(t.TempDir(), "local-master-state"),
+	}, workerHostEnvironment)
+	waitForMasterReady(t, localBaseURL, localMasterProcess)
+
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(workerHostMasterConn)
+		return readErr == nil && found && state.Endpoint == localBaseURL && state.ProcessID == localMasterProcess.command.Process.Pid
+	}, 10*time.Second, 50*time.Millisecond)
+
+	statusOut, _ := invokeOrchestraCLI(t, binaries.orchestraPath, workerHostEnvironment, "status")
+	assert.Contains(t, statusOut, "0 connected / 0 total")
+
+	// 4. Stop the local master OS process (its PID actually exits) -> zero-flag CLI falls back to the live slave's remote master.
+	localMasterProcess.stop()
+
+	statusOut, _ = invokeOrchestraCLI(t, binaries.orchestraPath, workerHostEnvironment, "status")
+	assert.Contains(t, statusOut, "worker-remote-box")
+
+	// 5. Verify parent process sentinel connection.json files were never modified or accompanied by slave-connection.json.
+	afterHomeBytes, err := os.ReadFile(parentHomeConnectionPath)
+	require.NoError(t, err)
+	assert.Equal(t, sentinelContent, afterHomeBytes)
+
+	afterXDGBytes, err := os.ReadFile(parentXDGConnectionPath)
+	require.NoError(t, err)
+	assert.Equal(t, sentinelContent, afterXDGBytes)
+
+	_, parentHomeSlaveErr := os.Stat(localstate.SlaveConnectionFilePath(parentHomeConnectionPath))
+	require.ErrorIs(t, parentHomeSlaveErr, os.ErrNotExist)
+	_, parentHomeSlavesDirErr := os.Stat(localstate.SlaveConnectionsDirectory(parentHomeConnectionPath))
+	require.ErrorIs(t, parentHomeSlavesDirErr, os.ErrNotExist)
+	_, parentXDGSlaveErr := os.Stat(localstate.SlaveConnectionFilePath(parentXDGConnectionPath))
+	require.ErrorIs(t, parentXDGSlaveErr, os.ErrNotExist)
+	_, parentXDGSlavesDirErr := os.Stat(localstate.SlaveConnectionsDirectory(parentXDGConnectionPath))
+	require.ErrorIs(t, parentXDGSlavesDirErr, os.ErrNotExist)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cafecito-games/Orchestra/internal/harness"
+	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/workspace"
 )
@@ -369,6 +371,132 @@ func TestParseConfiguration_DefaultsWorkspaceRootToWorkingDirectory(t *testing.T
 	)
 	require.NoError(t, err)
 	require.Equal(t, expectedRoots, configuration.WorkspaceRoots)
+}
+
+func TestParseConfiguration_ResolvesRelativeTLSCACertPath(t *testing.T) {
+	workingDirectory := t.TempDir()
+	certificatesDirectory := filepath.Join(workingDirectory, "certs")
+	require.NoError(t, os.MkdirAll(certificatesDirectory, 0o755))
+
+	testServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer testServer.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: testServer.Certificate().Raw,
+	})
+	caFilePath := filepath.Join(certificatesDirectory, "ca.pem")
+	require.NoError(t, os.WriteFile(caFilePath, caPEM, 0o600))
+
+	t.Chdir(workingDirectory)
+
+	relativeCAPath := filepath.Join("certs", "ca.pem")
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--tls-ca", relativeCAPath},
+		func(string) (string, bool) { return "", false },
+	)
+	require.NoError(t, err)
+	assert.True(t, filepath.IsAbs(configuration.TLSCACert))
+	expectedAbsolutePath, err := filepath.Abs(relativeCAPath)
+	require.NoError(t, err)
+	assert.Equal(t, expectedAbsolutePath, configuration.TLSCACert)
+}
+
+func TestParseConfiguration_ExplicitTLSInsecureFalsePreventsDiscoveryOverride(t *testing.T) {
+	workingDirectory := t.TempDir()
+	connectionPath := filepath.Join(t.TempDir(), "connection.json")
+	require.NoError(t, localstate.WriteConnectionState(connectionPath, localstate.ConnectionState{
+		Endpoint:    "https://127.0.0.1:8787",
+		Token:       "discovered-token",
+		TLSInsecure: true,
+		Source:      localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--connection-file", connectionPath},
+		func(name string) (string, bool) {
+			if name == "ORCHESTRA_TLS_INSECURE" {
+				return "false", true
+			}
+			return "", false
+		},
+	)
+	require.NoError(t, err)
+	assert.True(t, configuration.TLSExplicit)
+	assert.False(t, configuration.TLSInsecure)
+}
+
+func TestParseConfiguration_SurvivesMissingDiscoveredCAFile(t *testing.T) {
+	workingDirectory := t.TempDir()
+	connectionPath := filepath.Join(t.TempDir(), "connection.json")
+	missingCAPath := filepath.Join(t.TempDir(), "deleted-ca.pem")
+	require.NoError(t, localstate.WriteConnectionState(connectionPath, localstate.ConnectionState{
+		Endpoint:  "https://127.0.0.1:8787",
+		Token:     "stale-discovered-token",
+		TLSCACert: missingCAPath,
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--connection-file", connectionPath},
+		func(string) (string, bool) { return "", false },
+	)
+	require.NoError(t, err, "missing discovered CA file must not abort slave startup before fallback discovery")
+	assert.False(t, configuration.TLSExplicit)
+	assert.Empty(t, configuration.TLSCACert)
+	assert.Nil(t, configuration.HTTPClient)
+
+	// Explicit --tls-ca pointing to a missing file MUST still fail fast.
+	_, explicitErr := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--tls-ca", missingCAPath},
+		func(string) (string, bool) { return "", false },
+	)
+	require.Error(t, explicitErr)
+}
+
+func TestControlAgentWebSocketURL_PreservesEscapedPathPrefix(t *testing.T) {
+	testCases := []struct {
+		name     string
+		endpoint string
+		expected string
+	}{
+		{
+			name:     "preserves %2F inside path prefix",
+			endpoint: "https://gateway.example/team%2Fblue",
+			expected: "wss://gateway.example/team%2Fblue/control-agent",
+		},
+		{
+			name:     "preserves trailing %2F without stripping it",
+			endpoint: "https://gateway.example/team%2F",
+			expected: "wss://gateway.example/team%2F/control-agent",
+		},
+		{
+			name:     "trims literal trailing slash after %2F",
+			endpoint: "https://gateway.example/team%2F/",
+			expected: "wss://gateway.example/team%2F/control-agent",
+		},
+		{
+			name:     "preserves existing /control-agent suffix with escaped prefix",
+			endpoint: "wss://gateway.example/team%2Fblue/control-agent",
+			expected: "wss://gateway.example/team%2Fblue/control-agent",
+		},
+		{
+			name:     "appends /control-agent when escaped %2Fcontrol-agent is part of segment",
+			endpoint: "wss://gateway.example/team%2Fcontrol-agent",
+			expected: "wss://gateway.example/team%2Fcontrol-agent/control-agent",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			client := &Client{endpoint: testCase.endpoint}
+			resolved, err := client.controlAgentWebSocketURL()
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expected, resolved)
+		})
+	}
 }
 
 func TestParseConfiguration_RequireACPAndFallbackConflict(t *testing.T) {

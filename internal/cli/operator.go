@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -23,10 +24,20 @@ import (
 
 const operatorRequestTimeout = 30 * time.Second
 
+type cachedOperatorTarget struct {
+	once        sync.Once
+	endpoint    string
+	token       string
+	tlsCACert   string
+	tlsInsecure bool
+	err         error
+}
+
 type operatorConnectionFlags struct {
 	flagSet                 *flag.FlagSet
 	rawLookupEnvironment    func(string) (string, bool)
 	profileApplied          *bool
+	resolvedState           *cachedOperatorTarget
 	endpointFromEnvironment string
 	tokenFromEnvironment    string
 	tlsExplicitEnvironment  bool
@@ -50,8 +61,8 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 	tokenFromEnvironment := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TOKEN")
 	defaultToken := tokenFromEnvironment
 	defaultTLSCACert := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_CA")
-	defaultTLSInsecure := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_INSECURE") == "1" ||
-		strings.EqualFold(firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_INSECURE"), "true")
+	tlsInsecureFromEnvironment := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_INSECURE")
+	defaultTLSInsecure := tlsInsecureFromEnvironment == "1" || strings.EqualFold(tlsInsecureFromEnvironment, "true")
 
 	configFile := flagSet.String("config", "", "Path to Orchestra TOML config file (default ~/.orchestra/config.toml)")
 	profile := flagSet.String("profile", "", "Configuration profile name in config.toml (default \"default\")")
@@ -68,9 +79,10 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 		flagSet:                 flagSet,
 		rawLookupEnvironment:    lookupEnvironment,
 		profileApplied:          &applied,
+		resolvedState:           &cachedOperatorTarget{},
 		endpointFromEnvironment: endpointFromEnvironment,
 		tokenFromEnvironment:    tokenFromEnvironment,
-		tlsExplicitEnvironment:  defaultTLSCACert != "" || defaultTLSInsecure,
+		tlsExplicitEnvironment:  defaultTLSCACert != "" || tlsInsecureFromEnvironment != "",
 		configFile:              configFile,
 		profile:                 profile,
 		connectionFile:          connectionFile,
@@ -83,6 +95,24 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 }
 
 func (connection operatorConnectionFlags) resolvedTarget() (string, string, string, bool, error) {
+	if connection.resolvedState == nil {
+		return connection.computeResolvedTarget()
+	}
+	connection.resolvedState.once.Do(func() {
+		connection.resolvedState.endpoint,
+			connection.resolvedState.token,
+			connection.resolvedState.tlsCACert,
+			connection.resolvedState.tlsInsecure,
+			connection.resolvedState.err = connection.computeResolvedTarget()
+	})
+	return connection.resolvedState.endpoint,
+		connection.resolvedState.token,
+		connection.resolvedState.tlsCACert,
+		connection.resolvedState.tlsInsecure,
+		connection.resolvedState.err
+}
+
+func (connection operatorConnectionFlags) computeResolvedTarget() (string, string, string, bool, error) {
 	if connection.flagSet != nil && connection.profileApplied != nil && !*connection.profileApplied {
 		cliFlags := map[string]bool{}
 		connection.flagSet.Visit(func(visited *flag.Flag) {
@@ -119,7 +149,23 @@ func (connection operatorConnectionFlags) resolvedTarget() (string, string, stri
 	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || connection.tlsExplicitEnvironment
 
 	if connectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
-		if discovered, found, readErr := localstate.ReadConnectionState(connectionFilePath); readErr == nil && found {
+		fallbackConnectionFile := ""
+		if !explicitFlags["connection-file"] {
+			fallbackConnectionFile = localstate.ResolveLegacyHomeConnectionFilePath(connection.rawLookupEnvironment)
+		}
+		var discovered localstate.ConnectionState
+		var found bool
+		var readErr error
+		if endpointExplicit {
+			comparableEndpoint := endpoint
+			if normalizedBaseURL, baseErr := resolveHTTPBaseURL(endpoint); baseErr == nil {
+				comparableEndpoint = normalizedBaseURL
+			}
+			discovered, _, found, readErr = localstate.FindMatchingConnectionState(connectionFilePath, fallbackConnectionFile, comparableEndpoint)
+		} else {
+			discovered, _, found, readErr = localstate.ResolveActiveConnectionStateWithFallback(connectionFilePath, fallbackConnectionFile)
+		}
+		if readErr == nil && found {
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				endpoint = strings.TrimSpace(discovered.Endpoint)
 			}
@@ -281,18 +327,25 @@ func resolveHTTPBaseURL(rawEndpoint string) (string, error) {
 		return "", errors.New("endpoint is not a valid URL")
 	}
 	switch parsed.Scheme {
-	case "ws":
-		parsed.Scheme = "http"
-	case "wss":
-		parsed.Scheme = "https"
+	case "ws", "wss":
+		for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
+			if parsed.RawPath != "" {
+				if rawPrefix, found := strings.CutSuffix(parsed.RawPath, leafSuffix); found {
+					parsed.RawPath = rawPrefix
+					parsed.Path = strings.TrimSuffix(parsed.Path, leafSuffix)
+					break
+				}
+			} else if prefix, found := strings.CutSuffix(parsed.Path, leafSuffix); found {
+				parsed.Path = prefix
+				break
+			}
+		}
+		return localstate.NormalizeEndpointURL(parsed.String()), nil
 	case "http", "https":
+		return localstate.NormalizeEndpointURL(trimmed), nil
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsed.Scheme)
 	}
-	parsed.Path = ""
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return strings.TrimRight(parsed.String(), "/"), nil
 }
 
 func runStatus(

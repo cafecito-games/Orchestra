@@ -122,7 +122,7 @@ func defaultSetupDataRoot(lookupEnvironment func(string) (string, bool)) string 
 	if configured := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_DATA_ROOT"); configured != "" {
 		return configured
 	}
-	return setup.DefaultDataRoot()
+	return setup.DefaultDataRootForEnvironment(lookupEnvironment)
 }
 
 func runSetupPlan(
@@ -647,7 +647,11 @@ func runDoctor(
 		explicitFlags[visited.Name] = true
 	})
 	if !explicitFlags["endpoint"] && !explicitFlags["control-endpoint"] && endpointFromEnvironment == "" && *connectionFile != "" {
-		if discovered, found, readErr := localstate.ReadConnectionState(*connectionFile); readErr == nil && found && strings.TrimSpace(discovered.Endpoint) != "" {
+		fallbackConnectionFile := ""
+		if !explicitFlags["connection-file"] {
+			fallbackConnectionFile = localstate.ResolveLegacyHomeConnectionFilePath(lookupEnvironment)
+		}
+		if discovered, _, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(*connectionFile, fallbackConnectionFile); readErr == nil && found && strings.TrimSpace(discovered.Endpoint) != "" {
 			*controlEndpoint = strings.TrimSpace(discovered.Endpoint)
 		}
 	}

@@ -13,8 +13,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/cafecito-games/Orchestra/internal/activitylog"
+	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/mcpbridge"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
@@ -429,6 +431,7 @@ func runSlave(
 			return 1
 		}
 		runtimeWorker.Client.SetTarget(configuration.ControlEndpoint, configuration.Token)
+		runtimeWorker.Client.SetHTTPClient(configuration.HTTPClient)
 		logger = logger.WithSecrets(configuration.Token)
 	}
 
@@ -452,6 +455,63 @@ func runSlave(
 	runtimeWorker.Client.SetLogger(func(message string) {
 		logger.Info("update", message)
 	})
+	if !localstate.IsDisabledConnectionFilePath(configuration.ConnectionFilePath) {
+		defer func() {
+			_ = localstate.RemoveSlaveConnectionState(configuration.ConnectionFilePath, os.Getpid())
+		}()
+		var advertiseMutex sync.Mutex
+		var lastAdvertisedEndpoint string
+		runtimeWorker.Client.SetOnAdmitted(func(admittedEndpoint string, admittedToken string) {
+			normalizedEndpoint := localstate.NormalizeControlAgentBaseURL(admittedEndpoint)
+			if normalizedEndpoint == "" {
+				return
+			}
+			authMode := strings.TrimSpace(configuration.AuthMode)
+			if authMode == "" {
+				if strings.TrimSpace(admittedToken) == "" {
+					authMode = tailscaleauth.AuthModeTailscale
+				} else {
+					authMode = tailscaleauth.AuthModeToken
+				}
+			}
+			writtenFile, writeErr := localstate.WriteSlaveConnectionState(configuration.ConnectionFilePath, localstate.ConnectionState{
+				Endpoint:    normalizedEndpoint,
+				AuthMode:    authMode,
+				Token:       admittedToken,
+				TLSCACert:   configuration.TLSCACert,
+				TLSInsecure: configuration.TLSInsecure,
+				ProcessID:   os.Getpid(),
+				Source:      localstate.ConnectionSourceSlave,
+			})
+			if writeErr != nil {
+				logger.Warn(
+					"config",
+					"failed writing slave discovery state",
+					activitylog.String("path", configuration.ConnectionFilePath),
+					activitylog.String("error", writeErr.Error()),
+				)
+				return
+			}
+			advertiseMutex.Lock()
+			changed := normalizedEndpoint != lastAdvertisedEndpoint
+			lastAdvertisedEndpoint = normalizedEndpoint
+			advertiseMutex.Unlock()
+			if changed && writtenFile != "" {
+				logger.Info(
+					"config",
+					"wrote slave discovery state",
+					activitylog.String("file", writtenFile),
+					activitylog.String("endpoint", normalizedEndpoint),
+				)
+			}
+		})
+		runtimeWorker.Client.SetOnDisconnected(func() {
+			advertiseMutex.Lock()
+			lastAdvertisedEndpoint = ""
+			advertiseMutex.Unlock()
+			_ = localstate.RemoveSlaveConnectionState(configuration.ConnectionFilePath, os.Getpid())
+		})
+	}
 	if runErr := runtimeWorker.Client.Run(operationContext); runErr != nil && !errors.Is(runErr, context.Canceled) {
 		logger.Error("slave", "stopped with error", activitylog.String("error", runErr.Error()))
 		return 1

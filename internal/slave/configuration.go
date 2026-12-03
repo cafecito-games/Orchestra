@@ -39,41 +39,45 @@ const (
 var nonSlugCharacters = regexp.MustCompile(`[^a-z0-9-]+`)
 
 type Configuration struct {
-	ConfigFilePath       string
-	Profile              string
-	ControlEndpoint      string
-	EndpointExplicit     bool
-	MasterPort           int
-	TailscaleBinary      string
-	NodeID               string
-	Name                 string
-	Kind                 string
-	WorkspaceRoots       []string
-	ProjectAllowlist     []string
-	Labels               []string
-	Accelerators         []string
-	Toolchains           []readiness.Toolchain
-	MemoryMegabytes      int
-	Concurrency          int
-	InstanceCapacity     int
-	Token                string
-	TokenExplicit        bool
-	TLSExplicit          bool
-	DataRoot             string
-	AdapterManifest      string
-	ACPAdapters          []acpadapter.Override
-	ACPNativeFallback    []string
-	RequireACP           bool
-	DisableSelfUpdate    bool
-	ClaudeACPAuthMode    string
-	ApprovalPolicies     harness.ApprovalPolicies
-	BuiltInACPExecutable string
-	ConnectionFilePath   string
-	LogLevel             activitylog.Level
-	LogFormat            activitylog.Format
-	ActivityLogger       *activitylog.Logger
-	HTTPClient           *http.Client
-	Version              string
+	ConfigFilePath           string
+	Profile                  string
+	ControlEndpoint          string
+	EndpointExplicit         bool
+	MasterPort               int
+	TailscaleBinary          string
+	NodeID                   string
+	Name                     string
+	Kind                     string
+	WorkspaceRoots           []string
+	ProjectAllowlist         []string
+	Labels                   []string
+	Accelerators             []string
+	Toolchains               []readiness.Toolchain
+	MemoryMegabytes          int
+	Concurrency              int
+	InstanceCapacity         int
+	Token                    string
+	AuthMode                 string
+	TokenExplicit            bool
+	TLSCACert                string
+	TLSInsecure              bool
+	TLSExplicit              bool
+	DataRoot                 string
+	AdapterManifest          string
+	ACPAdapters              []acpadapter.Override
+	ACPNativeFallback        []string
+	RequireACP               bool
+	DisableSelfUpdate        bool
+	ClaudeACPAuthMode        string
+	ApprovalPolicies         harness.ApprovalPolicies
+	BuiltInACPExecutable     string
+	ConnectionFilePath       string
+	LegacyConnectionFilePath string
+	LogLevel                 activitylog.Level
+	LogFormat                activitylog.Format
+	ActivityLogger           *activitylog.Logger
+	HTTPClient               *http.Client
+	Version                  string
 }
 
 type Runtime struct {
@@ -139,8 +143,8 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	defaultManifest := firstEnvironment(lookupEnvironment, "ORCHESTRA_ADAPTER_MANIFEST")
 	defaultClaudeAuthMode := firstEnvironment(lookupEnvironment, "ORCHESTRA_CLAUDE_ACP_AUTH_MODE")
 	defaultTLSCACert := firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_CA")
-	defaultTLSInsecure := firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_INSECURE") == "1" ||
-		strings.EqualFold(firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_INSECURE"), "true")
+	tlsInsecureFromEnvironment := firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_INSECURE")
+	defaultTLSInsecure := tlsInsecureFromEnvironment == "1" || strings.EqualFold(tlsInsecureFromEnvironment, "true")
 	defaultVerbose := firstEnvironment(lookupEnvironment, "ORCHESTRA_VERBOSE") == "1" ||
 		strings.EqualFold(firstEnvironment(lookupEnvironment, "ORCHESTRA_VERBOSE"), "true")
 	defaultLogLevelRaw := firstEnvironment(lookupEnvironment, "ORCHESTRA_LOG_LEVEL")
@@ -300,7 +304,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 
 	endpointExplicit := explicitFlags["endpoint"] || explicitFlags["control-endpoint"] || endpointFromEnvironment != ""
 	tokenExplicit := explicitFlags["token"] || tokenFromEnvironment != ""
-	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || defaultTLSCACert != "" || defaultTLSInsecure
+	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || defaultTLSCACert != "" || tlsInsecureFromEnvironment != ""
 	configuration.EndpointExplicit = endpointExplicit
 	configuration.TokenExplicit = tokenExplicit
 	configuration.TLSExplicit = tlsExplicit
@@ -309,13 +313,33 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 		return Configuration{}, errors.New("master-port must be between 1 and 65535")
 	}
 
+	if !explicitFlags["connection-file"] {
+		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
+	}
+
 	if configuration.ConnectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
-		if discovered, found, readErr := localstate.ReadConnectionState(configuration.ConnectionFilePath); readErr == nil && found {
+		var discovered localstate.ConnectionState
+		var found bool
+		var readErr error
+		if endpointExplicit {
+			discovered, _, found, readErr = localstate.FindMatchingConnectionState(
+				configuration.ConnectionFilePath,
+				configuration.LegacyConnectionFilePath,
+				localstate.NormalizeControlAgentBaseURL(configuration.ControlEndpoint),
+			)
+		} else {
+			discovered, found, readErr = localstate.ReadConnectionState(configuration.ConnectionFilePath)
+			if (readErr != nil || !found) && configuration.LegacyConnectionFilePath != "" {
+				discovered, found, readErr = localstate.ReadConnectionState(configuration.LegacyConnectionFilePath)
+			}
+		}
+		if readErr == nil && found {
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				configuration.ControlEndpoint = strings.TrimSpace(discovered.Endpoint)
 			}
 			if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
 				configuration.Token = strings.TrimSpace(discovered.Token)
+				configuration.AuthMode = discovered.AuthMode
 			}
 			if !tlsExplicit {
 				if strings.TrimSpace(discovered.TLSCACert) != "" {
@@ -418,15 +442,27 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 	configuration.ApprovalPolicies = policies
 
-	resolvedDataRoot, err := resolveDataRootPath(configuration.DataRoot)
+	resolvedDataRoot, err := resolveDataRootPath(configuration.DataRoot, rawLookupEnvironment)
 	if err != nil {
 		return Configuration{}, err
 	}
 	configuration.DataRoot = resolvedDataRoot
-	if tlsCACert != "" || tlsInsecure {
-		httpClient, tlsErr := protocol.BuildHTTPClient(tlsCACert, tlsInsecure, 0)
+	configuration.TLSCACert = strings.TrimSpace(tlsCACert)
+	if configuration.TLSCACert != "" && !filepath.IsAbs(configuration.TLSCACert) {
+		if absoluteCACert, absErr := filepath.Abs(configuration.TLSCACert); absErr == nil {
+			configuration.TLSCACert = absoluteCACert
+		}
+	}
+	configuration.TLSInsecure = tlsInsecure
+	if configuration.TLSCACert != "" || configuration.TLSInsecure {
+		httpClient, tlsErr := protocol.BuildHTTPClient(configuration.TLSCACert, configuration.TLSInsecure, 0)
 		if tlsErr != nil {
-			return Configuration{}, tlsErr
+			if configuration.TLSExplicit {
+				return Configuration{}, tlsErr
+			}
+			configuration.TLSCACert = ""
+			configuration.TLSInsecure = false
+			httpClient = nil
 		}
 		configuration.HTTPClient = httpClient
 	}
@@ -454,7 +490,7 @@ func BuildRuntime(operationContext context.Context, configuration Configuration)
 		configuration.Kind = DefaultKind
 	}
 	if configuration.DataRoot == "" {
-		resolvedRoot, err := resolveDataRootPath("")
+		resolvedRoot, err := resolveDataRootPath("", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -875,10 +911,10 @@ func VerifyWorkspaceWithinRoots(roots []string, targetDirectory string) (string,
 	return "", fmt.Errorf("workspace %s is outside this slave node's allowed roots", cleanTarget)
 }
 
-func resolveDataRootPath(configured string) (string, error) {
+func resolveDataRootPath(configured string, lookupEnvironment func(string) (string, bool)) (string, error) {
 	target := strings.TrimSpace(configured)
 	if target == "" {
-		target = setup.DefaultDataRoot()
+		target = setup.DefaultDataRootForEnvironment(lookupEnvironment)
 	}
 	return filepath.Abs(target)
 }

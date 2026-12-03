@@ -13,6 +13,7 @@ import (
 
 	"github.com/cafecito-games/Orchestra/internal/activitylog"
 	"github.com/cafecito-games/Orchestra/internal/localstate"
+	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/tailscaleauth"
 )
@@ -127,32 +128,90 @@ func tryResolveLocalMaster(
 	configuration *slave.Configuration,
 	logger *activitylog.Logger,
 ) bool {
-	if strings.TrimSpace(configuration.ConnectionFilePath) == "" {
-		return false
+	candidatePaths := []string{strings.TrimSpace(configuration.ConnectionFilePath)}
+	if legacyPath := strings.TrimSpace(configuration.LegacyConnectionFilePath); legacyPath != "" {
+		candidatePaths = append(candidatePaths, legacyPath)
 	}
-	discovered, found, err := localstate.ReadConnectionState(configuration.ConnectionFilePath)
-	if err != nil || !found || discovered.Endpoint == "" {
-		return false
+	var liveCandidates []localstate.ConnectionState
+	var staleCandidates []localstate.ConnectionState
+	for _, candidatePath := range candidatePaths {
+		if candidatePath == "" {
+			continue
+		}
+		discovered, found, err := localstate.ReadConnectionState(candidatePath)
+		if err != nil || !found || discovered.Endpoint == "" {
+			continue
+		}
+		if discovered.ProcessID > 0 && localstate.IsProcessAlive(discovered.ProcessID) {
+			liveCandidates = append(liveCandidates, discovered)
+		} else {
+			staleCandidates = append(staleCandidates, discovered)
+		}
 	}
-	if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, configuration.HTTPClient, localMasterProbeTimeout); !ok {
-		return false
+
+	if len(liveCandidates) == 2 &&
+		localstate.EndpointsMatch(liveCandidates[0].Endpoint, liveCandidates[1].Endpoint) {
+		firstUpdatedAt, firstErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(liveCandidates[0].UpdatedAt))
+		secondUpdatedAt, secondErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(liveCandidates[1].UpdatedAt))
+		if secondErr == nil && (firstErr != nil || secondUpdatedAt.After(firstUpdatedAt)) {
+			liveCandidates[0], liveCandidates[1] = liveCandidates[1], liveCandidates[0]
+		}
 	}
-	configuration.ControlEndpoint = discovered.Endpoint
-	if !configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, tailscaleauth.AuthModeTailscale)) {
-		configuration.Token = discovered.Token
+
+	orderedCandidates := make([]localstate.ConnectionState, 0, len(liveCandidates)+len(staleCandidates))
+	orderedCandidates = append(orderedCandidates, liveCandidates...)
+	orderedCandidates = append(orderedCandidates, staleCandidates...)
+	for _, discovered := range orderedCandidates {
+		probeClient := configuration.HTTPClient
+		createdProbeClient := false
+		if !configuration.TLSExplicit {
+			candidateClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0)
+			if tlsErr != nil {
+				continue
+			}
+			probeClient = candidateClient
+			createdProbeClient = true
+		}
+		if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, probeClient, localMasterProbeTimeout); !ok {
+			if createdProbeClient && probeClient != nil {
+				probeClient.CloseIdleConnections()
+			}
+			continue
+		}
+		configuration.ControlEndpoint = discovered.Endpoint
+		configuration.AuthMode = discovered.AuthMode
+		if !configuration.TokenExplicit {
+			configuration.Token = discovered.Token
+		}
+		if !configuration.TLSExplicit {
+			configuration.TLSCACert = discovered.TLSCACert
+			configuration.TLSInsecure = discovered.TLSInsecure
+			configuration.HTTPClient = probeClient
+		}
+		logger.Info(
+			"discovery",
+			"connected to local orchestra master from discovery state",
+			activitylog.String("endpoint", discovered.Endpoint),
+		)
+		return true
 	}
-	logger.Info(
-		"discovery",
-		"connected to local orchestra master from discovery state",
-		activitylog.String("endpoint", discovered.Endpoint),
-	)
-	return true
+	return false
 }
 
 func applyDiscoveredMaster(configuration *slave.Configuration, chosen tailscaleauth.DiscoveredMaster) {
+	sameEndpoint := localstate.EndpointsMatch(
+		localstate.NormalizeControlAgentBaseURL(configuration.ControlEndpoint),
+		chosen.Endpoint,
+	)
 	configuration.ControlEndpoint = chosen.Endpoint
-	if !configuration.TokenExplicit && strings.EqualFold(chosen.AuthMode, tailscaleauth.AuthModeTailscale) {
+	configuration.AuthMode = chosen.AuthMode
+	if !configuration.TokenExplicit && (!sameEndpoint || strings.EqualFold(chosen.AuthMode, tailscaleauth.AuthModeTailscale)) {
 		configuration.Token = ""
+	}
+	if !configuration.TLSExplicit && !sameEndpoint {
+		configuration.TLSCACert = ""
+		configuration.TLSInsecure = false
+		configuration.HTTPClient = nil
 	}
 }
 

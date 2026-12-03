@@ -39,20 +39,21 @@ const (
 )
 
 type Configuration struct {
-	ConfigFilePath     string
-	Profile            string
-	Endpoint           string
-	Token              string
-	ClientID           string
-	MailName           string
-	MailHost           string
-	Workspace          string
-	ProcessID          int
-	HTTPClient         *http.Client
-	ConnectionFilePath string
-	EndpointExplicit   bool
-	TokenExplicit      bool
-	TLSExplicit        bool
+	ConfigFilePath           string
+	Profile                  string
+	Endpoint                 string
+	Token                    string
+	ClientID                 string
+	MailName                 string
+	MailHost                 string
+	Workspace                string
+	ProcessID                int
+	HTTPClient               *http.Client
+	ConnectionFilePath       string
+	LegacyConnectionFilePath string
+	EndpointExplicit         bool
+	TokenExplicit            bool
+	TLSExplicit              bool
 }
 
 func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (string, bool)) (Configuration, error) {
@@ -132,6 +133,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	configuration.EndpointExplicit = environmentEndpoint != ""
 	configuration.TokenExplicit = environmentToken != ""
 	configuration.TLSExplicit = environmentTLSCACert != "" || environmentTLSInsecureRaw != ""
+	connectionFileExplicit := false
 	flagSet.Visit(func(visited *flag.Flag) {
 		switch visited.Name {
 		case "endpoint", "control-endpoint":
@@ -140,11 +142,31 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			configuration.TokenExplicit = true
 		case "tls-ca", "tls-insecure":
 			configuration.TLSExplicit = true
+		case "connection-file":
+			connectionFileExplicit = true
 		}
 	})
+	if !connectionFileExplicit {
+		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
+	}
 
 	if configuration.ConnectionFilePath != "" && (!configuration.EndpointExplicit || !configuration.TokenExplicit || !configuration.TLSExplicit) {
-		if discoveredState, hasDiscoveredState, readErr := localstate.ReadConnectionState(configuration.ConnectionFilePath); readErr == nil && hasDiscoveredState {
+		var discoveredState localstate.ConnectionState
+		var hasDiscoveredState bool
+		var readErr error
+		if configuration.EndpointExplicit {
+			discoveredState, _, hasDiscoveredState, readErr = localstate.FindMatchingConnectionState(
+				configuration.ConnectionFilePath,
+				configuration.LegacyConnectionFilePath,
+				configuration.Endpoint,
+			)
+		} else {
+			discoveredState, _, hasDiscoveredState, readErr = localstate.ResolveActiveConnectionStateWithFallback(
+				configuration.ConnectionFilePath,
+				configuration.LegacyConnectionFilePath,
+			)
+		}
+		if readErr == nil && hasDiscoveredState {
 			if !configuration.EndpointExplicit && discoveredState.Endpoint != "" {
 				configuration.Endpoint = discoveredState.Endpoint
 			}
@@ -182,7 +204,10 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	if tlsCACert != "" || tlsInsecure {
 		httpClient, tlsErr := protocol.BuildHTTPClient(tlsCACert, tlsInsecure, 0)
 		if tlsErr != nil {
-			return Configuration{}, tlsErr
+			if configuration.TLSExplicit {
+				return Configuration{}, tlsErr
+			}
+			httpClient = &http.Client{}
 		}
 		configuration.HTTPClient = httpClient
 	}
@@ -628,7 +653,7 @@ func (bridge *Bridge) invokePostArtifact(
 		return nil, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
 	}
 
-	grantPayload, rpcErr := bridge.callOverWebSocket(operationContext, "post_artifact", forwardedArguments)
+	grantPayload, target, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, "post_artifact", forwardedArguments)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -638,8 +663,7 @@ func (bridge *Bridge) invokePostArtifact(
 		return nil, &protocol.HubRPCError{Code: "internal_error", Message: "malformed post_artifact response"}
 	}
 
-	targetEndpoint, targetToken, httpClient := bridge.activeOrResolvedTarget()
-	uploadURL, err := resolveHTTPURLFromEndpoint(targetEndpoint, grantResult.Upload.Path)
+	uploadURL, err := resolveHTTPURLFromEndpoint(target.endpoint, grantResult.Upload.Path)
 	if err != nil {
 		return nil, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
 	}
@@ -649,10 +673,11 @@ func (bridge *Bridge) invokePostArtifact(
 	}
 	putRequest.ContentLength = int64(len(fileBytes))
 	putRequest.Header.Set("Content-Type", "application/octet-stream")
-	if targetToken != "" {
-		putRequest.Header.Set("Authorization", "Bearer "+targetToken)
+	if target.token != "" {
+		putRequest.Header.Set("Authorization", "Bearer "+target.token)
 	}
 
+	httpClient := target.httpClient
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
@@ -671,16 +696,31 @@ func (bridge *Bridge) invokePostArtifact(
 	return responseBody, nil
 }
 
+type connectionTarget struct {
+	endpoint   string
+	token      string
+	httpClient *http.Client
+}
+
 func (bridge *Bridge) callOverWebSocket(
 	operationContext context.Context,
 	toolName string,
 	rawArguments json.RawMessage,
 ) (json.RawMessage, *protocol.HubRPCError) {
+	result, _, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, toolName, rawArguments)
+	return result, rpcErr
+}
+
+func (bridge *Bridge) callOverWebSocketWithTarget(
+	operationContext context.Context,
+	toolName string,
+	rawArguments json.RawMessage,
+) (json.RawMessage, connectionTarget, *protocol.HubRPCError) {
 	waitConnectContext, cancelWait := context.WithTimeout(operationContext, 10*time.Second)
-	connection, waitErr := bridge.awaitConnection(waitConnectContext)
+	connection, target, waitErr := bridge.awaitConnectionWithTarget(waitConnectContext)
 	cancelWait()
 	if waitErr != nil {
-		return nil, &protocol.HubRPCError{
+		return nil, connectionTarget{}, &protocol.HubRPCError{
 			Code:      "master_unavailable",
 			Message:   "not connected to Orchestra master daemon",
 			Retryable: true,
@@ -711,14 +751,14 @@ func (bridge *Bridge) callOverWebSocket(
 		At:        time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
-		return nil, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
+		return nil, connectionTarget{}, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
 	}
 
 	writeContext, cancelWrite := context.WithTimeout(operationContext, 10*time.Second)
 	writeErr := connection.Write(writeContext, websocket.MessageText, encodedCall)
 	cancelWrite()
 	if writeErr != nil {
-		return nil, &protocol.HubRPCError{
+		return nil, connectionTarget{}, &protocol.HubRPCError{
 			Code:      "master_unavailable",
 			Message:   "failed sending tool call to Orchestra master",
 			Retryable: true,
@@ -731,14 +771,14 @@ func (bridge *Bridge) callOverWebSocket(
 	select {
 	case response := <-responseChannel:
 		if response.Error != nil {
-			return nil, response.Error
+			return nil, connectionTarget{}, response.Error
 		}
 		if len(response.Result) == 0 {
-			return json.RawMessage(`{}`), nil
+			return json.RawMessage(`{}`), target, nil
 		}
-		return response.Result, nil
+		return response.Result, target, nil
 	case <-callContext.Done():
-		return nil, &protocol.HubRPCError{
+		return nil, connectionTarget{}, &protocol.HubRPCError{
 			Code:      "timeout",
 			Message:   "timed out waiting for Orchestra master response",
 			Retryable: true,
@@ -1086,18 +1126,28 @@ func (bridge *Bridge) reattachRememberedThreads(operationContext context.Context
 }
 
 func (bridge *Bridge) awaitConnection(operationContext context.Context) (*websocket.Conn, error) {
+	connection, _, err := bridge.awaitConnectionWithTarget(operationContext)
+	return connection, err
+}
+
+func (bridge *Bridge) awaitConnectionWithTarget(operationContext context.Context) (*websocket.Conn, connectionTarget, error) {
 	for {
 		bridge.connectionMutex.Lock()
 		connection := bridge.connection
+		target := connectionTarget{
+			endpoint:   bridge.activeEndpoint,
+			token:      bridge.activeToken,
+			httpClient: bridge.activeHTTPClient,
+		}
 		readySignal := bridge.connected
 		bridge.connectionMutex.Unlock()
 		if connection != nil {
-			return connection, nil
+			return connection, target, nil
 		}
 		select {
 		case <-readySignal:
 		case <-operationContext.Done():
-			return nil, operationContext.Err()
+			return nil, connectionTarget{}, operationContext.Err()
 		}
 	}
 }
@@ -1128,19 +1178,47 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 	token := bridge.configuration.Token
 	httpClient := bridge.configuration.HTTPClient
 
-	if (!bridge.configuration.EndpointExplicit || !bridge.configuration.TokenExplicit || !bridge.configuration.TLSExplicit) &&
-		strings.TrimSpace(bridge.configuration.ConnectionFilePath) != "" {
-		discovered, found, err := localstate.ReadConnectionState(bridge.configuration.ConnectionFilePath)
+	hasConnectionFile := strings.TrimSpace(bridge.configuration.ConnectionFilePath) != ""
+	if hasConnectionFile {
+		if !bridge.configuration.EndpointExplicit {
+			endpoint = slave.DefaultEndpoint
+		}
+		if !bridge.configuration.TokenExplicit {
+			token = ""
+		}
+		if !bridge.configuration.TLSExplicit {
+			httpClient = &http.Client{}
+		}
+	}
+
+	if hasConnectionFile && (!bridge.configuration.EndpointExplicit || !bridge.configuration.TokenExplicit || !bridge.configuration.TLSExplicit) {
+		var discovered localstate.ConnectionState
+		var found bool
+		var err error
+		if bridge.configuration.EndpointExplicit {
+			discovered, _, found, err = localstate.FindMatchingConnectionState(
+				bridge.configuration.ConnectionFilePath,
+				bridge.configuration.LegacyConnectionFilePath,
+				endpoint,
+			)
+		} else {
+			discovered, _, found, err = localstate.ResolveActiveConnectionStateWithFallback(
+				bridge.configuration.ConnectionFilePath,
+				bridge.configuration.LegacyConnectionFilePath,
+			)
+		}
 		if err == nil && found {
 			if !bridge.configuration.EndpointExplicit && discovered.Endpoint != "" {
 				endpoint = discovered.Endpoint
 			}
-			if !bridge.configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
+			if !bridge.configuration.TokenExplicit {
 				token = discovered.Token
 			}
-			if !bridge.configuration.TLSExplicit && (discovered.TLSCACert != "" || discovered.TLSInsecure) {
+			if !bridge.configuration.TLSExplicit {
 				if discoveredClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0); tlsErr == nil {
 					httpClient = discoveredClient
+				} else {
+					httpClient = &http.Client{}
 				}
 			}
 		}
@@ -1150,20 +1228,6 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 		endpoint = slave.DefaultEndpoint
 	}
 	return endpoint, token, httpClient
-}
-
-func (bridge *Bridge) activeOrResolvedTarget() (string, string, *http.Client) {
-	bridge.connectionMutex.Lock()
-	activeEndpoint := bridge.activeEndpoint
-	activeToken := bridge.activeToken
-	activeHTTPClient := bridge.activeHTTPClient
-	hasActiveConnection := bridge.connection != nil
-	bridge.connectionMutex.Unlock()
-
-	if hasActiveConnection && activeEndpoint != "" {
-		return activeEndpoint, activeToken, activeHTTPClient
-	}
-	return bridge.resolveConnectionTarget()
 }
 
 func orchestratorClientWebSocketURLFromEndpoint(endpoint string) (string, error) {
@@ -1180,7 +1244,17 @@ func orchestratorClientWebSocketURLFromEndpoint(endpoint string) (string, error)
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsedURL.Scheme)
 	}
-	parsedURL.Path = strings.TrimRight(parsedURL.Path, "/") + "/orchestrator-client"
+	if parsedURL.RawPath != "" {
+		trimmedRaw := strings.TrimRight(parsedURL.RawPath, "/")
+		removedCount := len(parsedURL.RawPath) - len(trimmedRaw)
+		parsedURL.RawPath = trimmedRaw + "/orchestrator-client"
+		if removedCount > 0 && removedCount <= len(parsedURL.Path) {
+			parsedURL.Path = parsedURL.Path[:len(parsedURL.Path)-removedCount]
+		}
+		parsedURL.Path += "/orchestrator-client"
+	} else {
+		parsedURL.Path = strings.TrimRight(parsedURL.Path, "/") + "/orchestrator-client"
+	}
 	return parsedURL.String(), nil
 }
 
@@ -1204,6 +1278,31 @@ func resolveHTTPURLFromEndpoint(endpoint string, relativeOrAbsolute string) (str
 	case "http", "https":
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsedBase.Scheme)
+	}
+	if parsedTarget.Scheme == "" && parsedTarget.Host == "" && strings.HasPrefix(parsedTarget.Path, "/") {
+		basePrefix := strings.TrimRight(parsedBase.Path, "/")
+		rawBasePrefix := ""
+		if parsedBase.RawPath != "" {
+			rawBasePrefix = strings.TrimRight(parsedBase.RawPath, "/")
+			removedCount := len(parsedBase.RawPath) - len(rawBasePrefix)
+			basePrefix = parsedBase.Path
+			if removedCount > 0 && removedCount <= len(basePrefix) {
+				basePrefix = basePrefix[:len(basePrefix)-removedCount]
+			}
+		}
+		if basePrefix != "" {
+			targetCopy := *parsedTarget
+			targetCopy.Path = basePrefix + parsedTarget.Path
+			if rawBasePrefix != "" || parsedTarget.RawPath != "" {
+				if rawBasePrefix == "" {
+					rawBasePrefix = strings.TrimRight(parsedBase.EscapedPath(), "/")
+				}
+				targetCopy.RawPath = rawBasePrefix + parsedTarget.EscapedPath()
+			} else {
+				targetCopy.RawPath = ""
+			}
+			return parsedBase.ResolveReference(&targetCopy).String(), nil
+		}
 	}
 	return parsedBase.ResolveReference(parsedTarget).String(), nil
 }
