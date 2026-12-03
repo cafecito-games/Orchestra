@@ -431,9 +431,7 @@ func runSlave(
 			return 1
 		}
 		runtimeWorker.Client.SetTarget(configuration.ControlEndpoint, configuration.Token)
-		if configuration.HTTPClient != nil {
-			runtimeWorker.Client.SetHTTPClient(configuration.HTTPClient)
-		}
+		runtimeWorker.Client.SetHTTPClient(configuration.HTTPClient)
 		logger = logger.WithSecrets(configuration.Token)
 	}
 

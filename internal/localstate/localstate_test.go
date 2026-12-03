@@ -318,17 +318,14 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestrator-client"))
 	assert.Equal(t, "https://gateway.example.net/control-agent", localstate.NormalizeEndpointURL("https://gateway.example.net/control-agent/"))
 
-	// Control-agent base normalization strips /control-agent on both HTTP and WS schemes, never /orchestrator-client.
+	// Control-agent base normalization strips /control-agent only when the raw path literally ends with /control-agent.
 	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("http://master.example:8787/control-agent"))
-	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("ws://master.example:8787/control-agent/"))
+	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("ws://master.example:8787/control-agent"))
+	assert.Equal(t, "http://master.example:8787/control-agent", localstate.NormalizeControlAgentBaseURL("ws://master.example:8787/control-agent/"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestra/control-agent"))
+	assert.Equal(t, "https://gateway.example.net/orchestra/control-agent", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestra/control-agent/"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestrator-client"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestrator-client/control-agent"))
-
-	// Orchestrator-client base normalization strips ONLY /orchestrator-client, never /control-agent.
-	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeOrchestratorClientBaseURL("wss://gateway.example.net/orchestra/orchestrator-client/"))
-	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeOrchestratorClientBaseURL("https://gateway.example.net/orchestra/orchestrator-client"))
-	assert.Equal(t, "https://gateway.example.net/orchestra/control-agent", localstate.NormalizeOrchestratorClientBaseURL("wss://gateway.example.net/orchestra/control-agent"))
 }
 
 func TestWriteConnectionState_ResolvesRelativeTLSCACertToAbsolutePath(t *testing.T) {
@@ -481,6 +478,47 @@ func TestResolveActiveConnectionState_MultipleSlavesSelectsLiveOverStopped(t *te
 	require.True(t, found)
 	assert.Equal(t, liveSlavePath, activePath)
 	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+
+	// Recycled PID on a newer slave record pointing at a closed port must not displace
+	// an older connected slave whose master endpoint is actually listening.
+	var listenConfig net.ListenConfig
+	liveMasterListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = liveMasterListener.Close()
+	})
+	liveMasterEndpoint := "http://" + liveMasterListener.Addr().String()
+
+	closedListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	closedEndpoint := "http://" + closedListener.Addr().String()
+	require.NoError(t, closedListener.Close())
+
+	require.NoError(t, localstate.WriteConnectionState(liveSlavePath, localstate.ConnectionState{
+		Endpoint:  liveMasterEndpoint,
+		AuthMode:  "token",
+		Token:     "connected-slave-token",
+		ProcessID: currentPID,
+		Source:    localstate.ConnectionSourceSlave,
+		UpdatedAt: earlierTime,
+	}))
+	recycledSlavePath := localstate.SlaveConnectionFilePath(masterConnectionPath)
+	require.NoError(t, localstate.WriteConnectionState(recycledSlavePath, localstate.ConnectionState{
+		Endpoint:  closedEndpoint,
+		AuthMode:  "token",
+		Token:     "recycled-slave-token",
+		ProcessID: currentPID,
+		Source:    localstate.ConnectionSourceSlave,
+		UpdatedAt: time.Now().UTC().Add(1 * time.Minute).Format(time.RFC3339Nano),
+	}))
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, liveSlavePath, activePath)
+	assert.Equal(t, liveMasterEndpoint, active.Endpoint)
+	assert.Equal(t, "connected-slave-token", active.Token)
+	require.NoError(t, os.Remove(recycledSlavePath))
 
 	// Clean removal of Slave 1 also prunes dead Slave 2.
 	require.NoError(t, localstate.RemoveSlaveConnectionState(masterConnectionPath, currentPID))

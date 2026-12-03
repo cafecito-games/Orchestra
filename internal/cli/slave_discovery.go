@@ -153,7 +153,7 @@ func tryResolveLocalMaster(
 		}
 		configuration.ControlEndpoint = discovered.Endpoint
 		configuration.AuthMode = discovered.AuthMode
-		if !configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, tailscaleauth.AuthModeTailscale)) {
+		if !configuration.TokenExplicit {
 			configuration.Token = discovered.Token
 		}
 		if !configuration.TLSExplicit {
@@ -172,10 +172,19 @@ func tryResolveLocalMaster(
 }
 
 func applyDiscoveredMaster(configuration *slave.Configuration, chosen tailscaleauth.DiscoveredMaster) {
+	sameEndpoint := localstate.EndpointsMatch(
+		localstate.NormalizeControlAgentBaseURL(configuration.ControlEndpoint),
+		chosen.Endpoint,
+	)
 	configuration.ControlEndpoint = chosen.Endpoint
 	configuration.AuthMode = chosen.AuthMode
-	if !configuration.TokenExplicit && strings.EqualFold(chosen.AuthMode, tailscaleauth.AuthModeTailscale) {
+	if !configuration.TokenExplicit && (!sameEndpoint || strings.EqualFold(chosen.AuthMode, tailscaleauth.AuthModeTailscale)) {
 		configuration.Token = ""
+	}
+	if !configuration.TLSExplicit && !sameEndpoint {
+		configuration.TLSCACert = ""
+		configuration.TLSInsecure = false
+		configuration.HTTPClient = nil
 	}
 }
 

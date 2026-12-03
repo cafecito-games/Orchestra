@@ -156,7 +156,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			configuration.LegacyConnectionFilePath,
 		); readErr == nil && hasDiscoveredState {
 			sameEndpoint := !configuration.EndpointExplicit || localstate.EndpointsMatch(
-				localstate.NormalizeOrchestratorClientBaseURL(configuration.Endpoint),
+				configuration.Endpoint,
 				discoveredState.Endpoint,
 			)
 			if !configuration.EndpointExplicit && discoveredState.Endpoint != "" {
@@ -1159,7 +1159,7 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 		)
 		if err == nil && found {
 			sameEndpoint := !bridge.configuration.EndpointExplicit || localstate.EndpointsMatch(
-				localstate.NormalizeOrchestratorClientBaseURL(endpoint),
+				endpoint,
 				discovered.Endpoint,
 			)
 			if !bridge.configuration.EndpointExplicit && discovered.Endpoint != "" {
@@ -1238,6 +1238,15 @@ func resolveHTTPURLFromEndpoint(endpoint string, relativeOrAbsolute string) (str
 	case "http", "https":
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsedBase.Scheme)
+	}
+	if parsedTarget.Scheme == "" && parsedTarget.Host == "" && strings.HasPrefix(parsedTarget.Path, "/") {
+		basePrefix := strings.TrimRight(parsedBase.Path, "/")
+		if basePrefix != "" && parsedTarget.Path != basePrefix && !strings.HasPrefix(parsedTarget.Path, basePrefix+"/") {
+			targetCopy := *parsedTarget
+			targetCopy.Path = basePrefix + parsedTarget.Path
+			targetCopy.RawPath = ""
+			return parsedBase.ResolveReference(&targetCopy).String(), nil
+		}
 	}
 	return parsedBase.ResolveReference(parsedTarget).String(), nil
 }

@@ -853,18 +853,25 @@ func TestBridgeDoesNotLeakTokenForControlAgentEndpointAndSurvivesMissingDiscover
 		Source:    localstate.ConnectionSourceMaster,
 	}))
 
-	// Explicit --endpoint pointing at wss://gateway.example/orchestra/control-agent must NOT match Master A
-	// and must NOT inherit Master A's bearer token.
-	mismatchedConfig, err := ParseConfiguration(
-		[]string{"--endpoint", "wss://gateway.example/orchestra/control-agent"},
-		lookupEnvironment,
-	)
-	require.NoError(t, err)
-	assert.Empty(t, mismatchedConfig.Token, "must not borrow Master A token for /control-agent endpoint")
+	// Explicit --endpoint pointing at wss://gateway.example/orchestra/control-agent or
+	// https://gateway.example/orchestra/orchestrator-client must NOT match Master A
+	// (orchestratorClientWebSocketURLFromEndpoint appends /orchestrator-client unconditionally).
+	for _, differentEndpoint := range []string{
+		"wss://gateway.example/orchestra/control-agent",
+		"https://gateway.example/orchestra/orchestrator-client",
+		"wss://gateway.example/orchestra/orchestrator-client",
+	} {
+		mismatchedConfig, parseErr := ParseConfiguration(
+			[]string{"--endpoint", differentEndpoint},
+			lookupEnvironment,
+		)
+		require.NoError(t, parseErr)
+		assert.Empty(t, mismatchedConfig.Token, "must not borrow Master A token for %s", differentEndpoint)
+	}
 
-	// Matching /orchestrator-client endpoint DOES inherit Master A's token.
+	// Matching base URL (with trailing slash / wss scheme) DOES inherit Master A's token.
 	matchingConfig, err := ParseConfiguration(
-		[]string{"--endpoint", "wss://gateway.example/orchestra/orchestrator-client"},
+		[]string{"--endpoint", "wss://gateway.example/orchestra/"},
 		lookupEnvironment,
 	)
 	require.NoError(t, err)
@@ -890,4 +897,52 @@ func TestBridgeDoesNotLeakTokenForControlAgentEndpointAndSurvivesMissingDiscover
 	// Explicit --tls-ca pointing to a missing file MUST still fail fast.
 	_, explicitErr := ParseConfiguration([]string{"--tls-ca", missingCAPath}, lookupEnvironment)
 	require.Error(t, explicitErr)
+}
+
+func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
+	testCases := []struct {
+		name     string
+		endpoint string
+		target   string
+		expected string
+	}{
+		{
+			name:     "prepends reverse-proxy prefix for root-relative artifact upload path",
+			endpoint: "https://gateway.example/orchestra",
+			target:   "/api/artifacts/art-1/content?upload=1",
+			expected: "https://gateway.example/orchestra/api/artifacts/art-1/content?upload=1",
+		},
+		{
+			name:     "prepends reverse-proxy prefix with trailing slash and wss scheme",
+			endpoint: "wss://gateway.example/orchestra/",
+			target:   "/api/artifacts/art-2/content",
+			expected: "https://gateway.example/orchestra/api/artifacts/art-2/content",
+		},
+		{
+			name:     "does not double-prepend already prefixed path",
+			endpoint: "https://gateway.example/orchestra",
+			target:   "/orchestra/api/artifacts/art-3/content",
+			expected: "https://gateway.example/orchestra/api/artifacts/art-3/content",
+		},
+		{
+			name:     "root endpoint without prefix",
+			endpoint: "http://127.0.0.1:8787",
+			target:   "/api/artifacts/art-4/content",
+			expected: "http://127.0.0.1:8787/api/artifacts/art-4/content",
+		},
+		{
+			name:     "absolute target URL unchanged",
+			endpoint: "https://gateway.example/orchestra",
+			target:   "https://storage.example/upload/art-5",
+			expected: "https://storage.example/upload/art-5",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			resolved, err := resolveHTTPURLFromEndpoint(testCase.endpoint, testCase.target)
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expected, resolved)
+		})
+	}
 }

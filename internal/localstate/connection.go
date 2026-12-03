@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -269,31 +270,27 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 
 // NormalizeControlAgentBaseURL normalizes a slave control-agent endpoint into
 // its Orchestra master HTTP(S) base URL by stripping a single trailing
-// /control-agent path segment on both HTTP(S) and WS(S) schemes.
+// /control-agent segment only when the raw path literally ends with
+// /control-agent (before trimming trailing slashes), matching
+// slave.Client.controlAgentWebSocketURL.
 func NormalizeControlAgentBaseURL(rawEndpoint string) string {
-	return stripSingleTrailingPathSegment(NormalizeEndpointURL(rawEndpoint), "/control-agent")
-}
-
-// NormalizeOrchestratorClientBaseURL normalizes an MCP bridge endpoint into
-// its Orchestra master HTTP(S) base URL by stripping a single trailing
-// /orchestrator-client path segment (never /control-agent).
-func NormalizeOrchestratorClientBaseURL(rawEndpoint string) string {
-	return stripSingleTrailingPathSegment(NormalizeEndpointURL(rawEndpoint), "/orchestrator-client")
-}
-
-func stripSingleTrailingPathSegment(normalizedURL string, suffix string) string {
-	if normalizedURL == "" {
+	trimmed := strings.TrimSpace(rawEndpoint)
+	if trimmed == "" {
 		return ""
 	}
-	parsed, err := url.Parse(normalizedURL)
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "http://" + candidate
+	}
+	parsed, err := url.Parse(candidate)
 	if err != nil || parsed.Host == "" {
-		return normalizedURL
+		return NormalizeEndpointURL(trimmed)
 	}
-	if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
-		parsed.Path = strings.TrimRight(prefix, "/")
-		return strings.TrimRight(parsed.String(), "/")
+	if prefix, found := strings.CutSuffix(parsed.Path, "/control-agent"); found {
+		parsed.Path = prefix
+		return NormalizeEndpointURL(parsed.String())
 	}
-	return normalizedURL
+	return NormalizeEndpointURL(trimmed)
 }
 
 func normalizeEndpointHost(scheme string, rawHost string) string {
@@ -553,6 +550,7 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 		return candidateTime.After(currentTime)
 	}
 
+	var liveCandidates []discoveredSlaveCandidate
 	for _, candidatePath := range candidatePaths {
 		state, found, err := ReadConnectionState(candidatePath)
 		if err != nil {
@@ -569,14 +567,32 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 		}
 		candidate := discoveredSlaveCandidate{state: state, path: candidatePath}
 		if state.ProcessID > 0 && IsProcessAlive(state.ProcessID) {
-			if !hasLive || isNewerCandidate(candidate, bestLive) {
-				bestLive = candidate
-				hasLive = true
+			liveCandidates = append(liveCandidates, candidate)
+		} else if !hasDead || isNewerCandidate(candidate, bestDead) {
+			bestDead = candidate
+			hasDead = true
+		}
+	}
+
+	if len(liveCandidates) == 1 {
+		bestLive = liveCandidates[0]
+		hasLive = true
+	} else if len(liveCandidates) > 1 {
+		slices.SortFunc(liveCandidates, func(first discoveredSlaveCandidate, second discoveredSlaveCandidate) int {
+			if isNewerCandidate(first, second) {
+				return -1
 			}
-		} else {
-			if !hasDead || isNewerCandidate(candidate, bestDead) {
-				bestDead = candidate
-				hasDead = true
+			if isNewerCandidate(second, first) {
+				return 1
+			}
+			return 0
+		})
+		bestLive = liveCandidates[0]
+		hasLive = true
+		for _, candidate := range liveCandidates {
+			if isEndpointTCPReachable(candidate.state.Endpoint, localMasterDialTimeout) {
+				bestLive = candidate
+				break
 			}
 		}
 	}
