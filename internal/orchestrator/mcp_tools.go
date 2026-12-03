@@ -541,6 +541,53 @@ type mcpSessionBindingEntry struct {
 	idleTimer       *time.Timer
 }
 
+type mcpInitSessionRecorderKeyType struct{}
+
+var mcpInitSessionRecorderKey = mcpInitSessionRecorderKeyType{}
+
+type mcpInitSessionRecorder struct {
+	mutex     sync.Mutex
+	sessionID string
+	cancelled bool
+}
+
+func (recorder *mcpInitSessionRecorder) record(sessionID string) bool {
+	if recorder == nil || sessionID == "" {
+		return false
+	}
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	recorder.sessionID = sessionID
+	return recorder.cancelled
+}
+
+func (recorder *mcpInitSessionRecorder) markCancelled() string {
+	if recorder == nil {
+		return ""
+	}
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	recorder.cancelled = true
+	return recorder.sessionID
+}
+
+func (recorder *mcpInitSessionRecorder) get() string {
+	if recorder == nil {
+		return ""
+	}
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	return recorder.sessionID
+}
+
+func mcpInitSessionRecorderFromContext(operationContext context.Context) *mcpInitSessionRecorder {
+	if operationContext == nil {
+		return nil
+	}
+	recorder, _ := operationContext.Value(mcpInitSessionRecorderKey).(*mcpInitSessionRecorder)
+	return recorder
+}
+
 func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
 	auth, ok := authContextFromContext(operationContext)
 	if !ok {
@@ -639,13 +686,34 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 		},
 	)
+	var registerInitializedSession func(sessionID string, binding mcpSessionBinding)
+	var abortInitializedSession func(sessionID string)
 	protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			result, err := next(operationContext, method, request)
 			if method == "initialize" && err == nil && request != nil {
+				rawSessionID := ""
 				sessionID := "http-session"
-				if session := request.GetSession(); session != nil && protocol.IsIdentifier(session.ID()) {
-					sessionID = session.ID()
+				if session := request.GetSession(); session != nil {
+					rawSessionID = session.ID()
+					if protocol.IsIdentifier(rawSessionID) {
+						sessionID = rawSessionID
+					}
+				}
+				if rawSessionID != "" {
+					wasCancelled := false
+					if recorder := mcpInitSessionRecorderFromContext(operationContext); recorder != nil {
+						wasCancelled = recorder.record(rawSessionID)
+					}
+					if wasCancelled {
+						if abortInitializedSession != nil {
+							abortInitializedSession(rawSessionID)
+						}
+						return result, err
+					}
+					if registerInitializedSession != nil {
+						registerInitializedSession(rawSessionID, mcpSessionBindingFromContext(operationContext))
+					}
 				}
 				clientID := sessionID
 				requestedName := ""
@@ -719,7 +787,9 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		}
 	}
 
-	handler, clearBindings := wrapMCPHTTPHandler(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
+	handler, registerSession, abortSession, clearBindings := wrapMCPHTTPHandler(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
+	registerInitializedSession = registerSession
+	abortInitializedSession = abortSession
 	closeSessions := func() {
 		clearBindings()
 		for session := range protocolServer.Sessions() {
@@ -734,7 +804,7 @@ func wrapMCPHTTPHandler(
 	sessionTimeout time.Duration,
 	liveSessionSet func() map[string]struct{},
 	closeSession func(sessionID string),
-) (http.Handler, func()) {
+) (http.Handler, func(sessionID string, binding mcpSessionBinding), func(sessionID string), func()) {
 	var bindingsMutex sync.Mutex
 	sessionBindings := map[string]*mcpSessionBindingEntry{}
 
@@ -764,6 +834,34 @@ func wrapMCPHTTPHandler(
 		})
 	}
 
+	registerSession := func(createdSessionID string, binding mcpSessionBinding) {
+		if createdSessionID == "" {
+			return
+		}
+		bindingsMutex.Lock()
+		defer bindingsMutex.Unlock()
+		if _, alreadyRegistered := sessionBindings[createdSessionID]; alreadyRegistered {
+			return
+		}
+		live := liveSessionSet()
+		for existingSessionID, existingEntry := range sessionBindings {
+			if existingSessionID == createdSessionID || existingEntry.activeRequests > 0 {
+				continue
+			}
+			if _, active := live[existingSessionID]; !active {
+				if existingEntry.idleTimer != nil {
+					existingEntry.idleTimer.Stop()
+					existingEntry.idleTimer = nil
+				}
+				delete(sessionBindings, existingSessionID)
+			}
+		}
+		sessionBindings[createdSessionID] = &mcpSessionBindingEntry{
+			identity:       binding,
+			activeRequests: 1,
+		}
+	}
+
 	markSessionExpired := func(sessionID string) {
 		bindingsMutex.Lock()
 		if existing, exists := sessionBindings[sessionID]; exists {
@@ -775,6 +873,28 @@ func wrapMCPHTTPHandler(
 			existing.timerGeneration++
 		}
 		bindingsMutex.Unlock()
+	}
+
+	abortSession := func(sessionID string) {
+		if sessionID == "" {
+			return
+		}
+		bindingsMutex.Lock()
+		if entry, exists := sessionBindings[sessionID]; exists {
+			if entry.activeRequests > 0 {
+				entry.activeRequests--
+			}
+			entry.expired = true
+			if entry.idleTimer != nil {
+				entry.idleTimer.Stop()
+				entry.idleTimer = nil
+			}
+			entry.timerGeneration++
+		}
+		bindingsMutex.Unlock()
+		if closeSession != nil {
+			closeSession(sessionID)
+		}
 	}
 
 	writeSessionExpired := func(writer http.ResponseWriter, sessionID string) {
@@ -795,43 +915,40 @@ func wrapMCPHTTPHandler(
 		currentBinding := mcpSessionBindingFromContext(request.Context())
 		sessionID := request.Header.Get("Mcp-Session-Id")
 		if sessionID == "" {
-			var createdEntry *mcpSessionBindingEntry
+			recorder := &mcpInitSessionRecorder{}
+			request = request.WithContext(context.WithValue(request.Context(), mcpInitSessionRecorderKey, recorder))
 			var createdID string
 			wrapped := &mcpSessionErrorWriter{
 				writer: writer,
 				onSessionCreated: func(createdSessionID string) {
-					bindingsMutex.Lock()
-					live := liveSessionSet()
-					for existingSessionID, existingEntry := range sessionBindings {
-						if existingSessionID == createdSessionID || existingEntry.activeRequests > 0 {
-							continue
-						}
-						if _, active := live[existingSessionID]; !active {
-							if existingEntry.idleTimer != nil {
-								existingEntry.idleTimer.Stop()
-								existingEntry.idleTimer = nil
-							}
-							delete(sessionBindings, existingSessionID)
-						}
-					}
-					entry := &mcpSessionBindingEntry{
-						identity:       currentBinding,
-						activeRequests: 1,
-					}
-					sessionBindings[createdSessionID] = entry
-					createdEntry = entry
 					createdID = createdSessionID
-					bindingsMutex.Unlock()
+					registerSession(createdSessionID, currentBinding)
 				},
 			}
 			defer func() {
-				if createdEntry == nil {
+				if !wrapped.wroteHeader && request.Context().Err() != nil {
+					finalSessionID := createdID
+					if recorded := recorder.markCancelled(); finalSessionID == "" {
+						finalSessionID = recorded
+					}
+					abortSession(finalSessionID)
+					return
+				}
+				finalSessionID := createdID
+				if finalSessionID == "" {
+					finalSessionID = recorder.get()
+				}
+				if finalSessionID == "" {
 					return
 				}
 				bindingsMutex.Lock()
-				createdEntry.activeRequests--
-				if createdEntry.activeRequests == 0 && !createdEntry.expired {
-					startIdleTimerLocked(createdID, createdEntry)
+				if entry, exists := sessionBindings[finalSessionID]; exists {
+					if entry.activeRequests > 0 {
+						entry.activeRequests--
+					}
+					if entry.activeRequests == 0 && !entry.expired {
+						startIdleTimerLocked(finalSessionID, entry)
+					}
 				}
 				bindingsMutex.Unlock()
 			}()
@@ -922,7 +1039,7 @@ func wrapMCPHTTPHandler(
 		clear(sessionBindings)
 		bindingsMutex.Unlock()
 	}
-	return handler, clearBindings
+	return handler, registerSession, abortSession, clearBindings
 }
 
 func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) (CallerIdentity, error) {

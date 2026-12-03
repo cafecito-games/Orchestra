@@ -1859,7 +1859,7 @@ func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T)
 				}
 			})
 
-			wrappedHandler, clearBindings := wrapMCPHTTPHandler(stubHandler, 0, func() map[string]struct{} {
+			wrappedHandler, _, _, clearBindings := wrapMCPHTTPHandler(stubHandler, 0, func() map[string]struct{} {
 				liveMutex.Lock()
 				defer liveMutex.Unlock()
 				snapshot := make(map[string]struct{}, len(liveSessions))
@@ -1917,6 +1917,80 @@ func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T)
 			assert.Equal(t, "session_expired", secondErrorEnvelope.Error.Code)
 		})
 	}
+}
+
+func TestWrapMCPHTTPHandler_CancelledInitializeClosesOrphanedSession(t *testing.T) {
+	liveSessions := map[string]struct{}{}
+	closedSessions := map[string]bool{}
+	var stateMutex sync.Mutex
+	var registerSession func(sessionID string, binding mcpSessionBinding)
+
+	stubHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Mcp-Session-Id") == "" {
+			stateMutex.Lock()
+			liveSessions["sess-cancelled-init"] = struct{}{}
+			stateMutex.Unlock()
+			if recorder := mcpInitSessionRecorderFromContext(request.Context()); recorder != nil {
+				_ = recorder.record("sess-cancelled-init")
+			}
+			registerSession("sess-cancelled-init", mcpSessionBindingFromContext(request.Context()))
+			// Simulate client cancelling request before WriteHeader runs (e.g., while blocked on store lock).
+			<-request.Context().Done()
+			return
+		}
+		http.Error(writer, "session not found", http.StatusNotFound)
+	})
+
+	wrappedHandler, registerHook, _, clearBindings := wrapMCPHTTPHandler(
+		stubHandler,
+		50*time.Millisecond,
+		func() map[string]struct{} {
+			stateMutex.Lock()
+			defer stateMutex.Unlock()
+			snapshot := make(map[string]struct{}, len(liveSessions))
+			for sessionID := range liveSessions {
+				snapshot[sessionID] = struct{}{}
+			}
+			return snapshot
+		},
+		func(sessionID string) {
+			stateMutex.Lock()
+			closedSessions[sessionID] = true
+			delete(liveSessions, sessionID)
+			stateMutex.Unlock()
+		},
+	)
+	registerSession = registerHook
+	defer clearBindings()
+
+	auth := AuthContext{
+		PrincipalKind: protocol.PrincipalKindLocal,
+		PrincipalID:   "local",
+		FullAuthority: true,
+	}
+
+	initContext, cancelInit := context.WithCancel(withAuthContext(t.Context(), auth))
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancelInit()
+	}()
+	initRequest := httptest.NewRequestWithContext(initContext, http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	initRecorder := httptest.NewRecorder()
+	wrappedHandler.ServeHTTP(initRecorder, initRequest)
+
+	stateMutex.Lock()
+	assert.True(t, closedSessions["sess-cancelled-init"], "interrupted initialize must close orphaned session immediately")
+	assert.Empty(t, liveSessions)
+	stateMutex.Unlock()
+
+	followUpRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	followUpRequest.Header.Set("Mcp-Session-Id", "sess-cancelled-init")
+	followUpRecorder := httptest.NewRecorder()
+	wrappedHandler.ServeHTTP(followUpRecorder, followUpRequest)
+	require.Equal(t, http.StatusNotFound, followUpRecorder.Code, followUpRecorder.Body.String())
+	var followUpError testMCPErrorEnvelope
+	require.NoError(t, json.Unmarshal(followUpRecorder.Body.Bytes(), &followUpError))
+	assert.Equal(t, "session_expired", followUpError.Error.Code)
 }
 
 func TestEventCursorPersistsAcrossServiceRestart(t *testing.T) {
