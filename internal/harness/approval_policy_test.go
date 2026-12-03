@@ -227,6 +227,27 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 			assert.Equal(t, "deny", permissions["bash"])
 		}
 
+		agentOverrideJSON, agentOverrideErr := opencodeRuntimeConfiguration(
+			`{"agent":{"plan":{"permission":{"edit":"allow","bash":"allow"}},"build":{"permission":{"edit":"allow"}}}}`,
+			mcpserver.Configuration{},
+			true,
+		)
+		require.NoError(t, agentOverrideErr)
+		var decodedOverride map[string]any
+		require.NoError(t, json.Unmarshal([]byte(agentOverrideJSON), &decodedOverride))
+		agentsMap, agentsOK := decodedOverride["agent"].(map[string]any)
+		require.True(t, agentsOK)
+		for _, agentName := range []string{"plan", "build"} {
+			agentEntry, entryOK := agentsMap[agentName].(map[string]any)
+			require.True(t, entryOK, "missing agent %s", agentName)
+			agentPermissions, permissionsOK := agentEntry["permission"].(map[string]any)
+			require.True(t, permissionsOK, "missing permission for agent %s", agentName)
+			assert.Equal(t, "deny", agentPermissions["edit"], "agent %s edit must be denied", agentName)
+			assert.Equal(t, "deny", agentPermissions["write"], "agent %s write must be denied", agentName)
+			assert.Equal(t, "deny", agentPermissions["patch"], "agent %s patch must be denied", agentName)
+			assert.Equal(t, "deny", agentPermissions["bash"], "agent %s bash must be denied", agentName)
+		}
+
 		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{
 				HarnessID:         protocol.HarnessAntigravityCLI,

@@ -3676,3 +3676,294 @@ func TestSameWorktreeVerifierFollowUp_ResumesIdleACPSessionBinding(t *testing.T)
 	assert.True(t, dispatchB.WorkspaceLease.ReadOnly)
 	assert.Equal(t, worktreePathB, dispatchB.Run.Workspace)
 }
+
+func TestUnreadFollowUpCollector_IgnoresUnrelatedMainMentionForOtherVerifier(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Ignore other verifier main mention"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	nowText := service.nowUTC()
+	verifierAName := "verifier-a"
+	verifierBName := "verifier-b"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "claude-cli", Label: "Claude", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-subscription", Models: []string{"sonnet"}, Transports: []string{protocol.TransportACP},
+			}},
+		}
+		verifierA := protocol.AgentInstance{
+			ID: "inst-verifier-a", ThreadID: thread.ID, Handle: verifierAName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierAName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		allocationA := protocol.InstanceAllocation{
+			ID: "alloc-verifier-a", InstanceID: "inst-verifier-a", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierB := protocol.AgentInstance{
+			ID: "inst-verifier-b", ThreadID: thread.ID, Handle: verifierBName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierBName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "idle", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		allocationB := protocol.InstanceAllocation{
+			ID: "alloc-verifier-b", InstanceID: "inst-verifier-b", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[verifierA.ID] = verifierA
+		state.Allocations[allocationA.ID] = allocationA
+		service.ensureInstanceMailboxInState(state, verifierA, allocationA, nowText)
+		state.Instances[verifierB.ID] = verifierB
+		state.Allocations[allocationB.ID] = allocationB
+		service.ensureInstanceMailboxInState(state, verifierB, allocationB, nowText)
+
+		for _, leaseID := range []string{"lease-a", "lease-b"} {
+			state.WorkspaceLeases[leaseID] = protocol.WorkspaceLease{
+				ID: leaseID, ThreadID: thread.ID, TaskID: "task-" + leaseID, RunID: "run-" + leaseID,
+				NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+				Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+				Branch:       protocol.WorkspaceLeaseBranch("task-"+leaseID, "run-"+leaseID),
+				WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, leaseID),
+				Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+			}
+		}
+
+		taskAID := "task-verifier-a-running"
+		attempt := 1
+		state.Tasks[taskAID] = protocol.Task{
+			ID: taskAID, ThreadID: thread.ID, Title: "Verifier A work", Instructions: "Verify A",
+			Status: "running", AttemptCount: 1, MaxAttempts: 3, PlacementInstanceID: "inst-verifier-a",
+			Assignment: &protocol.TaskAssignment{
+				RunID: "run-verifier-a-1", InstanceID: "inst-verifier-a", AllocationID: "alloc-verifier-a", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			},
+			CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.Runs["run-verifier-a-1"] = protocol.Run{
+			ID: "run-verifier-a-1", ThreadID: thread.ID, InstanceID: "inst-verifier-a", AllocationID: "alloc-verifier-a",
+			NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportACP,
+			Status: "running", TaskID: &taskAID, Attempt: &attempt, CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 1. Unrelated main-channel message mentions @verifier-b with lease-b.
+	_, err = service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "mention-verifier-b",
+		Channel:        "main",
+		Kind:           "guidance",
+		Body:           "@verifier-b please inspect lease-b",
+		SourceLeaseID:  "lease-b",
+	})
+	require.NoError(t, err)
+
+	// 2. Explicit nudge targets verifier-a's running task with lease-a.
+	_, err = service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "nudge-verifier-a",
+		Channel:        "main",
+		Kind:           "guidance",
+		Body:           "Please re-check lease-a",
+		SourceLeaseID:  "lease-a",
+		NudgeTaskIDs:   []string{"task-verifier-a-running"},
+	})
+	require.NoError(t, err)
+
+	output := "done"
+	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+		Type: "run.completed", RunID: "run-verifier-a-1", Output: &output,
+	})
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		var verifierAWakes []protocol.Task
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.PlacementInstanceID == "inst-verifier-a" {
+				verifierAWakes = append(verifierAWakes, candidate)
+			}
+		}
+		require.Len(t, verifierAWakes, 1, "verifier-a must only get one follow-up wake for lease-a, not verifier-b's lease-b")
+		require.NotNil(t, verifierAWakes[0].Requirements.Workspace)
+		assert.Equal(t, "lease-a", verifierAWakes[0].Requirements.Workspace.SourceLeaseID)
+		assert.Equal(t, []int64{2}, verifierAWakes[0].Origin.RoomSequences)
+		return nil
+	}))
+}
+
+func TestAuthorNudgeWithoutSourceLease_InfersAuthorWorktreeOverVerifierPreviousLease(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Author nudge infers new worktree lease"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	nowText := service.nowUTC()
+	authorName := "author"
+	verifierName := "verifier"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "claude-cli", Label: "Claude", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-subscription", Models: []string{"sonnet"}, Transports: []string{protocol.TransportACP},
+			}},
+		}
+		authorInstance := protocol.AgentInstance{
+			ID: "inst-author", ThreadID: thread.ID, Handle: authorName,
+			Purpose: &protocol.InstancePurpose{Name: &authorName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: true},
+			},
+			Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		authorAllocation := protocol.InstanceAllocation{
+			ID: "alloc-author", InstanceID: "inst-author", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierInstance := protocol.AgentInstance{
+			ID: "inst-verifier", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierAllocation := protocol.InstanceAllocation{
+			ID: "alloc-verifier", InstanceID: "inst-verifier", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[authorInstance.ID] = authorInstance
+		state.Allocations[authorAllocation.ID] = authorAllocation
+		service.ensureInstanceMailboxInState(state, authorInstance, authorAllocation, nowText)
+		state.Instances[verifierInstance.ID] = verifierInstance
+		state.Allocations[verifierAllocation.ID] = verifierAllocation
+		service.ensureInstanceMailboxInState(state, verifierInstance, verifierAllocation, nowText)
+
+		state.WorkspaceLeases["lease-old"] = protocol.WorkspaceLease{
+			ID: "lease-old", ThreadID: thread.ID, TaskID: "task-old", RunID: "run-old",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-old", "run-old"),
+			WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-old"),
+			Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.WorkspaceLeases["lease-new"] = protocol.WorkspaceLease{
+			ID: "lease-new", ThreadID: thread.ID, TaskID: "task-author-new", RunID: "run-author-new",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author-new", "run-author-new"),
+			WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-new"),
+			Status:       "active", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+
+		authorLeaseID := "lease-new"
+		authorTaskID := "task-author-new"
+		verifierTaskID := "task-verifier-old"
+		attempt := 1
+		state.Tasks[authorTaskID] = protocol.Task{
+			ID: authorTaskID, ThreadID: thread.ID, Title: "Author new feature", Instructions: "Author",
+			Status: "running", AttemptCount: 1, MaxAttempts: 3, PlacementInstanceID: "inst-author",
+			Assignment: &protocol.TaskAssignment{
+				RunID: "run-author-new", InstanceID: "inst-author", AllocationID: "alloc-author", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			},
+			CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.Runs["run-author-new"] = protocol.Run{
+			ID: "run-author-new", ThreadID: thread.ID, InstanceID: "inst-author", AllocationID: "alloc-author",
+			NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportACP,
+			Status: "running", TaskID: &authorTaskID, Attempt: &attempt, WorkspaceLeaseID: &authorLeaseID, CreatedAt: nowText,
+		}
+		state.Tasks[verifierTaskID] = protocol.Task{
+			ID: verifierTaskID, ThreadID: thread.ID, Title: "Verify old worktree", Instructions: "Verify old",
+			Status: "running", AttemptCount: 1, MaxAttempts: 3, PlacementInstanceID: "inst-verifier",
+			Requirements: protocol.ExecutionRequirements{
+				Workspace: &protocol.WorkspaceRequirements{SourceLeaseID: "lease-old", Writable: false},
+			},
+			Assignment: &protocol.TaskAssignment{
+				RunID: "run-verifier-old", InstanceID: "inst-verifier", AllocationID: "alloc-verifier", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			},
+			CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.Runs["run-verifier-old"] = protocol.Run{
+			ID: "run-verifier-old", ThreadID: thread.ID, InstanceID: "inst-verifier", AllocationID: "alloc-verifier",
+			NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportACP,
+			Status: "running", TaskID: &verifierTaskID, Attempt: &attempt, WorkspaceReadOnly: true, CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// Author running on lease-new posts @verifier + nudgeTaskIds WITHOUT explicit sourceLeaseId.
+	authorCaller := CallerIdentity{Kind: "run", RunID: "run-author-new", TaskID: "task-author-new", ThreadID: thread.ID, InstanceID: "inst-author"}
+	_, err = service.PostRoomMessage(authorCaller, PostRoomMessageInput{
+		IdempotencyKey: "author-nudge-new-lease",
+		Kind:           "finding",
+		Body:           "@verifier ready for review on my updated branch",
+		NudgeTaskIDs:   []string{"task-verifier-old"},
+	})
+	require.NoError(t, err)
+
+	verifierOutput := "finished old verification"
+	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+		Type: "run.completed", RunID: "run-verifier-old", Output: &verifierOutput,
+	})
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		var followUp protocol.Task
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == "task-verifier-old" {
+				followUp = candidate
+				break
+			}
+		}
+		require.NotEmpty(t, followUp.ID)
+		require.NotNil(t, followUp.Requirements.Workspace)
+		assert.Equal(t, "lease-new", followUp.Requirements.Workspace.SourceLeaseID,
+			"author nudge omitting sourceLeaseId must infer author's lease-new instead of verifier's lease-old")
+		assert.False(t, followUp.Requirements.Workspace.Writable)
+		return nil
+	}))
+}

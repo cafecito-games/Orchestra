@@ -55,10 +55,26 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 		if err != nil {
 			return "", err
 		}
-		permission["edit"] = "deny"
-		permission["write"] = "deny"
-		permission["patch"] = "deny"
-		permission["bash"] = "deny"
+		applyOpenCodeReadOnlyPermissions(permission)
+
+		agents, err := objectAt(configuration, "agent")
+		if err != nil {
+			return "", err
+		}
+		if _, hasPlan := agents["plan"]; !hasPlan {
+			agents["plan"] = map[string]any{}
+		}
+		for agentName := range agents {
+			agentConfiguration, agentErr := objectAt(agents, agentName)
+			if agentErr != nil {
+				return "", agentErr
+			}
+			agentPermission, permissionErr := objectAt(agentConfiguration, "permission")
+			if permissionErr != nil {
+				return "", permissionErr
+			}
+			applyOpenCodeReadOnlyPermissions(agentPermission)
+		}
 	}
 
 	encoded, err := json.Marshal(configuration)
@@ -66,6 +82,13 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 		return "", errors.New("could not encode OpenCode runtime configuration")
 	}
 	return string(encoded), nil
+}
+
+func applyOpenCodeReadOnlyPermissions(permission map[string]any) {
+	permission["edit"] = "deny"
+	permission["write"] = "deny"
+	permission["patch"] = "deny"
+	permission["bash"] = "deny"
 }
 
 func objectAt(parent map[string]any, name string) (map[string]any, error) {

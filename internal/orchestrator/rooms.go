@@ -1860,12 +1860,9 @@ func collectUnreadRoomMessagesForTaskInState(
 			continue
 		}
 		fallback = append(fallback, entry)
-		channel := protocol.EffectiveRoomChannel(entry.Channel)
 		parsedMentions := parsedMentionsForRoomMessage(entry)
 		isRelevant := entry.Sequence == task.RequiredRoomSequence ||
 			explicitlyNudged ||
-			channel == protocol.DefaultRoomChannel ||
-			protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) ||
 			instanceMatchesParsedMentions(state, instance, parsedMentions)
 		if isRelevant {
 			relevant = append(relevant, entry)
@@ -1959,6 +1956,18 @@ func (service *Service) createUnreadRoomFollowUpWakeTaskInState(
 	return taskID
 }
 
+func callerIdentityForRoomMessageAuthor(author protocol.RoomAuthor) CallerIdentity {
+	if author.Kind != "task" || (author.RunID == "" && author.TaskID == "" && author.InstanceID == "") {
+		return CallerIdentity{}
+	}
+	return CallerIdentity{
+		Kind:       "run",
+		RunID:      author.RunID,
+		TaskID:     author.TaskID,
+		InstanceID: author.InstanceID,
+	}
+}
+
 func (service *Service) enqueueUnreadRoomFollowUpWakeTaskInState(
 	state *store.State,
 	instance protocol.AgentInstance,
@@ -2030,6 +2039,13 @@ func (service *Service) enqueueUnreadRoomFollowUpWakeTaskInState(
 		}
 
 		effectiveSourceLeaseID := strings.TrimSpace(unreadMessage.SourceLeaseID)
+		if effectiveSourceLeaseID == "" {
+			if authorCaller := callerIdentityForRoomMessageAuthor(unreadMessage.Author); authorCaller.Kind == "run" {
+				if inferredWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, authorCaller, instance, nil, ""); ok {
+					effectiveSourceLeaseID = strings.TrimSpace(inferredWorkspace.SourceLeaseID)
+				}
+			}
+		}
 		if effectiveSourceLeaseID == "" {
 			effectiveSourceLeaseID = completedSourceLeaseID
 		}
