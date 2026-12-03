@@ -1560,6 +1560,7 @@ func hasInProgressGitOperation(gitDirectory string) bool {
 		"CHERRY_PICK_HEAD",
 		"REVERT_HEAD",
 		"BISECT_LOG",
+		filepath.Join("sequencer", "todo"),
 	} {
 		if information, err := os.Stat(filepath.Join(gitDirectory, fileMarker)); err == nil && !information.IsDir() {
 			return true

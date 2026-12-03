@@ -630,6 +630,25 @@ func TestLandLease_SourceOperationMarkers(t *testing.T) {
 			},
 			expectedBlocked: true,
 		},
+		{
+			name: "active sequencer todo blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				sequencerDirectory := filepath.Join(gitDirectory, "sequencer")
+				require.NoError(t, os.MkdirAll(sequencerDirectory, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(sequencerDirectory, "todo"), []byte("pick "+headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active sequencer todo with stale REBASE_HEAD blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				sequencerDirectory := filepath.Join(gitDirectory, "sequencer")
+				require.NoError(t, os.MkdirAll(sequencerDirectory, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(sequencerDirectory, "todo"), []byte("pick "+headRevision+"\n"), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "REBASE_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
 	}
 
 	for _, testCase := range testCases {
