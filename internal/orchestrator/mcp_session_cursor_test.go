@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1464,5 +1465,57 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		)
 		require.Equal(t, http.StatusOK, validWaitResp.StatusCode, string(validWaitBody))
 		require.False(t, validWaitRPC.Result.IsError, string(validWaitBody))
+
+		// 5. Concurrent session initializations across distinct grants must preserve every
+		// live session's binding without dropping any session during pruning.
+		const concurrentCount = 16
+		sessionIDsA := make([]string, concurrentCount)
+		sessionIDsB := make([]string, concurrentCount)
+		var waitGroup sync.WaitGroup
+		for index := range concurrentCount {
+			waitGroup.Go(func() {
+				sessionIDsA[index] = initializeMCPHTTPSession(t, mcpEndpoint, grantA.Token)
+			})
+			waitGroup.Go(func() {
+				sessionIDsB[index] = initializeMCPHTTPSession(t, mcpEndpoint, grantB.Token)
+			})
+		}
+		waitGroup.Wait()
+
+		for index := range concurrentCount {
+			crossBOnAResp, _, crossBOnABody := callMCPHTTPTool(
+				t,
+				mcpEndpoint,
+				sessionIDsA[index],
+				grantB.Token,
+				100+index,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusForbidden, crossBOnAResp.StatusCode, "grant B used grant A session %d: %s", index, string(crossBOnABody))
+
+			crossAOnBResp, _, crossAOnBBody := callMCPHTTPTool(
+				t,
+				mcpEndpoint,
+				sessionIDsB[index],
+				grantA.Token,
+				200+index,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusForbidden, crossAOnBResp.StatusCode, "grant A used grant B session %d: %s", index, string(crossAOnBBody))
+
+			ownAResp, ownARPC, ownABody := callMCPHTTPTool(
+				t,
+				mcpEndpoint,
+				sessionIDsA[index],
+				grantA.Token,
+				300+index,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusOK, ownAResp.StatusCode, string(ownABody))
+			assert.False(t, ownARPC.Result.IsError, string(ownABody))
+		}
 	})
 }

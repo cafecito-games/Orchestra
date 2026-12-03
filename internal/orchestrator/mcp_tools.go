@@ -692,9 +692,12 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			wrapped := &mcpSessionErrorWriter{
 				writer: writer,
 				onSessionCreated: func(createdSessionID string) {
-					live := liveSessionSet()
 					bindingsMutex.Lock()
+					live := liveSessionSet()
 					for existingSessionID := range sessionBindings {
+						if existingSessionID == createdSessionID {
+							continue
+						}
 						if _, active := live[existingSessionID]; !active {
 							delete(sessionBindings, existingSessionID)
 						}
@@ -710,7 +713,7 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		bindingsMutex.RLock()
 		boundIdentity, hasBinding := sessionBindings[sessionID]
 		bindingsMutex.RUnlock()
-		if hasBinding && boundIdentity != currentBinding {
+		if !hasBinding || boundIdentity != currentBinding {
 			live := liveSessionSet()
 			if _, active := live[sessionID]; active {
 				writeJSONError(
@@ -721,9 +724,11 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 				)
 				return
 			}
-			bindingsMutex.Lock()
-			delete(sessionBindings, sessionID)
-			bindingsMutex.Unlock()
+			if hasBinding {
+				bindingsMutex.Lock()
+				delete(sessionBindings, sessionID)
+				bindingsMutex.Unlock()
+			}
 		}
 
 		wrapped := &mcpSessionErrorWriter{
