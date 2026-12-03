@@ -672,7 +672,13 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 					shouldTriggerSchedule = true
 				}
 			}
-			releasedMentionTargets = findReleasedOnlyMentionedHandlesInState(state, threadID, callerInstanceID, parsedMentions)
+			callerSessionID := ""
+			callerClientID := ""
+			if caller.Kind == "orchestrator-client" {
+				callerSessionID = caller.SessionID
+				callerClientID = caller.ClientID
+			}
+			releasedMentionTargets = findReleasedOnlyMentionedHandlesInState(state, threadID, callerInstanceID, callerSessionID, callerClientID, parsedMentions)
 			doorbellSessionIDs, notifyAttachedDoorbell = resolveMentionedOrchestratorSessionsInState(state, threadID, caller, parsedMentions)
 			if len(releasedMentionTargets) > 0 {
 				releasedHandles := make([]string, 0, len(releasedMentionTargets))
@@ -684,10 +690,6 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 				message.ReleasedMentionHandles = releasedHandles
 				state.RoomMessages[threadID][len(state.RoomMessages[threadID])-1] = message
 				if attachment, hasAttachment := state.ActiveAttachmentForThread(threadID); hasAttachment && attachment.SessionID != "" {
-					callerSessionID := ""
-					if caller.Kind == "orchestrator-client" {
-						callerSessionID = caller.SessionID
-					}
 					if attachment.SessionID != callerSessionID {
 						notifyAttachedDoorbell = true
 						if !slices.Contains(doorbellSessionIDs, attachment.SessionID) {
@@ -1149,10 +1151,19 @@ func instanceMatchesHandleInState(state *store.State, instance protocol.AgentIns
 	return false
 }
 
-func hasOnlineOrchestratorMailboxForHandle(state *store.State, threadID string, mentionedHandle string) bool {
+func hasOnlineOrchestratorMailboxForHandle(
+	state *store.State,
+	threadID string,
+	excludeSessionID string,
+	excludeClientID string,
+	mentionedHandle string,
+) bool {
 	if mentionedHandle == "coordinator" || mentionedHandle == "orchestrator" {
 		if attachment, hasAttachment := state.ActiveAttachmentForThread(threadID); hasAttachment && attachment.SessionID != "" {
-			return true
+			if (excludeSessionID == "" || attachment.SessionID != excludeSessionID) &&
+				(excludeClientID == "" || attachment.ClientID != excludeClientID) {
+				return true
+			}
 		}
 		if thread, hasThread := state.Threads[threadID]; hasThread && thread.Orchestrator != nil && thread.Orchestrator.InstanceID != "" {
 			if coordinator, exists := state.Instances[thread.Orchestrator.InstanceID]; exists &&
@@ -1164,6 +1175,12 @@ func hasOnlineOrchestratorMailboxForHandle(state *store.State, threadID string, 
 	}
 	for _, mailbox := range state.Mailboxes {
 		if mailbox.Kind != "mcp-session" || mailbox.Status != "online" {
+			continue
+		}
+		if excludeSessionID != "" && mailbox.SessionID == excludeSessionID {
+			continue
+		}
+		if excludeSessionID == "" && excludeClientID != "" && mailbox.ClientID == excludeClientID {
 			continue
 		}
 		for _, candidateHandle := range mailboxHandles(mailbox) {
@@ -1179,6 +1196,8 @@ func findReleasedOnlyMentionedHandlesInState(
 	state *store.State,
 	threadID string,
 	excludeInstanceID string,
+	excludeSessionID string,
+	excludeClientID string,
 	parsedMentions protocol.ParsedRoomMentions,
 ) []releasedMentionTarget {
 	if len(parsedMentions.Handles) == 0 {
@@ -1186,7 +1205,7 @@ func findReleasedOnlyMentionedHandlesInState(
 	}
 	var targets []releasedMentionTarget
 	for _, mentionedHandle := range parsedMentions.Handles {
-		if hasOnlineOrchestratorMailboxForHandle(state, threadID, mentionedHandle) {
+		if hasOnlineOrchestratorMailboxForHandle(state, threadID, excludeSessionID, excludeClientID, mentionedHandle) {
 			continue
 		}
 		hasLiveMatch := false
@@ -1792,32 +1811,10 @@ func roomWakeEmbeddedSequences(task protocol.Task) []int64 {
 			return sequences
 		}
 	}
-	var sequences []int64
-	const headerPrefix = "--- Room #"
-	const headerSuffix = " ---"
-	for line := range strings.SplitSeq(task.Instructions, "\n") {
-		trimmed := strings.TrimSpace(line)
-		remainder, hasPrefix := strings.CutPrefix(trimmed, headerPrefix)
-		if !hasPrefix {
-			continue
-		}
-		sequenceText, hasSuffix := strings.CutSuffix(remainder, headerSuffix)
-		if !hasSuffix || sequenceText == "" {
-			continue
-		}
-		parsedSequence, err := strconv.ParseInt(sequenceText, 10, 64)
-		if err != nil || parsedSequence <= 0 {
-			continue
-		}
-		sequences = appendUniqueSortedRoomSequence(sequences, parsedSequence)
+	if submissionSequence, ok := parseRoomWakeSubmissionSequence(task.Origin.SubmissionID); ok {
+		return []int64{submissionSequence}
 	}
-	if len(sequences) == 0 {
-		if submissionSequence, ok := parseRoomWakeSubmissionSequence(task.Origin.SubmissionID); ok {
-			sequences = append(sequences, submissionSequence)
-		}
-	}
-	slices.Sort(sequences)
-	return sequences
+	return nil
 }
 
 func parseRoomWakeSubmissionSequence(submissionID string) (int64, bool) {

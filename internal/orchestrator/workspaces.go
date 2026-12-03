@@ -636,6 +636,25 @@ func latestWorktreeLeaseForInstanceInState(
 	instanceID string,
 	includeActive bool,
 ) (protocol.WorkspaceLease, bool) {
+	return latestWorktreeLeaseForInstanceWithPolicyInState(state, threadID, instanceID, includeActive, false)
+}
+
+func latestRetainedWorktreeLeaseForInstanceInState(
+	state *store.State,
+	threadID string,
+	instanceID string,
+	includeActive bool,
+) (protocol.WorkspaceLease, bool) {
+	return latestWorktreeLeaseForInstanceWithPolicyInState(state, threadID, instanceID, includeActive, true)
+}
+
+func latestWorktreeLeaseForInstanceWithPolicyInState(
+	state *store.State,
+	threadID string,
+	instanceID string,
+	includeActive bool,
+	requireRetained bool,
+) (protocol.WorkspaceLease, bool) {
 	if threadID == "" || instanceID == "" {
 		return protocol.WorkspaceLease{}, false
 	}
@@ -654,9 +673,16 @@ func latestWorktreeLeaseForInstanceInState(
 			continue
 		}
 		switch lease.Status {
-		case "retained", "released":
+		case "retained":
+		case "released":
+			if requireRetained && lease.Cleanup != protocol.WorkspaceCleanupRetain {
+				continue
+			}
 		case "active":
 			if !includeActive {
+				continue
+			}
+			if requireRetained && lease.Cleanup != protocol.WorkspaceCleanupRetain {
 				continue
 			}
 		default:
@@ -779,7 +805,7 @@ func resolveRoomWakeWorkspaceInState(
 	}
 	allocation, hasAllocation := state.ActiveAllocationForInstance(instance.ID)
 
-	if ownLease, hasOwnLease := latestWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+	if ownLease, hasOwnLease := latestRetainedWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
 		workspaceRequirements := protocol.WorkspaceRequirements{
 			Writable: true,
 		}
@@ -838,7 +864,7 @@ func resolveReadOnlySourceLeaseForWakeInState(
 	if isInstanceWorkspaceWritable(instance) {
 		return nil, false
 	}
-	if _, hasOwnLease := latestWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+	if _, hasOwnLease := latestRetainedWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
 		return nil, false
 	}
 	if declaredWorkspace == nil && instance.Requirements.Workspace != nil {
@@ -870,7 +896,7 @@ func preserveUnavailableReadOnlySourceLeaseForWakeInState(
 	if trimmedSourceLeaseID == "" || isInstanceWorkspaceWritable(instance) {
 		return nil, false
 	}
-	if _, hasOwnLease := latestWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+	if _, hasOwnLease := latestRetainedWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
 		return nil, false
 	}
 	sourceLease, exists := state.WorkspaceLeases[trimmedSourceLeaseID]

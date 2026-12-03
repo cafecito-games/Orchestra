@@ -279,6 +279,31 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 		assert.Equal(t, "deny", planPermissions["patch"])
 		assert.Equal(t, "deny", planPermissions["bash"])
 
+		pluralConfigJSON, pluralErr := opencodeRuntimeConfiguration(
+			`{"permissions":{"edit":"allow"},"agents":{"plan":{"permissions":{"edit":"allow","bash":"allow"}}}}`,
+			mcpserver.Configuration{},
+			true,
+		)
+		require.NoError(t, pluralErr)
+		var decodedPlural map[string]any
+		require.NoError(t, json.Unmarshal([]byte(pluralConfigJSON), &decodedPlural))
+		topPluralPermissions, topPluralOK := decodedPlural["permissions"].(map[string]any)
+		require.True(t, topPluralOK)
+		assert.Equal(t, "deny", topPluralPermissions["edit"])
+		assert.Equal(t, "deny", topPluralPermissions["write"])
+		assert.Equal(t, "deny", topPluralPermissions["patch"])
+		assert.Equal(t, "deny", topPluralPermissions["bash"])
+		pluralAgents, pluralAgentsOK := decodedPlural["agents"].(map[string]any)
+		require.True(t, pluralAgentsOK)
+		pluralPlan, pluralPlanOK := pluralAgents["plan"].(map[string]any)
+		require.True(t, pluralPlanOK)
+		pluralPlanPermissions, pluralPlanPermOK := pluralPlan["permissions"].(map[string]any)
+		require.True(t, pluralPlanPermOK)
+		assert.Equal(t, "deny", pluralPlanPermissions["edit"])
+		assert.Equal(t, "deny", pluralPlanPermissions["write"])
+		assert.Equal(t, "deny", pluralPlanPermissions["patch"])
+		assert.Equal(t, "deny", pluralPlanPermissions["bash"])
+
 		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{
 				HarnessID:         protocol.HarnessAntigravityCLI,

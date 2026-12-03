@@ -54,29 +54,35 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 
 	if readOnly {
 		configuration["default_agent"] = "plan"
-		permission, err := permissionObjectAt(configuration, "permission")
-		if err != nil {
-			return "", err
+		for _, permissionKey := range []string{"permission", "permissions"} {
+			permission, err := permissionObjectAt(configuration, permissionKey)
+			if err != nil {
+				return "", err
+			}
+			applyOpenCodeReadOnlyPermissions(permission)
 		}
-		applyOpenCodeReadOnlyPermissions(permission)
 
-		agents, err := objectAt(configuration, "agent")
-		if err != nil {
-			return "", err
-		}
-		if _, hasPlan := agents["plan"]; !hasPlan {
-			agents["plan"] = map[string]any{}
-		}
-		for agentName := range agents {
-			agentConfiguration, agentErr := objectAt(agents, agentName)
-			if agentErr != nil {
-				return "", agentErr
+		for _, agentsKey := range []string{"agent", "agents"} {
+			agents, err := objectAt(configuration, agentsKey)
+			if err != nil {
+				return "", err
 			}
-			agentPermission, permissionErr := permissionObjectAt(agentConfiguration, "permission")
-			if permissionErr != nil {
-				return "", permissionErr
+			if _, hasPlan := agents["plan"]; !hasPlan {
+				agents["plan"] = map[string]any{}
 			}
-			applyOpenCodeReadOnlyPermissions(agentPermission)
+			for agentName := range agents {
+				agentConfiguration, agentErr := objectAt(agents, agentName)
+				if agentErr != nil {
+					return "", agentErr
+				}
+				for _, permissionKey := range []string{"permission", "permissions"} {
+					agentPermission, permissionErr := permissionObjectAt(agentConfiguration, permissionKey)
+					if permissionErr != nil {
+						return "", permissionErr
+					}
+					applyOpenCodeReadOnlyPermissions(agentPermission)
+				}
+			}
 		}
 	}
 

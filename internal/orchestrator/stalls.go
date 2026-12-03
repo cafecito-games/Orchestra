@@ -351,10 +351,20 @@ func evaluateMentionTargetReleasedConditions(state *store.State, threadID string
 		}
 
 		authorInstanceID := authorInstanceIDForRoomMessage(state, message)
+		authorSessionID := ""
+		authorClientID := ""
+		if message.Author.Kind == "orchestrator" {
+			authorClientID = message.Author.ClientID
+			if hasAttachment && attachment.ClientID != "" && attachment.ClientID == authorClientID {
+				authorSessionID = attachment.SessionID
+			}
+		}
 		releasedTargets := findReleasedOnlyMentionedHandlesInState(
 			state,
 			threadID,
 			authorInstanceID,
+			authorSessionID,
+			authorClientID,
 			protocol.ParsedRoomMentions{Handles: message.ReleasedMentionHandles},
 		)
 		if len(releasedTargets) == 0 {

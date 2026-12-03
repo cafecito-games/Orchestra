@@ -4236,3 +4236,256 @@ func TestDeliveredMention_DoesNotTriggerFalseMentionTargetReleasedStallAfterVeri
 		}
 	}
 }
+
+func TestAuthorRoomWake_IgnoresNewerTemporaryWorktreeAndReattachesRetainedLease(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Author wake ignores temporary worktree"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	olderTimestamp := "2026-12-03T15:00:00Z"
+	newerTimestamp := "2026-12-03T15:05:00Z"
+	authorName := "author"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: newerTimestamp, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "claude-cli", Label: "Claude", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-subscription", Models: []string{"sonnet"}, Transports: []string{protocol.TransportACP},
+			}},
+		}
+		authorInstance := protocol.AgentInstance{
+			ID: "inst-author", ThreadID: thread.ID, Handle: authorName,
+			Purpose: &protocol.InstancePurpose{Name: &authorName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: true},
+			},
+			Status: "busy", CreatedAt: olderTimestamp, UpdatedAt: newerTimestamp,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(newerTimestamp, 1800)},
+		}
+		authorAllocation := protocol.InstanceAllocation{
+			ID: "alloc-author", InstanceID: "inst-author", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: olderTimestamp, UpdatedAt: newerTimestamp,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(newerTimestamp, 1800)},
+		}
+		state.Instances[authorInstance.ID] = authorInstance
+		state.Allocations[authorAllocation.ID] = authorAllocation
+		service.ensureInstanceMailboxInState(state, authorInstance, authorAllocation, newerTimestamp)
+
+		state.Tasks["task-author-retained"] = protocol.Task{
+			ID: "task-author-retained", ThreadID: thread.ID, Title: "Main feature", Instructions: "Feature",
+			Status: "completed", PlacementInstanceID: "inst-author", CreatedAt: olderTimestamp, UpdatedAt: olderTimestamp,
+		}
+		state.Tasks["task-author-temp"] = protocol.Task{
+			ID: "task-author-temp", ThreadID: thread.ID, Title: "Temporary check", Instructions: "Temp check",
+			Status: "running", AttemptCount: 1, PlacementInstanceID: "inst-author",
+			Assignment: &protocol.TaskAssignment{
+				RunID: "run-author-temp", InstanceID: "inst-author", AllocationID: "alloc-author", NodeID: "node-1", Attempt: 1, AssignedAt: newerTimestamp,
+			},
+			CreatedAt: newerTimestamp, UpdatedAt: newerTimestamp,
+		}
+		state.WorkspaceLeases["lease-retained"] = protocol.WorkspaceLease{
+			ID: "lease-retained", ThreadID: thread.ID, TaskID: "task-author-retained", RunID: "run-author-retained",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author-retained", "run-author-retained"),
+			WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-retained"),
+			Status:       "retained", RetentionReason: "policy", CreatedAt: olderTimestamp, UpdatedAt: olderTimestamp,
+		}
+		state.WorkspaceLeases["lease-temp"] = protocol.WorkspaceLease{
+			ID: "lease-temp", ThreadID: thread.ID, TaskID: "task-author-temp", RunID: "run-author-temp",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupWhenUnchanged,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author-temp", "run-author-temp"),
+			WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-temp"),
+			Status:       "active", CreatedAt: newerTimestamp, UpdatedAt: newerTimestamp,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	posted, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "wake-author-retained-not-temp",
+		Kind:           "guidance",
+		Body:           "@author apply review comment on your feature branch",
+	})
+	require.NoError(t, err)
+	require.Len(t, posted.WakeTaskIDs, 1)
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		wakeTask := state.Tasks[posted.WakeTaskIDs[0]]
+		assert.Equal(t, "lease-retained", wakeTask.RetainedLeaseID,
+			"room wake must re-attach the author's retained worktree, not a newer temporary cleanup:when-unchanged worktree")
+		return nil
+	}))
+}
+
+func TestReleasedMention_PostingCoordinatorOwnMailboxDoesNotSuppressDetection(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Self mailbox does not suppress released mention"})
+	require.NoError(t, err)
+
+	nowText := service.nowUTC()
+	verifierName := "verifier"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Attachments["att-1"] = protocol.ThreadAttachment{
+			ID: "att-1", ThreadID: thread.ID, ClientID: "coord-1", SessionID: "sess-1",
+			Status: "active", LastHeartbeatAt: nowText, CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		// Coordinator's own MCP session mailbox has handle "verifier-2", which matches base handle "verifier".
+		state.Mailboxes["mb-coord-self"] = protocol.AgentMailbox{
+			ID: "mb-coord-self", Address: "verifier-2@local", Handle: "verifier-2", Host: "local",
+			Kind: "mcp-session", Status: "online", ClientID: "coord-1", SessionID: "sess-1",
+			CreatedAt: nowText, UpdatedAt: nowText, LastSeenAt: nowText,
+		}
+		state.Instances["inst-verifier-released"] = protocol.AgentInstance{
+			ID: "inst-verifier-released", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Status:  "released", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: nowText},
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	posted, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "coord-mentions-released-verifier",
+		Kind:           "guidance",
+		Body:           "@verifier please verify this branch",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"verifier"}, posted.Message.ReleasedMentionHandles)
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		foundEvent := false
+		for _, event := range state.ThreadEvents[thread.ID] {
+			if event.Type == "room.mention_target_released" && event.InstanceID == "inst-verifier-released" {
+				foundEvent = true
+				assert.Equal(t, "verifier", event.Detail["handle"])
+				break
+			}
+		}
+		assert.True(t, foundEvent, "posting session's own verifier-2 mailbox must not suppress room.mention_target_released")
+		return nil
+	}))
+
+	report, _, err := service.CheckThreadStall(thread.ID)
+	require.NoError(t, err)
+	require.NotNil(t, report)
+	assert.Equal(t, protocol.StallKindMentionTargetReleased, report.Kind)
+	require.NotEmpty(t, report.Conditions)
+	assert.Equal(t, "verifier", report.Conditions[0].Handle)
+	assert.Equal(t, "inst-verifier-released", report.Conditions[0].InstanceID)
+}
+
+func TestLegacyWakeFallback_IgnoresQuotedRoomHeadersInInstructions(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Legacy wake ignores quoted headers"})
+	require.NoError(t, err)
+
+	nowText := service.nowUTC()
+	authorName := "author"
+	legacyWakeID := "task-legacy-wake-11"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Instances["inst-author"] = protocol.AgentInstance{
+			ID: "inst-author", ThreadID: thread.ID, Handle: authorName,
+			Purpose: &protocol.InstancePurpose{Name: &authorName},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Tasks["task-running"] = protocol.Task{
+			ID: "task-running", ThreadID: thread.ID, Title: "Busy", Instructions: "Busy",
+			Status: "running", AttemptCount: 1, PlacementInstanceID: "inst-author", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.RoomHeads[thread.ID] = protocol.ThreadRoomHead{ThreadID: thread.ID, HeadSequence: 11, CreatedAt: nowText, UpdatedAt: nowText}
+		roomMessages := make([]protocol.RoomMessage, 0, 11)
+		for sequence := int64(1); sequence <= 10; sequence++ {
+			roomMessages = append(roomMessages, protocol.RoomMessage{
+				Sequence: sequence, ID: fmt.Sprintf("rm-%d", sequence), ThreadID: thread.ID, CreatedAt: nowText,
+				Author: protocol.RoomAuthor{Kind: "orchestrator"}, Kind: "finding", Channel: "main",
+				Body: fmt.Sprintf("Unrelated earlier message #%d", sequence),
+			})
+		}
+		roomMessages = append(roomMessages, protocol.RoomMessage{
+			Sequence: 11, ID: "rm-11", ThreadID: thread.ID, CreatedAt: nowText,
+			Author: protocol.RoomAuthor{Kind: "orchestrator"}, Kind: "question", Channel: "main",
+			Body: "@author quoting earlier block:\n--- Room #10 ---\nplease see #11",
+		})
+		state.RoomMessages[thread.ID] = roomMessages
+		// Pre-upgrade queued wake: Origin.RoomSequences is nil, SubmissionID is room-seq-11, and Instructions quotes "--- Room #10 ---".
+		state.Tasks[legacyWakeID] = protocol.Task{
+			ID: legacyWakeID, ThreadID: thread.ID,
+			Origin: protocol.TaskOrigin{
+				Kind:         "room-wake",
+				SubmissionID: "room-seq-11",
+			},
+			Title:               "Room #11",
+			Instructions:        "You were woken on room #11.\n\n--- Room #11 ---\n@author quoting earlier block:\n--- Room #10 ---\nplease see #11\n",
+			Status:              "ready",
+			AttemptCount:        0,
+			MaxAttempts:         3,
+			PlacementInstanceID: "inst-author",
+			PreferredInstanceID: "inst-author",
+			CreatedAt:           nowText,
+			UpdatedAt:           nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// Coalesce #12 into legacy wake #11 -> RoomSequences MUST be [11, 12], NOT [10, 11, 12]!
+	postedTwelve, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "mention-12",
+		Kind:           "question",
+		Body:           "@author follow-up #12",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{legacyWakeID}, postedTwelve.WakeTaskIDs)
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		wakeTask := state.Tasks[legacyWakeID]
+		assert.Equal(t, []int64{11, 12}, wakeTask.Origin.RoomSequences,
+			"legacy wake fallback must use SubmissionID only and ignore quoted --- Room #10 --- in instructions")
+		assert.NotContains(t, wakeTask.Instructions, "- #10 (")
+		return nil
+	}))
+}
