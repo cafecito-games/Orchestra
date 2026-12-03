@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -190,4 +191,31 @@ func TestTryResolveLocalMaster_PrefersLiveLegacyMasterOverDeadXDGRecordAtSameEnd
 	require.True(t, resolved)
 	assert.Equal(t, healthServer.URL, configuration.ControlEndpoint)
 	assert.Equal(t, "rotated-live-legacy-token", configuration.Token)
+
+	// Even when the stale XDG record has a recycled (alive) PID at the same endpoint, the newer live legacy record wins.
+	require.NoError(t, localstate.WriteConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  healthServer.URL,
+		AuthMode:  "token",
+		Token:     "older-recycled-xdg-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339Nano),
+	}))
+	require.NoError(t, localstate.WriteConnectionState(legacyConnectionPath, localstate.ConnectionState{
+		Endpoint:  healthServer.URL,
+		AuthMode:  "token",
+		Token:     "newer-rotated-legacy-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}))
+
+	recycledConfig := slave.Configuration{
+		ConnectionFilePath:       xdgConnectionPath,
+		LegacyConnectionFilePath: legacyConnectionPath,
+	}
+	resolved = tryResolveLocalMaster(t.Context(), &recycledConfig, logger)
+	require.True(t, resolved)
+	assert.Equal(t, healthServer.URL, recycledConfig.ControlEndpoint)
+	assert.Equal(t, "newer-rotated-legacy-token", recycledConfig.Token)
 }

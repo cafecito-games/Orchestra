@@ -149,6 +149,15 @@ func tryResolveLocalMaster(
 		}
 	}
 
+	if len(liveCandidates) == 2 &&
+		localstate.EndpointsMatch(liveCandidates[0].Endpoint, liveCandidates[1].Endpoint) {
+		firstUpdatedAt, firstErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(liveCandidates[0].UpdatedAt))
+		secondUpdatedAt, secondErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(liveCandidates[1].UpdatedAt))
+		if secondErr == nil && (firstErr != nil || secondUpdatedAt.After(firstUpdatedAt)) {
+			liveCandidates[0], liveCandidates[1] = liveCandidates[1], liveCandidates[0]
+		}
+	}
+
 	orderedCandidates := make([]localstate.ConnectionState, 0, len(liveCandidates)+len(staleCandidates))
 	orderedCandidates = append(orderedCandidates, liveCandidates...)
 	orderedCandidates = append(orderedCandidates, staleCandidates...)

@@ -198,7 +198,9 @@ func runMCPStatus(
 			summary.Endpoint = discovered.Endpoint
 			summary.AuthMode = discovered.AuthMode
 			summary.HasToken = strings.TrimSpace(discovered.Token) != ""
-			summary.MasterPID = discovered.ProcessID
+			if discovered.Source != localstate.ConnectionSourceSlave {
+				summary.MasterPID = discovered.ProcessID
+			}
 			summary.UpdatedAt = discovered.UpdatedAt
 			if strings.TrimSpace(discovered.Endpoint) != "" {
 				if dialErr := dialMasterEndpoint(operationContext, discovered.Endpoint); dialErr == nil {

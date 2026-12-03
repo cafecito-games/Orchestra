@@ -1938,6 +1938,7 @@ func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
 			Source         string `json:"source"`
 			Discovered     bool   `json:"discovered"`
 			Endpoint       string `json:"endpoint"`
+			MasterPID      int    `json:"masterPid"`
 			Reachable      bool   `json:"reachable"`
 		} `json:"connection"`
 	}
@@ -1946,6 +1947,7 @@ func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
 	assert.Equal(t, expectedSlaveConnectionPath, mcpReport.Connection.ConnectionFile)
 	assert.Equal(t, localstate.ConnectionSourceSlave, mcpReport.Connection.Source)
 	assert.Equal(t, remoteMaster.BaseURL, mcpReport.Connection.Endpoint)
+	assert.Zero(t, mcpReport.Connection.MasterPID, "slave-discovered remote master must not report local slave PID as masterPid")
 	assert.True(t, mcpReport.Connection.Reachable)
 
 	mcpConfiguration, err := mcpbridge.ParseConfiguration(nil, hostLookup)
