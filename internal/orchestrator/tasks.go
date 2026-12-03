@@ -185,6 +185,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 		ThreadID: threadID,
 		Tasks:    input.Tasks,
 	})
+	legacyDigest := legacySubmitTasksDigest(threadID, input.Tasks)
 
 	var result SubmitTasksResult
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
@@ -193,7 +194,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
 		}
 		if existingReceipt, found := state.TaskSubmissions[receiptKey]; found {
-			if existingReceipt.Digest != digest {
+			if existingReceipt.Digest != digest && existingReceipt.Digest != legacyDigest {
 				return conflictError("idempotency_conflict", "idempotencyKey was already used with a different task batch")
 			}
 			tasks := make([]protocol.Task, 0, len(existingReceipt.TaskIDs))
@@ -1640,4 +1641,23 @@ func sortedTaskIDs(state *store.State, threadID string) []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+func legacySubmitTasksDigest(threadID string, tasks []SubmittedTaskSpec) string {
+	normalizedTasks := make([]SubmittedTaskSpec, len(tasks))
+	for index, taskSpecification := range tasks {
+		normalizedTasks[index] = taskSpecification
+		if taskSpecification.Requirements.Workspace != nil {
+			workspaceCopy := *taskSpecification.Requirements.Workspace
+			workspaceCopy.ExplicitReadOnly = false
+			normalizedTasks[index].Requirements.Workspace = &workspaceCopy
+		}
+	}
+	return canonicalDigest(struct {
+		ThreadID string              `json:"threadId"`
+		Tasks    []SubmittedTaskSpec `json:"tasks"`
+	}{
+		ThreadID: threadID,
+		Tasks:    normalizedTasks,
+	})
 }

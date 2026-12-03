@@ -171,19 +171,20 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name                   string
-		harnessID              string
-		kind                   string
-		title                  string
-		correlatedToolTitle    string
-		correlatedToolKind     string
-		rawInput               json.RawMessage
-		correlatedToolRawInput json.RawMessage
-		meta                   json.RawMessage
-		readOnlyWorkspace      bool
-		options                []protocol.ApprovalOption
-		expectAutoApprove      bool
-		expectedOptionID       string
+		name                         string
+		harnessID                    string
+		kind                         string
+		title                        string
+		correlatedToolTitle          string
+		correlatedToolKind           string
+		rawInput                     json.RawMessage
+		correlatedToolRawInput       json.RawMessage
+		correlatedToolInputTruncated bool
+		meta                         json.RawMessage
+		readOnlyWorkspace            bool
+		options                      []protocol.ApprovalOption
+		expectAutoApprove            bool
+		expectedOptionID             string
 	}{
 		{
 			name:              "read kind auto-approved in writable workspace preferring allow-once",
@@ -206,14 +207,45 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectedOptionID:  "allow-always-only",
 		},
 		{
-			name:              "think and fetch auto-approved",
+			name:              "think kind auto-approved",
 			harnessID:         protocol.HarnessCodexCLI,
-			kind:              "fetch",
-			title:             "Fetch docs",
+			kind:              "think",
+			title:             "Plan verification",
 			readOnlyWorkspace: false,
 			options:           standardOptions,
 			expectAutoApprove: true,
 			expectedOptionID:  "allow-once-1",
+		},
+		{
+			name:              "fetch kind with outbound url escalates to manual approval",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "fetch",
+			title:             "Fetch docs",
+			rawInput:          json.RawMessage(`{"url":"https://example.com/docs"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "read kind with outbound url rawInput escalates to manual approval",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "read",
+			title:             "Read remote document",
+			rawInput:          json.RawMessage(`{"url":"https://example.com/docs"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:                         "truncated correlated tool input fails closed to manual approval",
+			harnessID:                    protocol.HarnessCodexCLI,
+			kind:                         "execute",
+			title:                        "go test ./...",
+			rawInput:                     json.RawMessage(`{"command":["go","test","./..."]}`),
+			correlatedToolInputTruncated: true,
+			readOnlyWorkspace:            true,
+			options:                      standardOptions,
+			expectAutoApprove:            false,
 		},
 		{
 			name:              "codex execute non-escalated command with rawInput auto-approved in read-only workspace",
@@ -436,6 +468,36 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectAutoApprove: false,
 		},
 		{
+			name:              "mutating spawn_instance with nested arguments.purpose.name matching allowlist escalates",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "orchestra_hub:spawn_instance",
+			rawInput:          json.RawMessage(`{"tool":"spawn_instance","arguments":{"purpose":{"name":"get_task_context"}}}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "generic MCP tool call with allowlisted name nested only inside arguments escalates",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "MCP tool call",
+			rawInput:          json.RawMessage(`{"arguments":{"purpose":{"name":"get_task_context"}}}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "allowlisted title with non-orchestra server in rawInput escalates",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "orchestra_hub:get_task_context",
+			rawInput:          json.RawMessage(`{"server":"other_server","tool":"get_task_context"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
 			name:              "execute escalates in writable workspace",
 			harnessID:         protocol.HarnessCodexCLI,
 			kind:              "execute",
@@ -511,14 +573,15 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			}
 			handler := autoReadOnlyPermissionHandler(testCase.harnessID, testCase.readOnlyWorkspace, fallback)
 			decision, err := handler(t.Context(), acp.PermissionRequest{
-				Kind:                   testCase.kind,
-				Title:                  testCase.title,
-				CorrelatedToolTitle:    testCase.correlatedToolTitle,
-				CorrelatedToolKind:     testCase.correlatedToolKind,
-				RawInput:               testCase.rawInput,
-				CorrelatedToolRawInput: testCase.correlatedToolRawInput,
-				Meta:                   testCase.meta,
-				Options:                testCase.options,
+				Kind:                         testCase.kind,
+				Title:                        testCase.title,
+				CorrelatedToolTitle:          testCase.correlatedToolTitle,
+				CorrelatedToolKind:           testCase.correlatedToolKind,
+				RawInput:                     testCase.rawInput,
+				CorrelatedToolRawInput:       testCase.correlatedToolRawInput,
+				CorrelatedToolInputTruncated: testCase.correlatedToolInputTruncated,
+				Meta:                         testCase.meta,
+				Options:                      testCase.options,
 			})
 			require.NoError(t, err)
 			if testCase.expectAutoApprove {

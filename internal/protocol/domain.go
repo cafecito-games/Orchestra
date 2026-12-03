@@ -192,14 +192,14 @@ type ExecutionPreferences struct {
 }
 
 type WorkspaceRequirements struct {
-	Repository        string `json:"repository,omitempty"`
-	Path              string `json:"path,omitempty"`
-	Writable          bool   `json:"writable,omitempty"`
-	WritableSpecified bool   `json:"writableSpecified,omitempty"`
-	Isolation         string `json:"isolation,omitempty"`
-	Cleanup           string `json:"cleanup,omitempty"`
-	BaseBranch        string `json:"baseBranch,omitempty"`
-	SourceLeaseID     string `json:"sourceLeaseId,omitempty"`
+	Repository       string `json:"repository,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Writable         bool   `json:"writable,omitempty"`
+	ExplicitReadOnly bool   `json:"explicitReadOnly,omitempty"`
+	Isolation        string `json:"isolation,omitempty"`
+	Cleanup          string `json:"cleanup,omitempty"`
+	BaseBranch       string `json:"baseBranch,omitempty"`
+	SourceLeaseID    string `json:"sourceLeaseId,omitempty"`
 }
 
 func (requirements *WorkspaceRequirements) UnmarshalJSON(data []byte) error {
@@ -213,7 +213,10 @@ func (requirements *WorkspaceRequirements) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if _, hasWritable := rawFields["writable"]; hasWritable {
-		decoded.WritableSpecified = true
+		decoded.ExplicitReadOnly = !decoded.Writable
+	}
+	if decoded.Writable {
+		decoded.ExplicitReadOnly = false
 	}
 	*requirements = WorkspaceRequirements(decoded)
 	return nil
@@ -222,7 +225,7 @@ func (requirements *WorkspaceRequirements) UnmarshalJSON(data []byte) error {
 // IsExplicitlyReadOnly reports whether the workspace requirements explicitly
 // requested a read-only workspace (writable: false), as opposed to omitting writable.
 func (requirements *WorkspaceRequirements) IsExplicitlyReadOnly() bool {
-	return requirements != nil && requirements.WritableSpecified && !requirements.Writable
+	return requirements != nil && requirements.ExplicitReadOnly && !requirements.Writable
 }
 
 type ExecutionRequirements struct {
@@ -406,10 +409,35 @@ type InstanceExecutionPreferences struct {
 }
 
 type InstanceWorkspaceRequirements struct {
-	Repository        *string `json:"repository,omitempty"`
-	Path              *string `json:"path,omitempty"`
-	Writable          bool    `json:"writable"`
-	WritableSpecified bool    `json:"writableSpecified,omitempty"`
+	Repository       *string `json:"repository,omitempty"`
+	Path             *string `json:"path,omitempty"`
+	Writable         bool    `json:"writable,omitempty"`
+	ExplicitReadOnly bool    `json:"explicitReadOnly,omitempty"`
+}
+
+func (requirements InstanceWorkspaceRequirements) MarshalJSON() ([]byte, error) {
+	if requirements.ExplicitReadOnly && !requirements.Writable {
+		return json.Marshal(struct {
+			Repository       *string `json:"repository,omitempty"`
+			Path             *string `json:"path,omitempty"`
+			Writable         bool    `json:"writable"`
+			ExplicitReadOnly bool    `json:"explicitReadOnly,omitempty"`
+		}{
+			Repository:       requirements.Repository,
+			Path:             requirements.Path,
+			Writable:         false,
+			ExplicitReadOnly: true,
+		})
+	}
+	return json.Marshal(struct {
+		Repository *string `json:"repository,omitempty"`
+		Path       *string `json:"path,omitempty"`
+		Writable   bool    `json:"writable,omitempty"`
+	}{
+		Repository: requirements.Repository,
+		Path:       requirements.Path,
+		Writable:   requirements.Writable,
+	})
 }
 
 func (requirements *InstanceWorkspaceRequirements) UnmarshalJSON(data []byte) error {
@@ -423,7 +451,10 @@ func (requirements *InstanceWorkspaceRequirements) UnmarshalJSON(data []byte) er
 		return err
 	}
 	if _, hasWritable := rawFields["writable"]; hasWritable {
-		decoded.WritableSpecified = true
+		decoded.ExplicitReadOnly = !decoded.Writable
+	}
+	if decoded.Writable {
+		decoded.ExplicitReadOnly = false
 	}
 	*requirements = InstanceWorkspaceRequirements(decoded)
 	return nil
@@ -432,7 +463,7 @@ func (requirements *InstanceWorkspaceRequirements) UnmarshalJSON(data []byte) er
 // IsExplicitlyReadOnly reports whether the instance workspace requirements explicitly
 // requested a read-only workspace (writable: false), as opposed to omitting writable.
 func (requirements *InstanceWorkspaceRequirements) IsExplicitlyReadOnly() bool {
-	return requirements != nil && requirements.WritableSpecified && !requirements.Writable
+	return requirements != nil && requirements.ExplicitReadOnly && !requirements.Writable
 }
 
 type InstanceExecutionRequirements struct {

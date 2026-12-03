@@ -2,7 +2,10 @@ package orchestrator
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -148,7 +151,7 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 			ApprovalPolicy: protocol.ApprovalPolicyBypass,
 		})
 		require.Error(t, bypassErr)
-		assert.Contains(t, bypassErr.Error(), "cannot enforce requested approvalPolicy")
+		assert.Contains(t, bypassErr.Error(), "cannot enforce approvalPolicy")
 
 		spawned, spawnErr := service.SpawnInstance(caller, SpawnInstanceInput{
 			ThreadID:       thread.ID,
@@ -156,7 +159,7 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 			ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
 			Requirements: &protocol.InstanceExecutionRequirements{
 				HarnessIDs: &[]string{protocol.HarnessCodexCLI},
-				Workspace:  &protocol.InstanceWorkspaceRequirements{Writable: false, WritableSpecified: true},
+				Workspace:  &protocol.InstanceWorkspaceRequirements{Writable: false, ExplicitReadOnly: true},
 			},
 		})
 		require.NoError(t, spawnErr)
@@ -522,6 +525,364 @@ func TestApprovalPolicy_ProjectProfilePersistsOnInstanceAndPathOnlyWorkspaceIsNo
 	})
 	require.Error(t, escalateErr)
 	assert.Contains(t, escalateErr.Error(), "exceeds pinned instance")
+
+	// Spawning an instance with a path-only workspace (omitting writable) must remain non-read-only
+	// even after State.Clone() persistence round-trips.
+	var pathOnlySpawnInput SpawnInstanceInput
+	rawPathOnlySpawn, err := json.Marshal(map[string]any{
+		"threadId":       thread.ID,
+		"idempotencyKey": "spawn-path-only-instance",
+		"approvalPolicy": protocol.ApprovalPolicyAutoReadOnly,
+		"requirements": map[string]any{
+			"harnessIds": []string{protocol.HarnessCodexCLI},
+			"workspace": map[string]any{
+				"path": workspaceRoot,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawPathOnlySpawn, &pathOnlySpawnInput))
+
+	spawnedPathOnly, err := service.SpawnInstance(caller, pathOnlySpawnInput)
+	require.NoError(t, err)
+	require.NotNil(t, spawnedPathOnly.Instance.Requirements.Workspace)
+	assert.False(t, spawnedPathOnly.Instance.Requirements.Workspace.IsExplicitlyReadOnly())
+
+	var clonedIsExplicitlyReadOnly bool
+	_, err = service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+		clonedState := state.Clone()
+		clonedInstance := clonedState.Instances[spawnedPathOnly.Instance.ID]
+		clonedIsExplicitlyReadOnly = clonedInstance.Requirements.Workspace.IsExplicitlyReadOnly()
+
+		instance := state.Instances[spawnedPathOnly.Instance.ID]
+		instance.Status = "ready"
+		state.Instances[instance.ID] = instance
+		allocation := state.Allocations[spawnedPathOnly.Allocation.ID]
+		allocation.Status = "active"
+		state.Allocations[allocation.ID] = allocation
+		return nil
+	})
+	require.NoError(t, err)
+	assert.False(t, clonedIsExplicitlyReadOnly, "State.Clone must not flip path-only instance workspace into explicit read-only")
+
+	submittedToPathOnlyInstance, err := service.SubmitTasks(caller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "submit-to-path-only-instance",
+		Tasks: []SubmittedTaskSpec{{
+			Title:        "Pinned to path-only instance",
+			Instructions: "Inspect workspace",
+			InstanceID:   spawnedPathOnly.Instance.ID,
+		}},
+	})
+	require.NoError(t, err)
+	dispatchedPathOnly := waitForDispatchedRunForTask(t, bypassInbound, submittedToPathOnlyInstance.Tasks[0].ID)
+	require.NotNil(t, dispatchedPathOnly.Run)
+	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, dispatchedPathOnly.Run.ApprovalPolicy)
+	assert.False(t, dispatchedPathOnly.Run.ReadOnlyWorkspace)
+}
+
+func TestApprovalPolicy_PreUpgradeIdempotencyReceiptsReplayCleanly(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	httpServer := httptest.NewServer(service.Handler())
+	defer httpServer.Close()
+
+	workspaceRoot := t.TempDir()
+	registerTestLiveNode(t, httpServer, service, "node-idempotency", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-upgrade"}
+	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Pre-Upgrade Receipt Replay"})
+	require.NoError(t, err)
+
+	hashRawJSON := func(raw string) string {
+		sum := sha256.Sum256([]byte(raw))
+		return hex.EncodeToString(sum[:])
+	}
+	encodedWorkspaceRoot, err := json.Marshal(workspaceRoot)
+	require.NoError(t, err)
+
+	// Verify SubmitTasks replays cleanly against pre-upgrade origin/main receipts for both writable:true and writable:false.
+	for _, testCase := range []struct {
+		name               string
+		key                string
+		writable           bool
+		preUpgradeJSONBody string
+	}{
+		{
+			name:     "writable true",
+			key:      "submit-legacy-writable-true",
+			writable: true,
+			preUpgradeJSONBody: fmt.Sprintf(
+				`{"threadId":%q,"tasks":[{"title":"Legacy task writable true","instructions":"Run check","requirements":{"workspace":{"path":%s,"writable":true}}}]}`,
+				thread.ID,
+				string(encodedWorkspaceRoot),
+			),
+		},
+		{
+			name:     "writable false",
+			key:      "submit-legacy-writable-false",
+			writable: false,
+			preUpgradeJSONBody: fmt.Sprintf(
+				`{"threadId":%q,"tasks":[{"title":"Legacy task writable false","instructions":"Run check","requirements":{"workspace":{"path":%s}}}]}`,
+				thread.ID,
+				string(encodedWorkspaceRoot),
+			),
+		},
+	} {
+		t.Run("submit_tasks "+testCase.name, func(t *testing.T) {
+			var input SubmitTasksInput
+			rawPayload, marshalErr := json.Marshal(map[string]any{
+				"threadId":       thread.ID,
+				"idempotencyKey": testCase.key,
+				"tasks": []map[string]any{{
+					"title":        "Legacy task " + testCase.name,
+					"instructions": "Run check",
+					"requirements": map[string]any{
+						"workspace": map[string]any{
+							"path":     workspaceRoot,
+							"writable": testCase.writable,
+						},
+					},
+				}},
+			})
+			require.NoError(t, marshalErr)
+			require.NoError(t, json.Unmarshal(rawPayload, &input))
+
+			initial, submitErr := service.SubmitTasks(caller, input)
+			require.NoError(t, submitErr)
+			require.False(t, initial.Replayed)
+
+			// Overwrite the stored receipt digest with the exact pre-upgrade origin/main SHA-256 digest.
+			receiptKey := caller.SourceKey() + "\x00" + thread.ID + "\x00" + testCase.key
+			_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+				receipt := state.TaskSubmissions[receiptKey]
+				receipt.Digest = hashRawJSON(testCase.preUpgradeJSONBody)
+				state.TaskSubmissions[receiptKey] = receipt
+				return nil
+			})
+			require.NoError(t, mutateErr)
+
+			replayed, replayErr := service.SubmitTasks(caller, input)
+			require.NoError(t, replayErr)
+			assert.True(t, replayed.Replayed)
+			require.Len(t, replayed.Tasks, 1)
+			assert.Equal(t, initial.Tasks[0].ID, replayed.Tasks[0].ID)
+
+			// Flipping writable must still return idempotency_conflict.
+			var conflictingInput SubmitTasksInput
+			conflictPayload, marshalErr := json.Marshal(map[string]any{
+				"threadId":       thread.ID,
+				"idempotencyKey": testCase.key,
+				"tasks": []map[string]any{{
+					"title":        "Legacy task " + testCase.name,
+					"instructions": "Run check",
+					"requirements": map[string]any{
+						"workspace": map[string]any{
+							"path":     workspaceRoot,
+							"writable": !testCase.writable,
+						},
+					},
+				}},
+			})
+			require.NoError(t, marshalErr)
+			require.NoError(t, json.Unmarshal(conflictPayload, &conflictingInput))
+			_, conflictErr := service.SubmitTasks(caller, conflictingInput)
+			require.Error(t, conflictErr)
+			assert.Contains(t, conflictErr.Error(), "different task batch")
+		})
+	}
+
+	// Verify SpawnInstance replays cleanly against pre-upgrade origin/main receipts for writable:true, writable:false, and path-only.
+	for _, testCase := range []struct {
+		name               string
+		key                string
+		workspacePayload   map[string]any
+		conflictWritable   bool
+		preUpgradeJSONBody string
+	}{
+		{
+			name:             "writable true",
+			key:              "spawn-legacy-writable-true",
+			workspacePayload: map[string]any{"path": workspaceRoot, "writable": true},
+			conflictWritable: false,
+			preUpgradeJSONBody: fmt.Sprintf(
+				`{"threadId":%q,"idempotencyKey":"spawn-legacy-writable-true","requirements":{"harnessIds":["codex-cli"],"workspace":{"path":%s,"writable":true}}}`,
+				thread.ID,
+				string(encodedWorkspaceRoot),
+			),
+		},
+		{
+			name:             "writable false",
+			key:              "spawn-legacy-writable-false",
+			workspacePayload: map[string]any{"path": workspaceRoot, "writable": false},
+			conflictWritable: true,
+			preUpgradeJSONBody: fmt.Sprintf(
+				`{"threadId":%q,"idempotencyKey":"spawn-legacy-writable-false","requirements":{"harnessIds":["codex-cli"],"workspace":{"path":%s,"writable":false}}}`,
+				thread.ID,
+				string(encodedWorkspaceRoot),
+			),
+		},
+		{
+			name:             "path only",
+			key:              "spawn-legacy-path-only",
+			workspacePayload: map[string]any{"path": workspaceRoot},
+			conflictWritable: true,
+			preUpgradeJSONBody: fmt.Sprintf(
+				`{"threadId":%q,"idempotencyKey":"spawn-legacy-path-only","requirements":{"harnessIds":["codex-cli"],"workspace":{"path":%s,"writable":false}}}`,
+				thread.ID,
+				string(encodedWorkspaceRoot),
+			),
+		},
+	} {
+		t.Run("spawn_instance "+testCase.name, func(t *testing.T) {
+			var input SpawnInstanceInput
+			rawPayload, marshalErr := json.Marshal(map[string]any{
+				"threadId":       thread.ID,
+				"idempotencyKey": testCase.key,
+				"requirements": map[string]any{
+					"harnessIds": []string{protocol.HarnessCodexCLI},
+					"workspace":  testCase.workspacePayload,
+				},
+			})
+			require.NoError(t, marshalErr)
+			require.NoError(t, json.Unmarshal(rawPayload, &input))
+
+			initial, spawnErr := service.SpawnInstance(caller, input)
+			require.NoError(t, spawnErr)
+			require.False(t, initial.Replayed)
+
+			receiptKey := caller.SourceKey() + "\x00create\x00" + thread.ID + "\x00" + testCase.key
+			_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+				receipt := state.InstanceReceipts[receiptKey]
+				receipt.Digest = hashRawJSON(testCase.preUpgradeJSONBody)
+				state.InstanceReceipts[receiptKey] = receipt
+				return nil
+			})
+			require.NoError(t, mutateErr)
+
+			replayed, replayErr := service.SpawnInstance(caller, input)
+			require.NoError(t, replayErr)
+			assert.True(t, replayed.Replayed)
+			assert.Equal(t, initial.Instance.ID, replayed.Instance.ID)
+
+			// Flipping writable must still return idempotency_conflict.
+			var conflictingInput SpawnInstanceInput
+			conflictPayload, marshalErr := json.Marshal(map[string]any{
+				"threadId":       thread.ID,
+				"idempotencyKey": testCase.key,
+				"requirements": map[string]any{
+					"harnessIds": []string{protocol.HarnessCodexCLI},
+					"workspace": map[string]any{
+						"path":     workspaceRoot,
+						"writable": testCase.conflictWritable,
+					},
+				},
+			})
+			require.NoError(t, marshalErr)
+			require.NoError(t, json.Unmarshal(conflictPayload, &conflictingInput))
+			_, conflictErr := service.SpawnInstance(caller, conflictingInput)
+			require.Error(t, conflictErr)
+			assert.Contains(t, conflictErr.Error(), "different spawn_instance request")
+		})
+	}
+}
+
+func TestApprovalPolicy_ChooseTransportFiltersByEffectivePolicy(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	httpServer := httptest.NewServer(service.Handler())
+	defer httpServer.Close()
+
+	workspaceRoot := t.TempDir()
+	registerTestLiveNode(t, httpServer, service, "node-opencode-explicit", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessOpenCodeCLI,
+		Label:                          "OpenCode",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"glm-5"},
+		Transports:                     []string{protocol.TransportNativeCLI, protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	registerTestLiveNode(t, httpServer, service, "node-opencode-default-ro", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessOpenCodeCLI,
+		Label:                          "OpenCode",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"glm-5"},
+		Transports:                     []string{protocol.TransportNativeCLI, protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAutoReadOnly,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-transport"}
+	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Transport Policy Filtering"})
+	require.NoError(t, err)
+
+	// Explicit auto-read-only on OpenCode with requested transports ["native-cli", "acp-v1"]
+	// must skip unsupported native-cli and select acp-v1.
+	spawnedExplicit, err := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-opencode-explicit-ro",
+		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessOpenCodeCLI},
+			Transports: &[]string{protocol.TransportNativeCLI, protocol.TransportACP},
+			Preferences: &protocol.InstanceExecutionPreferences{
+				NodeIDs: &[]string{"node-opencode-explicit"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, spawnedExplicit.Allocation)
+	assert.Equal(t, "node-opencode-explicit", spawnedExplicit.Allocation.NodeID)
+	assert.Equal(t, protocol.TransportACP, spawnedExplicit.Allocation.Transport)
+
+	// Worker-inherited default auto-read-only on OpenCode (task/instance omits approvalPolicy)
+	// with requested transports ["native-cli", "acp-v1"] must also skip native-cli and select acp-v1.
+	spawnedInherited, err := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-opencode-inherited-ro",
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessOpenCodeCLI},
+			Transports: &[]string{protocol.TransportNativeCLI, protocol.TransportACP},
+			Preferences: &protocol.InstanceExecutionPreferences{
+				NodeIDs: &[]string{"node-opencode-default-ro"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, spawnedInherited.Allocation)
+	assert.Equal(t, "node-opencode-default-ro", spawnedInherited.Allocation.NodeID)
+	assert.Equal(t, protocol.TransportACP, spawnedInherited.Allocation.Transport)
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

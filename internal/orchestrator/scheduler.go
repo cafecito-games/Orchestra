@@ -555,21 +555,17 @@ func (service *Service) findReusableResident(
 		if instance.Requirements.ApprovalPolicy != nil {
 			instancePolicy = *instance.Requirements.ApprovalPolicy
 		}
-		if requirements.ApprovalPolicy != "" {
-			if instancePolicy != "" && !protocol.ApprovalPolicyPermits(instancePolicy, requirements.ApprovalPolicy) {
-				continue
-			}
-			if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requirements.ApprovalPolicy) {
-				continue
-			}
-			if !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, requirements.ApprovalPolicy) {
-				continue
-			}
-		} else if instancePolicy != "" {
-			if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, instancePolicy) ||
-				!protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, instancePolicy) {
-				continue
-			}
+		requestedRunPolicy := effectiveRunRequestedApprovalPolicy(requirements, instance)
+		if requirements.ApprovalPolicy != "" && instancePolicy != "" &&
+			!protocol.ApprovalPolicyPermits(instancePolicy, requirements.ApprovalPolicy) {
+			continue
+		}
+		if requestedRunPolicy != "" && !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requestedRunPolicy) {
+			continue
+		}
+		effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(nodeHarnessApprovalPolicy(node, allocation.HarnessID), requestedRunPolicy)
+		if policyErr != nil || !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) {
+			continue
 		}
 
 		report := state.CapabilityReports[node.ID]
@@ -965,6 +961,7 @@ func (service *Service) selectOfferingForRequirements(
 
 		nodeMatchedOffering := false
 		approvalPolicyRejected := false
+		rejectedApprovalPolicy := effectiveRequirements.ApprovalPolicy
 		for _, harnessProfile := range node.Harnesses {
 			if !harnessProfile.Available {
 				continue
@@ -978,15 +975,28 @@ func (service *Service) selectOfferingForRequirements(
 				continue
 			}
 
-			selectedTransport := chooseTransport(harnessProfile, effectiveRequirements)
-			if selectedTransport == "" {
+			if chooseTransport(harnessProfile, effectiveRequirements, "") == "" {
 				continue
 			}
 
 			if effectiveRequirements.ApprovalPolicy != "" &&
-				(!protocol.HarnessProfilePermitsApprovalPolicy(harnessProfile, effectiveRequirements.ApprovalPolicy) ||
-					!protocol.TransportSupportsApprovalPolicy(harnessProfile.ID, selectedTransport, effectiveRequirements.ApprovalPolicy)) {
+				!protocol.HarnessProfilePermitsApprovalPolicy(harnessProfile, effectiveRequirements.ApprovalPolicy) {
 				approvalPolicyRejected = true
+				continue
+			}
+
+			effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(harnessProfile.ApprovalPolicy, effectiveRequirements.ApprovalPolicy)
+			if policyErr != nil {
+				approvalPolicyRejected = true
+				continue
+			}
+
+			selectedTransport := chooseTransport(harnessProfile, effectiveRequirements, effectivePolicy)
+			if selectedTransport == "" {
+				approvalPolicyRejected = true
+				if rejectedApprovalPolicy == "" {
+					rejectedApprovalPolicy = effectivePolicy
+				}
 				continue
 			}
 
@@ -1010,9 +1020,9 @@ func (service *Service) selectOfferingForRequirements(
 		case approvalPolicyRejected:
 			diagnostic.Unsatisfied = append(diagnostic.Unsatisfied, protocol.UnsatisfiedRequirement{
 				Kind:        "approval-policy",
-				Requirement: "approvalPolicy=" + effectiveRequirements.ApprovalPolicy,
+				Requirement: "approvalPolicy=" + rejectedApprovalPolicy,
 				NodeID:      nodeID,
-				Detail:      fmt.Sprintf("node %s cannot enforce requested approvalPolicy %q for matching harnesses (ceiling exceeded or worker lacks per-run approvalPolicy override support)", nodeID, effectiveRequirements.ApprovalPolicy),
+				Detail:      fmt.Sprintf("node %s cannot enforce approvalPolicy %q for matching harnesses (ceiling exceeded, unsupported transport, or worker lacks per-run approvalPolicy override support)", nodeID, rejectedApprovalPolicy),
 			})
 		default:
 			diagnostic.Unsatisfied = append(diagnostic.Unsatisfied, protocol.UnsatisfiedRequirement{
@@ -1080,19 +1090,25 @@ func (service *Service) hasProvisioningCompatibleInstance(
 		if len(requirements.Transports) > 0 && !slices.Contains(requirements.Transports, allocation.Transport) {
 			continue
 		}
-		if requirements.ApprovalPolicy != "" {
-			if instance.Requirements.ApprovalPolicy != nil && *instance.Requirements.ApprovalPolicy != "" &&
-				!protocol.ApprovalPolicyPermits(*instance.Requirements.ApprovalPolicy, requirements.ApprovalPolicy) {
+		instancePolicy := ""
+		if instance.Requirements.ApprovalPolicy != nil {
+			instancePolicy = *instance.Requirements.ApprovalPolicy
+		}
+		requestedRunPolicy := effectiveRunRequestedApprovalPolicy(requirements, instance)
+		if requirements.ApprovalPolicy != "" && instancePolicy != "" &&
+			!protocol.ApprovalPolicyPermits(instancePolicy, requirements.ApprovalPolicy) {
+			continue
+		}
+		if node, exists := state.Nodes[allocation.NodeID]; exists {
+			if requestedRunPolicy != "" && !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requestedRunPolicy) {
 				continue
 			}
-			if !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, requirements.ApprovalPolicy) {
+			effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(nodeHarnessApprovalPolicy(node, allocation.HarnessID), requestedRunPolicy)
+			if policyErr != nil || !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) {
 				continue
 			}
-			if node, exists := state.Nodes[allocation.NodeID]; exists {
-				if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requirements.ApprovalPolicy) {
-					continue
-				}
-			}
+		} else if requestedRunPolicy != "" && !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
+			continue
 		}
 		requiresResolvedWorkspace := (requirements.Workspace != nil && (requirements.Workspace.Path != "" || requirements.Workspace.Repository != "" || requirements.Workspace.SourceLeaseID != "")) || instance.AutoManaged
 		if requiresResolvedWorkspace {
@@ -1434,23 +1450,31 @@ func chooseModelForOffering(
 	return "default", false
 }
 
-func chooseTransport(profile protocol.HarnessProfile, requirements protocol.ExecutionRequirements) string {
+func chooseTransport(profile protocol.HarnessProfile, requirements protocol.ExecutionRequirements, effectivePolicy string) string {
 	offered := profile.Transports
 	if len(offered) == 0 {
 		offered = []string{protocol.TransportNativeCLI}
 	}
+	supportsPolicy := func(transport string) bool {
+		return effectivePolicy == "" || protocol.TransportSupportsApprovalPolicy(profile.ID, transport, effectivePolicy)
+	}
 	if len(requirements.Transports) > 0 {
 		for _, requested := range requirements.Transports {
-			if slices.Contains(offered, requested) {
+			if slices.Contains(offered, requested) && supportsPolicy(requested) {
 				return requested
 			}
 		}
 		return ""
 	}
-	if slices.Contains(offered, protocol.TransportACP) {
+	if slices.Contains(offered, protocol.TransportACP) && supportsPolicy(protocol.TransportACP) {
 		return protocol.TransportACP
 	}
-	return offered[0]
+	for _, candidate := range offered {
+		if supportsPolicy(candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func scorePreferences(
@@ -1693,11 +1717,21 @@ func isRunReadOnlyWorkspace(
 	if leaseGrant != nil && leaseGrant.ReadOnly {
 		return true
 	}
-	if requirements.Workspace != nil && requirements.Workspace.WritableSpecified {
-		return !requirements.Workspace.Writable
+	if requirements.Workspace != nil {
+		if requirements.Workspace.Writable {
+			return false
+		}
+		if requirements.Workspace.IsExplicitlyReadOnly() {
+			return true
+		}
 	}
-	if instance.Requirements.Workspace != nil && instance.Requirements.Workspace.WritableSpecified {
-		return !instance.Requirements.Workspace.Writable
+	if instance.Requirements.Workspace != nil {
+		if instance.Requirements.Workspace.Writable {
+			return false
+		}
+		if instance.Requirements.Workspace.IsExplicitlyReadOnly() {
+			return true
+		}
 	}
 	return false
 }

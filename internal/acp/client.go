@@ -37,21 +37,22 @@ var stopReasons = map[string]bool{
 }
 
 type PermissionRequest struct {
-	RunID                  string
-	SessionID              string
-	ApprovalID             string
-	ToolCallID             string
-	Title                  string
-	ExplicitTitle          bool
-	Kind                   string
-	CorrelatedToolTitle    string
-	CorrelatedToolKind     string
-	RawInput               json.RawMessage
-	CorrelatedToolRawInput json.RawMessage
-	Meta                   json.RawMessage
-	ToolCallMeta           json.RawMessage
-	CorrelatedToolMeta     json.RawMessage
-	Options                []protocol.ApprovalOption
+	RunID                        string
+	SessionID                    string
+	ApprovalID                   string
+	ToolCallID                   string
+	Title                        string
+	ExplicitTitle                bool
+	Kind                         string
+	CorrelatedToolTitle          string
+	CorrelatedToolKind           string
+	RawInput                     json.RawMessage
+	CorrelatedToolRawInput       json.RawMessage
+	CorrelatedToolInputTruncated bool
+	Meta                         json.RawMessage
+	ToolCallMeta                 json.RawMessage
+	CorrelatedToolMeta           json.RawMessage
+	Options                      []protocol.ApprovalOption
 }
 
 type PermissionDecision struct {
@@ -145,10 +146,12 @@ func NewClient(stdout io.Reader, stdin io.WriteCloser, options Options) *Client 
 	}
 	options.ClientName = cmp.Or(options.ClientName, "orchestra-slave")
 	options.ClientVersion = cmp.Or(options.ClientVersion, protocol.EffectiveBuildVersion())
+	normalization := newNormalizer()
+	normalization.retainToolCallInputs = options.LocalPermission != nil
 	client := &Client{
 		options:       options,
 		redaction:     newSecretRedactor(options.Secrets),
-		normalization: newNormalizer(),
+		normalization: normalization,
 		cancelling:    make(chan struct{}),
 	}
 	client.peer = newConnection(stdout, stdin, client)
@@ -579,11 +582,13 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 	sessionID, completed, loading := client.sessionID, client.completed, client.loading
 	var correlatedToolTitle, correlatedToolKind string
 	var correlatedRawInput, correlatedToolMeta json.RawMessage
+	var correlatedToolInputTruncated bool
 	if tracked, found := client.normalization.toolCalls[request.ToolCall.ToolCallID]; found && tracked != nil {
 		correlatedToolTitle = tracked.title
 		correlatedToolKind = tracked.kind
 		correlatedRawInput = slices.Clone(tracked.rawInput)
 		correlatedToolMeta = slices.Clone(tracked.meta)
+		correlatedToolInputTruncated = tracked.rawInputTruncated || tracked.metaTruncated
 	}
 	client.stateMutex.Unlock()
 	if sessionID == "" || request.SessionID != sessionID || completed || loading {
@@ -615,21 +620,22 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 		effectiveRawInput = correlatedRawInput
 	}
 	permissionRequest := PermissionRequest{
-		RunID:                  client.options.RunID,
-		SessionID:              sessionID,
-		ApprovalID:             approvalID,
-		ToolCallID:             toolCallID,
-		Title:                  client.redaction.apply(title),
-		ExplicitTitle:          explicitTitle,
-		Kind:                   kind,
-		CorrelatedToolTitle:    client.redaction.apply(correlatedToolTitle),
-		CorrelatedToolKind:     correlatedToolKind,
-		RawInput:               effectiveRawInput,
-		CorrelatedToolRawInput: correlatedRawInput,
-		Meta:                   request.Meta,
-		ToolCallMeta:           request.ToolCall.Meta,
-		CorrelatedToolMeta:     correlatedToolMeta,
-		Options:                client.redactOptions(options),
+		RunID:                        client.options.RunID,
+		SessionID:                    sessionID,
+		ApprovalID:                   approvalID,
+		ToolCallID:                   toolCallID,
+		Title:                        client.redaction.apply(title),
+		ExplicitTitle:                explicitTitle,
+		Kind:                         kind,
+		CorrelatedToolTitle:          client.redaction.apply(correlatedToolTitle),
+		CorrelatedToolKind:           correlatedToolKind,
+		RawInput:                     effectiveRawInput,
+		CorrelatedToolRawInput:       correlatedRawInput,
+		CorrelatedToolInputTruncated: correlatedToolInputTruncated,
+		Meta:                         request.Meta,
+		ToolCallMeta:                 request.ToolCall.Meta,
+		CorrelatedToolMeta:           correlatedToolMeta,
+		Options:                      client.redactOptions(options),
 	}
 	if requestContext.Err() != nil || client.isCancelling() {
 		return cancelledPermission()

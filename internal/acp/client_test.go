@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -719,4 +720,113 @@ func TestClientLocalPermissionHonorsCancelRequest(t *testing.T) {
 	assert.Equal(t, "cancelled", outcome["outcome"])
 	_, hasOptionID := outcome["optionId"]
 	assert.False(t, hasOptionID)
+}
+
+func TestClientLocalPermissionMarksOversizedCorrelatedToolInputTruncated(t *testing.T) {
+	clientReader, adapterWriter := io.Pipe()
+	adapterReader, clientWriter := io.Pipe()
+
+	var localRequests []acp.PermissionRequest
+	var escalatedRequests []acp.PermissionRequest
+
+	client := acp.NewClient(clientReader, clientWriter, acp.Options{
+		RunID: "run-oversized-correlation",
+		LocalPermission: func(request acp.PermissionRequest) (acp.PermissionDecision, bool) {
+			localRequests = append(localRequests, request)
+			if request.CorrelatedToolInputTruncated {
+				return acp.PermissionDecision{}, false
+			}
+			return acp.PermissionDecision{OptionID: "allow-once"}, true
+		},
+		Permission: func(_ context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
+			escalatedRequests = append(escalatedRequests, request)
+			return acp.PermissionDecision{OptionID: "reject-once"}, nil
+		},
+	})
+
+	go func() {
+		defer adapterWriter.Close()
+		scanner := bufio.NewScanner(adapterReader)
+		send := func(message any) {
+			encoded, _ := json.Marshal(message)
+			_, _ = adapterWriter.Write(append(encoded, '\n'))
+		}
+		for scanner.Scan() {
+			var frame map[string]any
+			if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+				return
+			}
+			method, _ := frame["method"].(string)
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"protocolVersion": 1},
+				})
+			case "session/new":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"sessionId": "session-oversized"},
+				})
+			case "session/prompt":
+				promptID := frame["id"]
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "session-oversized",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-huge",
+							"title":         "Run command",
+							"kind":          "execute",
+							"status":        "pending",
+							"rawInput":      map[string]any{"blob": strings.Repeat("z", 20*1024)},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      401,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "session-oversized",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-huge",
+							"title":      "Run command",
+							"kind":       "execute",
+						},
+						"options": []map[string]any{
+							{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+						},
+					},
+				})
+				if !scanner.Scan() {
+					return
+				}
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      promptID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}
+		}
+	}()
+
+	_, err := client.Run(t.Context(), acp.SessionRequest{
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "inspect",
+	})
+	require.NoError(t, err)
+	client.Close()
+	client.Wait()
+
+	require.Len(t, localRequests, 1)
+	assert.True(t, localRequests[0].CorrelatedToolInputTruncated)
+	assert.Empty(t, localRequests[0].CorrelatedToolRawInput)
+	require.Len(t, escalatedRequests, 1)
+	assert.True(t, escalatedRequests[0].CorrelatedToolInputTruncated)
 }

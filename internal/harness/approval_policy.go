@@ -117,7 +117,7 @@ func AdvertiseApprovalPolicies(profiles []protocol.HarnessProfile, policies Appr
 
 func isReadOnlyPermissionKind(kind string) bool {
 	switch kind {
-	case "read", "search", "think", "fetch":
+	case "read", "search", "think":
 		return true
 	default:
 		return false
@@ -404,61 +404,140 @@ func extractAllowedReadOnlyMCPToolName(raw string) string {
 	return ""
 }
 
-func jsonPayloadMatchesAllowedReadOnlyMCPTool(raw json.RawMessage) bool {
+type mcpToolMatchResult int
+
+const (
+	mcpToolMatchNone mcpToolMatchResult = iota
+	mcpToolMatchAllowed
+	mcpToolMatchRejected
+)
+
+func isGenericMCPPermissionTitle(title string) bool {
+	switch strings.ToLower(strings.TrimSpace(title)) {
+	case "",
+		"permission requested",
+		"mcp",
+		"mcp tool",
+		"mcp tool call",
+		"call mcp tool",
+		"tool call",
+		"call tool",
+		"mcp_tool",
+		"mcp-tool",
+		"elicitation",
+		"mcp elicitation":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyMCPToolTitle(title string) mcpToolMatchResult {
+	if isGenericMCPPermissionTitle(title) {
+		return mcpToolMatchNone
+	}
+	if extractAllowedReadOnlyMCPToolName(title) != "" {
+		return mcpToolMatchAllowed
+	}
+	return mcpToolMatchRejected
+}
+
+func classifyMCPToolJSON(raw json.RawMessage) mcpToolMatchResult {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return false
+		return mcpToolMatchNone
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(trimmed, &payload); err != nil || payload == nil {
-		return false
+		return mcpToolMatchRejected
 	}
-	return mapMatchesAllowedReadOnlyMCPTool(payload)
+	return classifyMCPToolPayload(payload, true)
 }
 
-func mapMatchesAllowedReadOnlyMCPTool(payload map[string]any) bool {
+func classifyMCPToolPayload(payload map[string]any, allowMetadataWrapper bool) mcpToolMatchResult {
 	for key, value := range payload {
 		switch normalizePolicyKey(key) {
 		case "server", "mcpserver", "servername":
 			serverName, ok := value.(string)
 			if !ok || !strings.EqualFold(strings.TrimSpace(serverName), mcpServerName) {
-				return false
+				return mcpToolMatchRejected
 			}
 		}
 	}
+
+	matchedAllowed := false
 	for key, value := range payload {
 		switch normalizePolicyKey(key) {
 		case "tool", "toolname", "mcptool", "name":
-			if toolName, ok := value.(string); ok && extractAllowedReadOnlyMCPToolName(toolName) != "" {
-				return true
+			toolName, ok := value.(string)
+			if !ok || extractAllowedReadOnlyMCPToolName(toolName) == "" {
+				return mcpToolMatchRejected
 			}
-		}
-		if nested, ok := value.(map[string]any); ok && mapMatchesAllowedReadOnlyMCPTool(nested) {
-			return true
+			matchedAllowed = true
 		}
 	}
-	return false
+
+	if allowMetadataWrapper {
+		if mcpWrapper, ok := payload["mcp"].(map[string]any); ok {
+			switch classifyMCPToolPayload(mcpWrapper, false) {
+			case mcpToolMatchRejected:
+				return mcpToolMatchRejected
+			case mcpToolMatchAllowed:
+				matchedAllowed = true
+			}
+		}
+		if codexWrapper, ok := payload["codex"].(map[string]any); ok {
+			if mcpWrapper, ok := codexWrapper["mcp"].(map[string]any); ok {
+				switch classifyMCPToolPayload(mcpWrapper, false) {
+				case mcpToolMatchRejected:
+					return mcpToolMatchRejected
+				case mcpToolMatchAllowed:
+					matchedAllowed = true
+				}
+			}
+		}
+	}
+
+	if matchedAllowed {
+		return mcpToolMatchAllowed
+	}
+	return mcpToolMatchNone
 }
 
 func matchesAllowedReadOnlyMCPTool(request acp.PermissionRequest) bool {
-	if extractAllowedReadOnlyMCPToolName(request.Title) != "" {
-		return true
+	verdicts := []mcpToolMatchResult{
+		classifyMCPToolTitle(request.Title),
+		classifyMCPToolTitle(request.CorrelatedToolTitle),
+		classifyMCPToolJSON(request.RawInput),
+		classifyMCPToolJSON(request.CorrelatedToolRawInput),
+		classifyMCPToolJSON(request.Meta),
+		classifyMCPToolJSON(request.ToolCallMeta),
+		classifyMCPToolJSON(request.CorrelatedToolMeta),
 	}
-	if extractAllowedReadOnlyMCPToolName(request.CorrelatedToolTitle) != "" {
-		return true
+	matchedAllowed := false
+	for _, verdict := range verdicts {
+		switch verdict {
+		case mcpToolMatchRejected:
+			return false
+		case mcpToolMatchAllowed:
+			matchedAllowed = true
+		}
 	}
-	return jsonPayloadMatchesAllowedReadOnlyMCPTool(request.RawInput) ||
-		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.CorrelatedToolRawInput) ||
-		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.Meta) ||
-		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.ToolCallMeta) ||
-		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.CorrelatedToolMeta)
+	return matchedAllowed
 }
 
 func autoApproveReadOnlyPermission(harnessID string, request acp.PermissionRequest, readOnlyWorkspace bool) bool {
+	if request.CorrelatedToolInputTruncated {
+		return false
+	}
 	if isMutatingPermissionKind(request.Kind) || isMutatingPermissionKind(request.CorrelatedToolKind) {
 		return false
 	}
 	if requestIndicatesEscalationOrWriteGrant(request) {
+		return false
+	}
+	if jsonPayloadIndicatesNetworkApproval(request.RawInput) ||
+		jsonPayloadIndicatesNetworkApproval(request.CorrelatedToolRawInput) {
 		return false
 	}
 	if requestIndicatesMCPElicitation(request) {

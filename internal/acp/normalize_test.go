@@ -62,3 +62,105 @@ func TestNormalizeDiffTooLargeWarning(t *testing.T) {
 	assert.Equal(t, "warning", events[1].Type)
 	assert.Equal(t, WarningDiffTooLarge, events[1].Code)
 }
+
+func TestNormalizeToolCallCorrelationInputRetentionAndBounds(t *testing.T) {
+	t.Run("completed and failed tool calls release retained rawInput and meta", func(t *testing.T) {
+		normalizerInstance := newNormalizer()
+		createUpdate, err := json.Marshal(map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-complete-1",
+			"title":         "Run verification",
+			"kind":          "execute",
+			"status":        "in_progress",
+			"rawInput":      map[string]any{"command": []string{"go", "test"}},
+			"_meta":         map[string]any{"source": "codex"},
+		})
+		require.NoError(t, err)
+		_, err = normalizerInstance.sessionUpdate(createUpdate)
+		require.NoError(t, err)
+
+		state := normalizerInstance.toolCalls["call-complete-1"]
+		require.NotNil(t, state)
+		assert.NotEmpty(t, state.rawInput)
+		assert.NotEmpty(t, state.meta)
+
+		completeUpdate, err := json.Marshal(map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-complete-1",
+			"status":        "completed",
+		})
+		require.NoError(t, err)
+		_, err = normalizerInstance.sessionUpdate(completeUpdate)
+		require.NoError(t, err)
+
+		assert.Nil(t, state.rawInput)
+		assert.Nil(t, state.meta)
+		assert.False(t, state.rawInputTruncated)
+		assert.False(t, state.metaTruncated)
+
+		failedUpdate, err := json.Marshal(map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-failed-1",
+			"title":         "Failed call",
+			"status":        "failed",
+			"rawInput":      map[string]any{"command": []string{"false"}},
+			"_meta":         map[string]any{"source": "codex"},
+		})
+		require.NoError(t, err)
+		_, err = normalizerInstance.sessionUpdate(failedUpdate)
+		require.NoError(t, err)
+
+		failedState := normalizerInstance.toolCalls["call-failed-1"]
+		require.NotNil(t, failedState)
+		assert.Nil(t, failedState.rawInput)
+		assert.Nil(t, failedState.meta)
+	})
+
+	t.Run("oversized rawInput and meta are not retained and mark truncated", func(t *testing.T) {
+		normalizerInstance := newNormalizer()
+		oversizedPayload := strings.Repeat("a", maximumToolCallCorrelationBytes+64)
+		createUpdate, err := json.Marshal(map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-oversized-1",
+			"title":         "Huge payload",
+			"kind":          "execute",
+			"status":        "pending",
+			"rawInput":      map[string]any{"command": oversizedPayload},
+			"_meta":         map[string]any{"blob": oversizedPayload},
+		})
+		require.NoError(t, err)
+		_, err = normalizerInstance.sessionUpdate(createUpdate)
+		require.NoError(t, err)
+
+		state := normalizerInstance.toolCalls["call-oversized-1"]
+		require.NotNil(t, state)
+		assert.Nil(t, state.rawInput)
+		assert.Nil(t, state.meta)
+		assert.True(t, state.rawInputTruncated)
+		assert.True(t, state.metaTruncated)
+	})
+
+	t.Run("retainToolCallInputs disabled retains no rawInput or meta", func(t *testing.T) {
+		normalizerInstance := newNormalizer()
+		normalizerInstance.retainToolCallInputs = false
+		createUpdate, err := json.Marshal(map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-no-retain-1",
+			"title":         "Manual policy call",
+			"kind":          "execute",
+			"status":        "in_progress",
+			"rawInput":      map[string]any{"command": []string{"go", "test"}},
+			"_meta":         map[string]any{"source": "codex"},
+		})
+		require.NoError(t, err)
+		_, err = normalizerInstance.sessionUpdate(createUpdate)
+		require.NoError(t, err)
+
+		state := normalizerInstance.toolCalls["call-no-retain-1"]
+		require.NotNil(t, state)
+		assert.Nil(t, state.rawInput)
+		assert.Nil(t, state.meta)
+		assert.False(t, state.rawInputTruncated)
+		assert.False(t, state.metaTruncated)
+	})
+}
