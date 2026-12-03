@@ -533,6 +533,11 @@ type mcpSessionBinding struct {
 	grantID       string
 }
 
+type mcpSessionBindingEntry struct {
+	identity mcpSessionBinding
+	expired  bool
+}
+
 func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
 	auth, ok := authContextFromContext(operationContext)
 	if !ok {
@@ -718,12 +723,19 @@ func wrapMCPHTTPHandler(
 	liveSessionSet func() map[string]struct{},
 ) (http.Handler, func()) {
 	var bindingsMutex sync.RWMutex
-	sessionBindings := map[string]mcpSessionBinding{}
+	sessionBindings := map[string]mcpSessionBindingEntry{}
+
+	markSessionExpired := func(sessionID string) {
+		bindingsMutex.Lock()
+		if existing, exists := sessionBindings[sessionID]; exists {
+			existing.expired = true
+			sessionBindings[sessionID] = existing
+		}
+		bindingsMutex.Unlock()
+	}
 
 	writeSessionExpired := func(writer http.ResponseWriter, sessionID string) {
-		bindingsMutex.Lock()
-		delete(sessionBindings, sessionID)
-		bindingsMutex.Unlock()
+		markSessionExpired(sessionID)
 		writer.Header().Del("Cache-Control")
 		writer.Header().Del("Content-Type")
 		writer.Header().Del("Content-Length")
@@ -753,7 +765,9 @@ func wrapMCPHTTPHandler(
 							delete(sessionBindings, existingSessionID)
 						}
 					}
-					sessionBindings[createdSessionID] = currentBinding
+					sessionBindings[createdSessionID] = mcpSessionBindingEntry{
+						identity: currentBinding,
+					}
 					bindingsMutex.Unlock()
 				},
 			}
@@ -762,9 +776,13 @@ func wrapMCPHTTPHandler(
 		}
 
 		bindingsMutex.RLock()
-		boundIdentity, hasBinding := sessionBindings[sessionID]
+		boundEntry, hasBinding := sessionBindings[sessionID]
 		bindingsMutex.RUnlock()
-		if !hasBinding || boundIdentity != currentBinding {
+		if hasBinding && boundEntry.expired {
+			writeSessionExpired(writer, sessionID)
+			return
+		}
+		if !hasBinding || boundEntry.identity != currentBinding {
 			live := liveSessionSet()
 			if _, active := live[sessionID]; active {
 				writeJSONError(
@@ -776,9 +794,7 @@ func wrapMCPHTTPHandler(
 				return
 			}
 			if hasBinding {
-				bindingsMutex.Lock()
-				delete(sessionBindings, sessionID)
-				bindingsMutex.Unlock()
+				markSessionExpired(sessionID)
 			}
 		}
 
@@ -796,9 +812,7 @@ func wrapMCPHTTPHandler(
 			return
 		}
 		if request.Method == http.MethodDelete && wrapped.statusCode >= 200 && wrapped.statusCode < 300 {
-			bindingsMutex.Lock()
-			delete(sessionBindings, sessionID)
-			bindingsMutex.Unlock()
+			markSessionExpired(sessionID)
 		}
 	})
 	clearBindings := func() {

@@ -1841,6 +1841,17 @@ func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T)
 			require.Equal(t, http.StatusOK, initRecorder.Code)
 			require.Equal(t, "sess-raced", initRecorder.Header().Get("Mcp-Session-Id"))
 
+			nonOwnerAuth := AuthContext{
+				PrincipalKind: protocol.PrincipalKindToken,
+				PrincipalID:   "other-principal",
+				GrantID:       "grant-other",
+			}
+			nonOwnerRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), nonOwnerAuth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+			nonOwnerRequest.Header.Set("Mcp-Session-Id", "sess-raced")
+			nonOwnerRecorder := httptest.NewRecorder()
+			wrappedHandler.ServeHTTP(nonOwnerRecorder, nonOwnerRequest)
+			require.Equal(t, http.StatusForbidden, nonOwnerRecorder.Code, nonOwnerRecorder.Body.String())
+
 			racedRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
 			racedRequest.Header.Set("Mcp-Session-Id", "sess-raced")
 			racedRecorder := httptest.NewRecorder()
@@ -1851,6 +1862,18 @@ func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T)
 			var errorEnvelope testMCPErrorEnvelope
 			require.NoError(t, json.Unmarshal(racedRecorder.Body.Bytes(), &errorEnvelope))
 			assert.Equal(t, "session_expired", errorEnvelope.Error.Code)
+
+			// A second owner POST arriving while sessionID is still transiently in liveSessions
+			// must ALSO receive 404 session_expired rather than 403 Forbidden.
+			secondRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+			secondRequest.Header.Set("Mcp-Session-Id", "sess-raced")
+			secondRecorder := httptest.NewRecorder()
+			wrappedHandler.ServeHTTP(secondRecorder, secondRequest)
+
+			require.Equal(t, http.StatusNotFound, secondRecorder.Code, secondRecorder.Body.String())
+			var secondErrorEnvelope testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(secondRecorder.Body.Bytes(), &secondErrorEnvelope))
+			assert.Equal(t, "session_expired", secondErrorEnvelope.Error.Code)
 		})
 	}
 }
