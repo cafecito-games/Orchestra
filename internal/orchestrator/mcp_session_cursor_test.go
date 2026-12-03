@@ -2102,6 +2102,71 @@ func TestWrapMCPHTTPHandler_CancelledInitializeClosesOrphanedSession(t *testing.
 		realWrapped.ServeHTTP(afterRec, afterReq)
 		require.Equal(t, http.StatusNotFound, afterRec.Code, afterRec.Body.String())
 	})
+
+	t.Run("cancelled initialize that still calls WriteHeader and Write aborts and closes session", func(t *testing.T) {
+		writtenLiveSessions := map[string]struct{}{}
+		writtenClosedSessions := map[string]bool{}
+		var writtenMutex sync.Mutex
+
+		writtenStub := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.Header.Get("Mcp-Session-Id") == "" {
+				writtenMutex.Lock()
+				writtenLiveSessions["sess-cancelled-after-write"] = struct{}{}
+				writtenMutex.Unlock()
+				<-request.Context().Done()
+				// Even if the inner handler still writes headers/body after disconnect,
+				// the wrapper must abort and close the orphaned session.
+				writer.Header().Set("Mcp-Session-Id", "sess-cancelled-after-write")
+				writer.Header().Set("Content-Type", "application/json")
+				writer.WriteHeader(http.StatusOK)
+				_, _ = writer.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+				return
+			}
+			http.Error(writer, "session not found", http.StatusNotFound)
+		})
+
+		writtenWrapped, _, _, writtenClear := wrapMCPHTTPHandler(
+			writtenStub,
+			50*time.Millisecond,
+			func() map[string]struct{} {
+				writtenMutex.Lock()
+				defer writtenMutex.Unlock()
+				snapshot := make(map[string]struct{}, len(writtenLiveSessions))
+				for id := range writtenLiveSessions {
+					snapshot[id] = struct{}{}
+				}
+				return snapshot
+			},
+			func(sessionID string) {
+				writtenMutex.Lock()
+				writtenClosedSessions[sessionID] = true
+				delete(writtenLiveSessions, sessionID)
+				writtenMutex.Unlock()
+			},
+		)
+		defer writtenClear()
+
+		cancelledCtx, cancel := context.WithCancel(withAuthContext(t.Context(), auth))
+		cancel()
+		cancelledReq := httptest.NewRequestWithContext(cancelledCtx, http.MethodPost, "/mcp", strings.NewReader(`{}`))
+		cancelledRec := httptest.NewRecorder()
+		writtenWrapped.ServeHTTP(cancelledRec, cancelledReq)
+
+		require.Eventually(t, func() bool {
+			writtenMutex.Lock()
+			defer writtenMutex.Unlock()
+			return writtenClosedSessions["sess-cancelled-after-write"] && len(writtenLiveSessions) == 0
+		}, 2*time.Second, 5*time.Millisecond, "cancelled initialize that wrote response must still abort and close session")
+
+		followReq := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+		followReq.Header.Set("Mcp-Session-Id", "sess-cancelled-after-write")
+		followRec := httptest.NewRecorder()
+		writtenWrapped.ServeHTTP(followRec, followReq)
+		require.Equal(t, http.StatusNotFound, followRec.Code, followRec.Body.String())
+		var followErr testMCPErrorEnvelope
+		require.NoError(t, json.Unmarshal(followRec.Body.Bytes(), &followErr))
+		assert.Equal(t, "session_expired", followErr.Error.Code)
+	})
 }
 
 func TestEventCursorPersistsAcrossServiceRestart(t *testing.T) {

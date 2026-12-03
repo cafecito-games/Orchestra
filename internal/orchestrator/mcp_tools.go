@@ -629,6 +629,7 @@ type mcpSessionErrorWriter struct {
 	interceptNotFound bool
 	onSessionCreated  func(sessionID string)
 	wroteHeader       bool
+	writeFailed       bool
 	statusCode        int
 	intercepted       bool
 }
@@ -663,7 +664,11 @@ func (responseWriter *mcpSessionErrorWriter) Write(data []byte) (int, error) {
 	if responseWriter.intercepted {
 		return len(data), nil
 	}
-	return responseWriter.writer.Write(data)
+	written, err := responseWriter.writer.Write(data)
+	if err != nil {
+		responseWriter.writeFailed = true
+	}
+	return written, err
 }
 
 func (responseWriter *mcpSessionErrorWriter) Flush() {
@@ -930,7 +935,7 @@ func wrapMCPHTTPHandler(
 				},
 			}
 			defer func() {
-				if !wrapped.wroteHeader && request.Context().Err() != nil {
+				if request.Context().Err() != nil || wrapped.writeFailed || !wrapped.wroteHeader {
 					finalSessionID := createdID
 					if recorded := recorder.markCancelled(); finalSessionID == "" {
 						finalSessionID = recorded
