@@ -95,10 +95,14 @@ func antigravityACPProvider() ACPProvider {
 }
 
 func antigravitySessionConfiguration(run protocol.Run, approvalPolicy string) []acp.ConfigurationSelection {
+	mode := antigravityModeForApprovalPolicy(approvalPolicy)
+	if run.WorkspaceReadOnly {
+		mode = antigravityacp.ModePlan
+	}
 	selections := []acp.ConfigurationSelection{
 		{
 			ID:          antigravityacp.ModeOption,
-			Value:       antigravityModeForApprovalPolicy(approvalPolicy),
+			Value:       mode,
 			Requirement: acp.ConfigurationPolicy,
 		},
 	}

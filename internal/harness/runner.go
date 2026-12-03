@@ -132,7 +132,10 @@ func composePrompt(run protocol.Run, systemPrompt string) string {
 	return prefix + coordinationContract + "\n\nUser task:\n" + run.Prompt
 }
 
-func nativeClaudePermissionMode(approvalPolicy string) string {
+func nativeClaudePermissionMode(approvalPolicy string, readOnly bool) string {
+	if readOnly {
+		return "plan"
+	}
 	if approvalPolicy == protocol.ApprovalPolicyBypass {
 		return "bypassPermissions"
 	}
@@ -228,7 +231,7 @@ func harnessArgumentsForSession(
 			"-p", prompt,
 			"--output-format", "stream-json",
 			"--verbose",
-			"--permission-mode", nativeClaudePermissionMode(approvalPolicy),
+			"--permission-mode", nativeClaudePermissionMode(approvalPolicy, run.WorkspaceReadOnly),
 			"--permission-prompts", "none",
 		)
 		if run.Model != "" && run.Model != "default" {
@@ -281,7 +284,7 @@ func harnessArgumentsForSession(
 		if conversationID != "" {
 			arguments = append(arguments, "--session", conversationID)
 		}
-		if approvalPolicy == protocol.ApprovalPolicyAuto || approvalPolicy == protocol.ApprovalPolicyBypass {
+		if !run.WorkspaceReadOnly && (approvalPolicy == protocol.ApprovalPolicyAuto || approvalPolicy == protocol.ApprovalPolicyBypass) {
 			arguments = append(arguments, "--auto")
 		}
 		if run.Model != "" && run.Model != "default" {

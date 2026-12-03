@@ -154,6 +154,9 @@ func (service *Service) handleRunCompleted(nodeID string, message protocol.Slave
 
 		service.settleRunApprovalsInState(state, runRecord.ID, "cancelled", nowText)
 		service.releaseInstanceAfterRunInState(state, runRecord.InstanceID, nowText)
+		if runRecord.InstanceID != "" {
+			cancelSupersededQueuedRoomWakeTasksInState(state, runRecord.ThreadID, runRecord.InstanceID, runRecord.ID, nowText)
+		}
 
 		if runRecord.TaskID != nil {
 			if task, taskExists := state.Tasks[*runRecord.TaskID]; taskExists &&
@@ -172,7 +175,6 @@ func (service *Service) handleRunCompleted(nodeID string, message protocol.Slave
 				task.FinishedAt = nowText
 				task.UpdatedAt = nowText
 				state.Tasks[task.ID] = task
-				cancelSupersededQueuedRoomWakeTasksInState(state, task.ThreadID, runRecord.InstanceID, runRecord.ID, nowText)
 				if needsUnreadRoomFollowUp {
 					if instance, hasInstance := state.Instances[runRecord.InstanceID]; hasInstance {
 						service.enqueueUnreadRoomFollowUpWakeTaskInState(state, instance, task, runRecord, nowText)
@@ -187,8 +189,6 @@ func (service *Service) handleRunCompleted(nodeID string, message protocol.Slave
 					service.scheduleCoordinatorWakeInState(state, mutation, task.ThreadID, "task.completed", summary, runRecord.InstanceID, 0, nowText)
 				}
 			}
-		} else {
-			cancelSupersededQueuedRoomWakeTasksInState(state, runRecord.ThreadID, runRecord.InstanceID, runRecord.ID, nowText)
 		}
 
 		runSnapshot := runRecord

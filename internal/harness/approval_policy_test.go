@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
+	"github.com/cafecito-games/Orchestra/internal/antigravityacp"
+	"github.com/cafecito-games/Orchestra/internal/mcpserver"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,4 +137,67 @@ func TestHarnessSpecificPermissionModeMapping(t *testing.T) {
 	assert.Equal(t, "sandbox", antigravityModeForApprovalPolicy(protocol.ApprovalPolicyAuto))
 	assert.Equal(t, "sandbox", antigravityModeForApprovalPolicy(protocol.ApprovalPolicyManual))
 	assert.Equal(t, "sandbox", antigravityModeForApprovalPolicy("unknown"))
+}
+
+func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
+	policies := []string{
+		protocol.ApprovalPolicyManual,
+		protocol.ApprovalPolicyAuto,
+		protocol.ApprovalPolicyBypass,
+	}
+
+	for _, policy := range policies {
+		claudeSelections := claudeSessionConfiguration(protocol.Run{
+			HarnessID:         protocol.HarnessClaudeCLI,
+			WorkspaceReadOnly: true,
+		}, policy)
+		require.NotEmpty(t, claudeSelections)
+		assert.Equal(t, claudeModeOption, claudeSelections[0].ID)
+		assert.Equal(t, claudePlanPermissionMode, claudeSelections[0].Value, "Claude ACP policy=%s", policy)
+
+		codexSelections := codexSessionConfiguration(protocol.Run{
+			HarnessID:         protocol.HarnessCodexCLI,
+			WorkspaceReadOnly: true,
+		}, policy)
+		require.NotEmpty(t, codexSelections)
+		assert.Equal(t, codexModeOption, codexSelections[0].ID)
+		assert.Equal(t, codexWorkspaceWriteMode, codexSelections[0].Value, "Codex ACP policy=%s", policy)
+
+		antigravitySelections := antigravitySessionConfiguration(protocol.Run{
+			HarnessID:         protocol.HarnessAntigravityCLI,
+			WorkspaceReadOnly: true,
+		}, policy)
+		require.NotEmpty(t, antigravitySelections)
+		assert.Equal(t, antigravityacp.ModeOption, antigravitySelections[0].ID)
+		assert.Equal(t, antigravityacp.ModePlan, antigravitySelections[0].Value, "Antigravity ACP policy=%s", policy)
+
+		claudeArguments, err := harnessArguments(protocol.Run{
+			HarnessID:         protocol.HarnessClaudeCLI,
+			Prompt:            "Inspect read-only worktree",
+			WorkspaceReadOnly: true,
+		}, "", mcpserver.Configuration{}, policy)
+		require.NoError(t, err)
+		assert.Contains(t, claudeArguments, "--permission-mode")
+		assert.Contains(t, claudeArguments, "plan")
+		assert.NotContains(t, claudeArguments, "bypassPermissions")
+
+		codexArguments, err := harnessArguments(protocol.Run{
+			HarnessID:         protocol.HarnessCodexCLI,
+			Prompt:            "Inspect read-only worktree",
+			WorkspaceReadOnly: true,
+		}, "", mcpserver.Configuration{}, policy)
+		require.NoError(t, err)
+		assert.Contains(t, codexArguments, "--sandbox")
+		assert.Contains(t, codexArguments, "read-only")
+		assert.NotContains(t, codexArguments, "workspace-write")
+		assert.NotContains(t, codexArguments, "--dangerously-bypass-approvals-and-sandbox")
+
+		openCodeArguments, err := harnessArguments(protocol.Run{
+			HarnessID:         protocol.HarnessOpenCodeCLI,
+			Prompt:            "Inspect read-only worktree",
+			WorkspaceReadOnly: true,
+		}, "", mcpserver.Configuration{}, policy)
+		require.NoError(t, err)
+		assert.NotContains(t, openCodeArguments, "--auto")
+	}
 }

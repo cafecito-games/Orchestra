@@ -253,15 +253,16 @@ type TaskAssignment struct {
 }
 
 type TaskOrigin struct {
-	Kind          string `json:"kind"`
-	SubmissionID  string `json:"submissionId,omitempty"`
-	ClientID      string `json:"clientId,omitempty"`
-	RunID         string `json:"runId,omitempty"`
-	TaskID        string `json:"taskId,omitempty"`
-	InstanceID    string `json:"instanceId,omitempty"`
-	PrincipalKind string `json:"principalKind,omitempty"`
-	PrincipalID   string `json:"principalId,omitempty"`
-	VerifiedNode  string `json:"verifiedNode,omitempty"`
+	Kind          string  `json:"kind"`
+	SubmissionID  string  `json:"submissionId,omitempty"`
+	RoomSequences []int64 `json:"roomSequences,omitempty"`
+	ClientID      string  `json:"clientId,omitempty"`
+	RunID         string  `json:"runId,omitempty"`
+	TaskID        string  `json:"taskId,omitempty"`
+	InstanceID    string  `json:"instanceId,omitempty"`
+	PrincipalKind string  `json:"principalKind,omitempty"`
+	PrincipalID   string  `json:"principalId,omitempty"`
+	VerifiedNode  string  `json:"verifiedNode,omitempty"`
 }
 
 type TaskClaim struct {
@@ -308,6 +309,7 @@ type Task struct {
 	LastReadRoomSequence int64                 `json:"lastReadRoomSequence"`
 	RequiredRoomSequence int64                 `json:"requiredRoomSequence"`
 	NudgedAtRoomSequence int64                 `json:"nudgedAtRoomSequence"`
+	NudgedRoomSequences  []int64               `json:"nudgedRoomSequences,omitempty"`
 	CreatedAt            string                `json:"createdAt"`
 	UpdatedAt            string                `json:"updatedAt"`
 	FinishedAt           string                `json:"finishedAt,omitempty"`

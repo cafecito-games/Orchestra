@@ -285,11 +285,11 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		return "", err
 	}
 	secrets := []string{invocation.MCP.Token}
-	startApprovalPolicy := invocation.approvalPolicy
-	if invocation.Run.WorkspaceReadOnly && invocation.Run.HarnessID == protocol.HarnessCodexCLI {
-		startApprovalPolicy = protocol.ApprovalPolicyManual
+	effectiveApprovalPolicy := invocation.approvalPolicy
+	if invocation.Run.WorkspaceReadOnly {
+		effectiveApprovalPolicy = protocol.ApprovalPolicyManual
 	}
-	process, err := driver.start(invocation.Run.HarnessID, adapter, provider, startApprovalPolicy, workingDirectory, secrets)
+	process, err := driver.start(invocation.Run.HarnessID, adapter, provider, effectiveApprovalPolicy, workingDirectory, secrets)
 	if err != nil {
 		return "", err
 	}
@@ -297,7 +297,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	output := invocation.Output
 	permission := invocation.Permission
 	if provider.Permission != nil {
-		permission = provider.Permission(invocation.approvalPolicy, permission)
+		permission = provider.Permission(effectiveApprovalPolicy, permission)
 	}
 	client := acp.NewClient(process.stdout, process.stdin, acp.Options{
 		RunID:                invocation.Run.ID,
@@ -327,7 +327,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		}
 	}
 	if provider.Configuration != nil {
-		request.Configuration = provider.Configuration(invocation.Run, invocation.approvalPolicy)
+		request.Configuration = provider.Configuration(invocation.Run, effectiveApprovalPolicy)
 	}
 	if invocation.MCP.URL != "" {
 		request.MCPServer = &acp.MCPServer{Name: mcpServerName, URL: invocation.MCP.URL, BearerToken: invocation.MCP.Token}
