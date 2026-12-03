@@ -89,7 +89,7 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 	return string(encoded), nil
 }
 
-var openCodeReadOnlyDeniedActions = []string{"edit", "write", "patch", "bash"}
+var openCodeReadOnlyDeniedActions = []string{"edit", "write", "patch", "bash", "shell"}
 
 func applyOpenCodeReadOnlyPermissions(permission map[string]any) {
 	for _, action := range openCodeReadOnlyDeniedActions {

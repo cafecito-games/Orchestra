@@ -337,9 +337,9 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 			var decodedArray map[string]any
 			require.NoError(t, json.Unmarshal([]byte(arrayConfigJSON), &decodedArray))
 			rules := arrayCase.extractFn(decodedArray)
-			require.Len(t, rules, 5, arrayCase.name)
+			require.Len(t, rules, 6, arrayCase.name)
 			trailing := rules[1:]
-			for index, expectedAction := range []string{"edit", "write", "patch", "bash"} {
+			for index, expectedAction := range []string{"edit", "write", "patch", "bash", "shell"} {
 				rule, ruleOK := trailing[index].(map[string]any)
 				require.True(t, ruleOK)
 				assert.Equal(t, expectedAction, rule["action"])

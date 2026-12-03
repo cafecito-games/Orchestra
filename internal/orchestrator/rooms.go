@@ -2165,20 +2165,29 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 	if completedRunID == "" {
 		return
 	}
-	handledSequences := map[int64]bool{}
+	repliedSequences := map[int64]bool{}
 	for _, entry := range state.RoomMessages[threadID] {
 		if entry.Author.RunID == completedRunID && entry.ReplyToSequence != nil && *entry.ReplyToSequence > 0 {
-			handledSequences[*entry.ReplyToSequence] = true
+			repliedSequences[*entry.ReplyToSequence] = true
 		}
 	}
+	deliveredSequences := map[int64]bool{}
+	completedRunLeaseID := ""
+	completedRunSourceLeaseID := ""
 	if completedRun, exists := state.Runs[completedRunID]; exists {
 		for _, deliveredSequence := range completedRun.DeliveredRoomSequences {
 			if deliveredSequence > 0 {
-				handledSequences[deliveredSequence] = true
+				deliveredSequences[deliveredSequence] = true
+			}
+		}
+		if completedRun.WorkspaceLeaseID != nil {
+			completedRunLeaseID = strings.TrimSpace(*completedRun.WorkspaceLeaseID)
+			if runLease, leaseExists := state.WorkspaceLeases[completedRunLeaseID]; leaseExists && runLease.SourceLeaseID != "" {
+				completedRunSourceLeaseID = strings.TrimSpace(runLease.SourceLeaseID)
 			}
 		}
 	}
-	if len(handledSequences) == 0 {
+	if len(repliedSequences) == 0 && len(deliveredSequences) == 0 {
 		return
 	}
 	for taskID, task := range state.Tasks {
@@ -2193,9 +2202,28 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 		if len(embeddedSequences) == 0 {
 			continue
 		}
+
+		isLegacyUnstructuredWake := !strings.Contains(task.Instructions, "Triggering room messages:\n")
+		wakeSourceLeaseID := ""
+		if task.Requirements.Workspace != nil {
+			wakeSourceLeaseID = strings.TrimSpace(task.Requirements.Workspace.SourceLeaseID)
+		}
+		wakeRetainedLeaseID := strings.TrimSpace(task.RetainedLeaseID)
+		bindsDifferentLease := false
+		if wakeSourceLeaseID != "" {
+			if completedRunSourceLeaseID != wakeSourceLeaseID && completedRunLeaseID != wakeSourceLeaseID {
+				bindsDifferentLease = true
+			}
+		} else if wakeRetainedLeaseID != "" {
+			if completedRunLeaseID != wakeRetainedLeaseID {
+				bindsDifferentLease = true
+			}
+		}
+		allowDeliveredCancellation := !isLegacyUnstructuredWake && !bindsDifferentLease
+
 		allHandled := true
 		for _, sequence := range embeddedSequences {
-			if !handledSequences[sequence] {
+			if !repliedSequences[sequence] && (!allowDeliveredCancellation || !deliveredSequences[sequence]) {
 				allHandled = false
 				break
 			}
