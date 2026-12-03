@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -931,6 +933,12 @@ func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
 			expected: "http://127.0.0.1:8787/api/artifacts/art-4/content",
 		},
 		{
+			name:     "preserves percent-escaped path prefix such as %2F",
+			endpoint: "https://gateway.example/team%2Fa",
+			target:   "/api/artifacts/art-6/content",
+			expected: "https://gateway.example/team%2Fa/api/artifacts/art-6/content",
+		},
+		{
 			name:     "absolute target URL unchanged",
 			endpoint: "https://gateway.example/orchestra",
 			target:   "https://storage.example/upload/art-5",
@@ -945,4 +953,140 @@ func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
 			assert.Equal(t, testCase.expected, resolved)
 		})
 	}
+}
+
+func TestInvokePostArtifact_PinsTargetSessionAcrossFailover(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+
+	var masterBUploads atomic.Int32
+	masterB := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodPut || strings.HasPrefix(request.URL.Path, "/api/artifacts/") {
+			masterBUploads.Add(1)
+		}
+		writer.WriteHeader(http.StatusNotFound)
+	}))
+	defer masterB.Close()
+
+	var masterAUploads atomic.Int32
+	var masterAUploadAuth atomic.Value
+	masterA := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/api/artifacts/art-pinned/content" && request.Method == http.MethodPut {
+			masterAUploads.Add(1)
+			masterAUploadAuth.Store(request.Header.Get("Authorization"))
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"artifact":{"id":"art-pinned"}}`))
+			return
+		}
+		if request.URL.Path != "/orchestrator-client" {
+			http.NotFound(writer, request)
+			return
+		}
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			_ = connection.Close(websocket.StatusNormalClosure, "done")
+		}()
+
+		// Complete register/welcome handshake.
+		_, _, readErr := connection.Read(request.Context())
+		if readErr != nil {
+			return
+		}
+		welcomeMessage, _ := json.Marshal(protocol.OrchestratorServerMessage{
+			Type:      "welcome",
+			SessionID: "sess-master-a",
+		})
+		if writeErr := connection.Write(request.Context(), websocket.MessageText, welcomeMessage); writeErr != nil {
+			return
+		}
+
+		for {
+			_, payload, err := connection.Read(request.Context())
+			if err != nil {
+				return
+			}
+			var incoming protocol.OrchestratorClientMessage
+			if json.Unmarshal(payload, &incoming) != nil {
+				continue
+			}
+			if incoming.Type != "tool.call" || incoming.Tool != "post_artifact" {
+				continue
+			}
+			// Switch discovery state to Master B right as Master A issues the upload grant
+			// and immediately close Master A's WebSocket to force failover.
+			_ = localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+				Endpoint:  masterB.URL,
+				AuthMode:  "token",
+				Token:     "master-b-token",
+				ProcessID: os.Getpid(),
+				Source:    localstate.ConnectionSourceMaster,
+			})
+			grantBytes, _ := json.Marshal(orchestrator.PostArtifactResult{
+				Upload: protocol.ArtifactUploadGrant{
+					Path: "/api/artifacts/art-pinned/content",
+				},
+			})
+			reply, _ := json.Marshal(protocol.OrchestratorServerMessage{
+				Type:      "tool.result",
+				RequestID: incoming.RequestID,
+				Result:    grantBytes,
+			})
+			_ = connection.Write(request.Context(), websocket.MessageText, reply)
+			_ = connection.Close(websocket.StatusGoingAway, "failover")
+			return
+		}
+	}))
+	defer masterA.Close()
+
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:  masterA.URL,
+		AuthMode:  "token",
+		Token:     "master-a-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err)
+	bridge := NewBridge(configuration)
+
+	bridgeContext, cancelBridge := context.WithCancel(t.Context())
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		bridge.maintainWebSocketLoop(bridgeContext)
+	}()
+	defer func() {
+		cancelBridge()
+		<-loopDone
+	}()
+
+	artifactPath := filepath.Join(t.TempDir(), "payload.txt")
+	require.NoError(t, os.WriteFile(artifactPath, []byte("sensitive-master-a-artifact"), 0o600))
+
+	rawArguments, err := json.Marshal(map[string]any{
+		"threadId": "thr-1",
+		"filePath": artifactPath,
+	})
+	require.NoError(t, err)
+
+	response, rpcErr := bridge.invokePostArtifact(t.Context(), rawArguments)
+	require.Nil(t, rpcErr)
+	assert.Contains(t, string(response), "art-pinned")
+	assert.Equal(t, int32(1), masterAUploads.Load(), "upload must go to Master A that issued the grant")
+	assert.Equal(t, "Bearer master-a-token", masterAUploadAuth.Load())
+
+	// Master B must NEVER have received Master A's PUT upload (even if the reconnect loop probed /orchestrator-client).
+	cancelBridge()
+	<-loopDone
+	assert.Equal(t, int32(0), masterBUploads.Load(), "Master B must never receive Master A's upload grant or artifact")
 }

@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cafecito-games/Orchestra/internal/protocol"
 )
 
 const (
@@ -262,7 +266,9 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 	}
 	parsed.Host = normalizeEndpointHost(parsed.Scheme, parsed.Host)
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	parsed.RawPath = ""
+	if parsed.RawPath != "" {
+		parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
+	}
 	parsed.ForceQuery = false
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
@@ -273,8 +279,8 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 // NormalizeControlAgentBaseURL normalizes a slave control-agent endpoint into
 // its Orchestra master HTTP(S) base URL by stripping a single trailing
 // /control-agent segment only when the raw path literally ends with
-// /control-agent (before trimming trailing slashes), matching
-// slave.Client.controlAgentWebSocketURL.
+// /control-agent (before trimming trailing slashes), preserving escaped path
+// prefixes and matching slave.Client.controlAgentWebSocketURL.
 func NormalizeControlAgentBaseURL(rawEndpoint string) string {
 	trimmed := strings.TrimSpace(rawEndpoint)
 	if trimmed == "" {
@@ -286,6 +292,14 @@ func NormalizeControlAgentBaseURL(rawEndpoint string) string {
 	}
 	parsed, err := url.Parse(candidate)
 	if err != nil || parsed.Host == "" {
+		return NormalizeEndpointURL(trimmed)
+	}
+	if parsed.RawPath != "" {
+		if rawPrefix, found := strings.CutSuffix(parsed.RawPath, "/control-agent"); found {
+			parsed.RawPath = rawPrefix
+			parsed.Path = strings.TrimSuffix(parsed.Path, "/control-agent")
+			return NormalizeEndpointURL(parsed.String())
+		}
 		return NormalizeEndpointURL(trimmed)
 	}
 	if prefix, found := strings.CutSuffix(parsed.Path, "/control-agent"); found {
@@ -412,18 +426,18 @@ func ResolveActiveConnectionStateWithFallback(
 	primaryHasFallback := anyLiveSlave || fallback.masterPIDAlive
 
 	// 1. Live local master in primary path.
-	if primary.masterPIDAlive && (!primaryHasFallback || isEndpointTCPReachable(primary.masterState.Endpoint, localMasterDialTimeout)) {
+	if primary.masterPIDAlive && (!primaryHasFallback || isOrchestraMasterHealthy(primary.masterState, localMasterDialTimeout)) {
 		return primary.masterState, primary.masterPath, true, nil
 	}
 	// 2. Live local master in legacy fallback path.
-	if fallback.masterPIDAlive && (!anyLiveSlave || isEndpointTCPReachable(fallback.masterState.Endpoint, localMasterDialTimeout)) {
+	if fallback.masterPIDAlive && (!anyLiveSlave || isOrchestraMasterHealthy(fallback.masterState, localMasterDialTimeout)) {
 		return fallback.masterState, fallback.masterPath, true, nil
 	}
-	// 3. Live slave in primary path (falling through to a reachable legacy slave if primary slave endpoint is closed).
+	// 3. Live slave in primary path (falling through to a healthy legacy slave if primary slave master is unreachable).
 	if primary.hasLiveSlave {
 		if fallback.hasLiveSlave &&
-			!isEndpointTCPReachable(primary.bestLiveSlave.state.Endpoint, localMasterDialTimeout) &&
-			isEndpointTCPReachable(fallback.bestLiveSlave.state.Endpoint, localMasterDialTimeout) {
+			!isOrchestraMasterHealthy(primary.bestLiveSlave.state, localMasterDialTimeout) &&
+			isOrchestraMasterHealthy(fallback.bestLiveSlave.state, localMasterDialTimeout) {
 			return fallback.bestLiveSlave.state, fallback.bestLiveSlave.path, true, nil
 		}
 		if primary.hasMaster && primary.masterState.ProcessID == 0 &&
@@ -597,7 +611,7 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 		bestLive = liveCandidates[0]
 		hasLive = true
 		for _, candidate := range liveCandidates {
-			if isEndpointTCPReachable(candidate.state.Endpoint, localMasterDialTimeout) {
+			if isOrchestraMasterHealthy(candidate.state, localMasterDialTimeout) {
 				bestLive = candidate
 				break
 			}
@@ -606,32 +620,49 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 	return bestLive, hasLive, bestDead, hasDead, firstErr
 }
 
-func isEndpointTCPReachable(rawEndpoint string, timeout time.Duration) bool {
-	normalized := NormalizeEndpointURL(rawEndpoint)
-	if normalized == "" {
+func isOrchestraMasterHealthy(state ConnectionState, timeout time.Duration) bool {
+	baseURL := NormalizeEndpointURL(state.Endpoint)
+	if baseURL == "" {
 		return false
 	}
-	parsed, err := url.Parse(normalized)
-	if err != nil || parsed.Host == "" {
+	httpClient, err := protocol.BuildHTTPClient(state.TLSCACert, state.TLSInsecure, timeout)
+	if err != nil {
 		return false
 	}
-	address := parsed.Host
-	if _, _, splitErr := net.SplitHostPort(address); splitErr != nil {
-		defaultPort := "80"
-		if strings.EqualFold(parsed.Scheme, "https") {
-			defaultPort = "443"
-		}
-		address = net.JoinHostPort(parsed.Hostname(), defaultPort)
-	}
-	dialContext, cancelDial := context.WithTimeout(context.Background(), timeout)
-	defer cancelDial()
-	dialer := &net.Dialer{Timeout: timeout}
-	connection, dialErr := dialer.DialContext(dialContext, "tcp", address)
-	if dialErr != nil {
+	probeContext, cancelProbe := context.WithTimeout(context.Background(), timeout)
+	defer cancelProbe()
+
+	request, err := http.NewRequestWithContext(probeContext, http.MethodGet, baseURL+"/healthz", nil)
+	if err != nil {
 		return false
 	}
-	_ = connection.Close()
-	return true
+	request.Header.Set("Accept", "application/json")
+
+	response, err := httpClient.Do(request)
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return false
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, 64*1024))
+	if err != nil {
+		return false
+	}
+	var health struct {
+		OK              bool   `json:"ok"`
+		Service         string `json:"service"`
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if unmarshalErr := json.Unmarshal(bodyBytes, &health); unmarshalErr != nil {
+		return false
+	}
+	if !health.OK || strings.TrimSpace(health.ProtocolVersion) == "" {
+		return false
+	}
+	return health.Service == "orchestra-master" || health.Service == "orchestra-relay"
 }
 
 func parseStateTimestamp(raw string) time.Time {

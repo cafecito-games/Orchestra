@@ -3,6 +3,8 @@ package localstate_test
 import (
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -318,17 +320,37 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "http://[::1]", localstate.NormalizeEndpointURL("http://[::1]:80"))
 	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
+	assert.Equal(t, "https://gateway.example.net/team%2Fa", localstate.NormalizeEndpointURL("https://gateway.example.net/team%2Fa/"))
+	assert.False(t, localstate.EndpointsMatch("https://gateway.example.net/team%2Fa", "https://gateway.example.net/team/a"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestrator-client"))
 	assert.Equal(t, "https://gateway.example.net/control-agent", localstate.NormalizeEndpointURL("https://gateway.example.net/control-agent/"))
 
-	// Control-agent base normalization strips /control-agent only when the raw path literally ends with /control-agent.
+	// Control-agent base normalization strips /control-agent only when the raw path literally ends with /control-agent
+	// and preserves escaped path segments such as %2F.
 	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("http://master.example:8787/control-agent"))
 	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("ws://master.example:8787/control-agent"))
 	assert.Equal(t, "http://master.example:8787/control-agent", localstate.NormalizeControlAgentBaseURL("ws://master.example:8787/control-agent/"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestra/control-agent"))
 	assert.Equal(t, "https://gateway.example.net/orchestra/control-agent", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestra/control-agent/"))
+	assert.Equal(t, "https://gateway.example.net/team%2Fa", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2Fa/control-agent"))
+	assert.NotEqual(t, "https://gateway.example.net/team/a", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2Fa/control-agent"))
+	assert.Equal(t, "https://gateway.example.net/team%2Fcontrol-agent", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2Fcontrol-agent"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestrator-client"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestrator-client/control-agent"))
+}
+
+func startFakeOrchestraHealthServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/healthz" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true,"service":"orchestra-master","protocolVersion":"1"}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
 }
 
 func TestWriteConnectionState_ResolvesRelativeTLSCACertToAbsolutePath(t *testing.T) {
@@ -385,14 +407,9 @@ func TestResolveActiveConnectionState_Precedence(t *testing.T) {
 	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
 	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
 
-	// Live local master (alive PID AND listening TCP port) always wins over live slave, even with an older timestamp.
-	var listenConfig net.ListenConfig
-	localMasterListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	localMasterEndpoint := "http://" + localMasterListener.Addr().String()
-	t.Cleanup(func() {
-		_ = localMasterListener.Close()
-	})
+	// Live local master (alive PID AND healthy Orchestra /healthz) always wins over live slave, even with an older timestamp.
+	localMasterServer := startFakeOrchestraHealthServer(t)
+	localMasterEndpoint := localMasterServer.URL
 
 	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{
 		Endpoint:  localMasterEndpoint,
@@ -412,7 +429,30 @@ func TestResolveActiveConnectionState_Precedence(t *testing.T) {
 	assert.Equal(t, localstate.ConnectionSourceMaster, active.Source)
 
 	// Recycled PID (PID is still alive in the OS, but the local master's port is closed) yields to live slave.
-	require.NoError(t, localMasterListener.Close())
+	localMasterServer.Close()
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, slaveConnectionPath, activePath)
+	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
+
+	// Recycled PID + unrelated HTTP service listening on the stale master's port must ALSO yield to live slave.
+	unrelatedHTTPServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+		_, _ = writer.Write([]byte(`{"ok":true,"service":"unrelated-app"}`))
+	}))
+	defer unrelatedHTTPServer.Close()
+
+	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{
+		Endpoint:  unrelatedHTTPServer.URL,
+		AuthMode:  "token",
+		Token:     "stale-unrelated-token",
+		ProcessID: currentPID,
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339Nano),
+	}))
+
 	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
 	require.NoError(t, err)
 	require.True(t, found)
@@ -483,15 +523,11 @@ func TestResolveActiveConnectionState_MultipleSlavesSelectsLiveOverStopped(t *te
 	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
 
 	// Recycled PID on a newer slave record pointing at a closed port must not displace
-	// an older connected slave whose master endpoint is actually listening.
-	var listenConfig net.ListenConfig
-	liveMasterListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = liveMasterListener.Close()
-	})
-	liveMasterEndpoint := "http://" + liveMasterListener.Addr().String()
+	// an older connected slave whose master endpoint is actually healthy.
+	liveMasterServer := startFakeOrchestraHealthServer(t)
+	liveMasterEndpoint := liveMasterServer.URL
 
+	var listenConfig net.ListenConfig
 	closedListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	closedEndpoint := "http://" + closedListener.Addr().String()
@@ -557,13 +593,8 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 	})))
 
 	// A base-version live master wrote to ~/.local/share/orchestra/connection.json.
-	var listenConfig net.ListenConfig
-	legacyListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = legacyListener.Close()
-	})
-	legacyEndpoint := "http://" + legacyListener.Addr().String()
+	legacyServer := startFakeOrchestraHealthServer(t)
+	legacyEndpoint := legacyServer.URL
 
 	require.NoError(t, localstate.WriteConnectionState(legacyConnectionPath, localstate.ConnectionState{
 		Endpoint:  legacyEndpoint,
@@ -598,12 +629,8 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 	assert.Equal(t, "legacy-master-token", active.Token)
 
 	// Once a live master exists under XDG_DATA_HOME, it takes precedence over the legacy file.
-	xdgListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_ = xdgListener.Close()
-	})
-	xdgEndpoint := "http://" + xdgListener.Addr().String()
+	xdgServer := startFakeOrchestraHealthServer(t)
+	xdgEndpoint := xdgServer.URL
 
 	require.NoError(t, localstate.WriteConnectionState(xdgConnectionPath, localstate.ConnectionState{
 		Endpoint:  xdgEndpoint,
@@ -622,7 +649,7 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 
 	// Even with NO slave running, a recycled PID on a closed primary XDG master falls through to a live legacy master.
 	require.NoError(t, localstate.RemoveSlaveConnectionState(xdgConnectionPath, os.Getpid()))
-	require.NoError(t, xdgListener.Close())
+	xdgServer.Close()
 
 	active, activePath, found, err = localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
 	require.NoError(t, err)
