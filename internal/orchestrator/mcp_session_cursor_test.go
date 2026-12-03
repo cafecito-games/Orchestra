@@ -1517,5 +1517,89 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 			require.Equal(t, http.StatusOK, ownAResp.StatusCode, string(ownABody))
 			assert.False(t, ownARPC.Result.IsError, string(ownABody))
 		}
+
+		// 6. Equivalent wildcard narrowing headers (omitted RoomChannels vs X-Orchestra-Scope-Channels: *)
+		// must produce the same canonical session scope digest and succeed, while a genuinely narrower
+		// channel scope on the same session is still rejected with 403.
+		unrestrictedReadGrant, unrestrictedGrantErr := grantService.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label: "grant-unrestricted-channels",
+			Scope: protocol.AccessGrantScope{
+				ThreadIDs:  []string{targetThread.ID},
+				Operations: []string{protocol.AccessOpRead},
+			},
+			TTLSeconds: 3600,
+		})
+		require.NoError(t, unrestrictedGrantErr)
+
+		unrestrictedSession := initializeMCPHTTPSession(t, mcpEndpoint, unrestrictedReadGrant.Token)
+
+		postWithExtraHeaders := func(token string, sessionID string, extraHeaders map[string]string, requestID int) testMCPHTTPResult {
+			t.Helper()
+			encoded, marshalErr := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      requestID,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "get_thread_context",
+					"arguments": map[string]any{"threadId": targetThread.ID},
+				},
+			})
+			require.NoError(t, marshalErr)
+			request, reqErr := http.NewRequestWithContext(t.Context(), http.MethodPost, mcpEndpoint, bytes.NewReader(encoded))
+			require.NoError(t, reqErr)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept", "application/json, text/event-stream")
+			request.Header.Set("Authorization", "Bearer "+token)
+			request.Header.Set("Mcp-Session-Id", sessionID)
+			request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+			for headerName, headerValue := range extraHeaders {
+				request.Header.Set(headerName, headerValue)
+			}
+			response, doErr := http.DefaultClient.Do(request)
+			require.NoError(t, doErr)
+			defer response.Body.Close()
+			bodyBytes, readErr := io.ReadAll(response.Body)
+			require.NoError(t, readErr)
+			return testMCPHTTPResult{
+				StatusCode: response.StatusCode,
+				Header:     response.Header.Clone(),
+				Body:       bodyBytes,
+			}
+		}
+
+		wildcardResult := postWithExtraHeaders(
+			unrestrictedReadGrant.Token,
+			unrestrictedSession,
+			map[string]string{
+				"X-Orchestra-Scope-Ops":      "read",
+				"X-Orchestra-Scope-Channels": "*",
+			},
+			401,
+		)
+		require.Equal(t, http.StatusOK, wildcardResult.StatusCode, string(wildcardResult.Body))
+		var wildcardRPC testMCPJSONRPCResponse
+		require.NoError(t, json.Unmarshal(wildcardResult.Body, &wildcardRPC))
+		assert.False(t, wildcardRPC.Result.IsError, string(wildcardResult.Body))
+
+		narrowerResult := postWithExtraHeaders(
+			unrestrictedReadGrant.Token,
+			unrestrictedSession,
+			map[string]string{
+				"X-Orchestra-Scope-Ops":      "read",
+				"X-Orchestra-Scope-Channels": "main",
+			},
+			402,
+		)
+		require.Equal(t, http.StatusForbidden, narrowerResult.StatusCode, string(narrowerResult.Body))
+
+		differentGrantWildcardResult := postWithExtraHeaders(
+			grantB.Token,
+			unrestrictedSession,
+			map[string]string{
+				"X-Orchestra-Scope-Ops": "read",
+			},
+			403,
+		)
+		require.Equal(t, http.StatusForbidden, differentGrantWildcardResult.StatusCode, string(differentGrantWildcardResult.Body))
 	})
 }

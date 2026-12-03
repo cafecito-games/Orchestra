@@ -534,6 +534,51 @@ type mcpSessionBinding struct {
 	scopeDigest   string
 }
 
+func canonicalizeAccessGrantScope(scope *protocol.AccessGrantScope) *protocol.AccessGrantScope {
+	if scope == nil {
+		return nil
+	}
+	canonical := &protocol.AccessGrantScope{}
+
+	for _, rawThreadID := range scope.ThreadIDs {
+		trimmed := strings.TrimSpace(rawThreadID)
+		if trimmed != "" && !slices.Contains(canonical.ThreadIDs, trimmed) {
+			canonical.ThreadIDs = append(canonical.ThreadIDs, trimmed)
+		}
+	}
+	slices.Sort(canonical.ThreadIDs)
+
+	unrestrictedChannels := false
+	for _, rawPattern := range scope.RoomChannels {
+		pattern := strings.ToLower(strings.TrimSpace(rawPattern))
+		if pattern == "" {
+			continue
+		}
+		if pattern == protocol.AllRoomChannels {
+			unrestrictedChannels = true
+			break
+		}
+		if !slices.Contains(canonical.RoomChannels, pattern) {
+			canonical.RoomChannels = append(canonical.RoomChannels, pattern)
+		}
+	}
+	if unrestrictedChannels {
+		canonical.RoomChannels = nil
+	} else {
+		slices.Sort(canonical.RoomChannels)
+	}
+
+	for _, rawOperation := range scope.Operations {
+		operation := strings.ToLower(strings.TrimSpace(rawOperation))
+		if operation != "" && !slices.Contains(canonical.Operations, operation) {
+			canonical.Operations = append(canonical.Operations, operation)
+		}
+	}
+	slices.Sort(canonical.Operations)
+
+	return canonical
+}
+
 func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
 	auth, ok := authContextFromContext(operationContext)
 	if !ok {
@@ -541,7 +586,7 @@ func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBi
 	}
 	scopeDigest := ""
 	if auth.Scope != nil {
-		scopeDigest = canonicalDigest(auth.Scope)
+		scopeDigest = canonicalDigest(canonicalizeAccessGrantScope(auth.Scope))
 	}
 	return mcpSessionBinding{
 		principalKind: auth.PrincipalKind,
