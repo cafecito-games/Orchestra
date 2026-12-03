@@ -1561,7 +1561,7 @@ func hasInProgressGitOperation(gitDirectory string) bool {
 		"REVERT_HEAD",
 		"BISECT_LOG",
 	} {
-		if information, err := os.Lstat(filepath.Join(gitDirectory, fileMarker)); err == nil && !information.IsDir() {
+		if information, err := os.Stat(filepath.Join(gitDirectory, fileMarker)); err == nil && !information.IsDir() {
 			return true
 		}
 	}
@@ -1569,7 +1569,7 @@ func hasInProgressGitOperation(gitDirectory string) bool {
 		"rebase-merge",
 		"rebase-apply",
 	} {
-		if information, err := os.Lstat(filepath.Join(gitDirectory, directoryMarker)); err == nil && information.IsDir() {
+		if information, err := os.Stat(filepath.Join(gitDirectory, directoryMarker)); err == nil && information.IsDir() {
 			return true
 		}
 	}

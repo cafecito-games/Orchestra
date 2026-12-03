@@ -3,6 +3,7 @@ package workspace_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -578,6 +579,19 @@ func TestLandLease_SourceOperationMarkers(t *testing.T) {
 			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
 				require.NoError(t, os.MkdirAll(filepath.Join(gitDirectory, "rebase-merge"), 0o755))
 				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "REBASE_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "symlinked rebase-merge directory blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, _ string) {
+				targetDirectory := filepath.Join(t.TempDir(), "rebase-merge-target")
+				require.NoError(t, os.MkdirAll(targetDirectory, 0o755))
+				symlinkErr := os.Symlink(targetDirectory, filepath.Join(gitDirectory, "rebase-merge"))
+				if symlinkErr != nil && runtime.GOOS == "windows" {
+					t.Skipf("symlinks are unavailable on this platform: %v", symlinkErr)
+				}
+				require.NoError(t, symlinkErr)
 			},
 			expectedBlocked: true,
 		},
