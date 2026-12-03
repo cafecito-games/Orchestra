@@ -1330,4 +1330,139 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		require.Len(t, eventsPayload.Events, 1)
 		assert.Equal(t, postedAfterExpiry.Message.ID, eventsPayload.Events[0].MessageID)
 	})
+
+	t.Run("MCP session is bound to creating grant and rejects cross-grant session hijacking over HTTP", func(t *testing.T) {
+		grantStore, openErr := store.Open(t.TempDir())
+		require.NoError(t, openErr)
+		defer grantStore.Close()
+
+		const masterSecret = "grant-session-binding-secret"
+		grantService, serviceErr := NewService(ServiceOptions{
+			Store:             grantStore,
+			Token:             masterSecret,
+			MCPSessionTimeout: 5 * time.Minute,
+		})
+		require.NoError(t, serviceErr)
+		defer grantService.Close()
+
+		adminCaller := CallerIdentity{
+			Kind:          "operator",
+			OperatorID:    "admin",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}
+		targetThread, _, threadErr := grantService.CreateThread(adminCaller, CreateThreadInput{
+			Title: "Grant Session Isolation Thread",
+		})
+		require.NoError(t, threadErr)
+
+		grantScope := protocol.AccessGrantScope{
+			ThreadIDs:    []string{targetThread.ID},
+			RoomChannels: []string{"main"},
+			Operations:   []string{protocol.AccessOpRead},
+		}
+		grantA, grantAErr := grantService.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label:      "grant-a",
+			Scope:      grantScope,
+			TTLSeconds: 3600,
+		})
+		require.NoError(t, grantAErr)
+		grantB, grantBErr := grantService.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label:      "grant-b",
+			Scope:      grantScope,
+			TTLSeconds: 3600,
+		})
+		require.NoError(t, grantBErr)
+
+		grantServer := httptest.NewServer(grantService.Handler())
+		defer grantServer.Close()
+		mcpEndpoint := grantServer.URL + "/mcp"
+
+		// 1. Save an eventCursor in S1 under Grant A.
+		sessionOne := initializeMCPHTTPSession(t, mcpEndpoint, grantA.Token)
+		attachOneResp, attachOneRPC, attachOneBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionOne,
+			grantA.Token,
+			2,
+			"attach_thread",
+			map[string]any{"threadId": targetThread.ID},
+		)
+		require.Equal(t, http.StatusOK, attachOneResp.StatusCode, string(attachOneBody))
+		require.False(t, attachOneRPC.Result.IsError, string(attachOneBody))
+		var attachOnePayload struct {
+			EventCursor string `json:"eventCursor"`
+		}
+		require.NoError(t, json.Unmarshal(attachOneRPC.Result.StructuredContent, &attachOnePayload))
+		require.NotEmpty(t, attachOnePayload.EventCursor)
+		grantACursor := attachOnePayload.EventCursor
+
+		// 2. Initialize S2 under Grant A.
+		sessionTwo := initializeMCPHTTPSession(t, mcpEndpoint, grantA.Token)
+		require.NotEqual(t, sessionOne, sessionTwo)
+
+		// 3. Sending attach_thread or wait_for_activity on S2 authenticated under Grant B
+		// MUST be rejected with 403 Forbidden before reaching tool execution.
+		hijackAttachResp, _, hijackAttachBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionTwo,
+			grantB.Token,
+			3,
+			"attach_thread",
+			map[string]any{"threadId": targetThread.ID},
+		)
+		require.Equal(t, http.StatusForbidden, hijackAttachResp.StatusCode, string(hijackAttachBody))
+		var hijackAttachError testMCPErrorEnvelope
+		require.NoError(t, json.Unmarshal(hijackAttachBody, &hijackAttachError))
+		assert.Equal(t, "forbidden", hijackAttachError.Error.Code)
+
+		hijackWaitResp, _, hijackWaitBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionTwo,
+			grantB.Token,
+			4,
+			"wait_for_activity",
+			map[string]any{
+				"threadId":            targetThread.ID,
+				"eventCursor":         grantACursor,
+				"timeoutMilliseconds": 0,
+			},
+		)
+		require.Equal(t, http.StatusForbidden, hijackWaitResp.StatusCode, string(hijackWaitBody))
+		var hijackWaitError testMCPErrorEnvelope
+		require.NoError(t, json.Unmarshal(hijackWaitBody, &hijackWaitError))
+		assert.Equal(t, "forbidden", hijackWaitError.Error.Code)
+
+		// 4. Grant A itself can still attach and resume its own cursor on S2.
+		validAttachResp, validAttachRPC, validAttachBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionTwo,
+			grantA.Token,
+			5,
+			"attach_thread",
+			map[string]any{"threadId": targetThread.ID},
+		)
+		require.Equal(t, http.StatusOK, validAttachResp.StatusCode, string(validAttachBody))
+		require.False(t, validAttachRPC.Result.IsError, string(validAttachBody))
+
+		validWaitResp, validWaitRPC, validWaitBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionTwo,
+			grantA.Token,
+			6,
+			"wait_for_activity",
+			map[string]any{
+				"threadId":            targetThread.ID,
+				"eventCursor":         grantACursor,
+				"timeoutMilliseconds": 0,
+			},
+		)
+		require.Equal(t, http.StatusOK, validWaitResp.StatusCode, string(validWaitBody))
+		require.False(t, validWaitRPC.Result.IsError, string(validWaitBody))
+	})
 }

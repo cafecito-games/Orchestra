@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -526,10 +527,37 @@ func (service *Service) toolNames() []string {
 
 const defaultMCPSessionTimeout = 4 * time.Hour
 
+type mcpSessionBinding struct {
+	principalKind string
+	principalID   string
+	grantID       string
+	scopeDigest   string
+}
+
+func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
+	auth, ok := authContextFromContext(operationContext)
+	if !ok {
+		return mcpSessionBinding{}
+	}
+	scopeDigest := ""
+	if auth.Scope != nil {
+		scopeDigest = canonicalDigest(auth.Scope)
+	}
+	return mcpSessionBinding{
+		principalKind: auth.PrincipalKind,
+		principalID:   auth.PrincipalID,
+		grantID:       auth.GrantID,
+		scopeDigest:   scopeDigest,
+	}
+}
+
 type mcpSessionErrorWriter struct {
-	writer      http.ResponseWriter
-	wroteHeader bool
-	intercepted bool
+	writer            http.ResponseWriter
+	interceptNotFound bool
+	onSessionCreated  func(sessionID string)
+	wroteHeader       bool
+	statusCode        int
+	intercepted       bool
 }
 
 func (responseWriter *mcpSessionErrorWriter) Header() http.Header {
@@ -541,10 +569,16 @@ func (responseWriter *mcpSessionErrorWriter) WriteHeader(statusCode int) {
 		return
 	}
 	responseWriter.wroteHeader = true
+	responseWriter.statusCode = statusCode
 	contentType := strings.ToLower(strings.TrimSpace(responseWriter.writer.Header().Get("Content-Type")))
-	if statusCode == http.StatusNotFound && !strings.HasPrefix(contentType, "application/json") {
+	if responseWriter.interceptNotFound && statusCode == http.StatusNotFound && !strings.HasPrefix(contentType, "application/json") {
 		responseWriter.intercepted = true
 		return
+	}
+	if responseWriter.onSessionCreated != nil && statusCode >= 200 && statusCode < 300 {
+		if createdSessionID := strings.TrimSpace(responseWriter.writer.Header().Get("Mcp-Session-Id")); createdSessionID != "" {
+			responseWriter.onSessionCreated(createdSessionID)
+		}
 	}
 	responseWriter.writer.WriteHeader(statusCode)
 }
@@ -638,14 +672,69 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			SessionTimeout:      sessionTimeout,
 		},
 	)
+	var bindingsMutex sync.RWMutex
+	sessionBindings := map[string]mcpSessionBinding{}
+
+	liveSessionSet := func() map[string]struct{} {
+		live := map[string]struct{}{}
+		for session := range protocolServer.Sessions() {
+			if sessionID := strings.TrimSpace(session.ID()); sessionID != "" {
+				live[sessionID] = struct{}{}
+			}
+		}
+		return live
+	}
+
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if strings.TrimSpace(request.Header.Get("Mcp-Session-Id")) == "" {
-			streamableHandler.ServeHTTP(writer, request)
+		currentBinding := mcpSessionBindingFromContext(request.Context())
+		sessionID := strings.TrimSpace(request.Header.Get("Mcp-Session-Id"))
+		if sessionID == "" {
+			wrapped := &mcpSessionErrorWriter{
+				writer: writer,
+				onSessionCreated: func(createdSessionID string) {
+					live := liveSessionSet()
+					bindingsMutex.Lock()
+					for existingSessionID := range sessionBindings {
+						if _, active := live[existingSessionID]; !active {
+							delete(sessionBindings, existingSessionID)
+						}
+					}
+					sessionBindings[createdSessionID] = currentBinding
+					bindingsMutex.Unlock()
+				},
+			}
+			streamableHandler.ServeHTTP(wrapped, request)
 			return
 		}
-		wrapped := &mcpSessionErrorWriter{writer: writer}
+
+		bindingsMutex.RLock()
+		boundIdentity, hasBinding := sessionBindings[sessionID]
+		bindingsMutex.RUnlock()
+		if hasBinding && boundIdentity != currentBinding {
+			live := liveSessionSet()
+			if _, active := live[sessionID]; active {
+				writeJSONError(
+					writer,
+					http.StatusForbidden,
+					"forbidden",
+					"MCP session belongs to another principal or grant",
+				)
+				return
+			}
+			bindingsMutex.Lock()
+			delete(sessionBindings, sessionID)
+			bindingsMutex.Unlock()
+		}
+
+		wrapped := &mcpSessionErrorWriter{
+			writer:            writer,
+			interceptNotFound: true,
+		}
 		streamableHandler.ServeHTTP(wrapped, request)
 		if wrapped.intercepted {
+			bindingsMutex.Lock()
+			delete(sessionBindings, sessionID)
+			bindingsMutex.Unlock()
 			writer.Header().Del("Content-Type")
 			writer.Header().Del("Content-Length")
 			writer.Header().Del("X-Content-Type-Options")
@@ -655,12 +744,21 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 				"session_expired",
 				"MCP session expired or not found; re-initialize without Mcp-Session-Id",
 			)
+			return
+		}
+		if request.Method == http.MethodDelete && wrapped.statusCode >= 200 && wrapped.statusCode < 300 {
+			bindingsMutex.Lock()
+			delete(sessionBindings, sessionID)
+			bindingsMutex.Unlock()
 		}
 	})
 	closeSessions := func() {
 		for session := range protocolServer.Sessions() {
 			_ = session.Close()
 		}
+		bindingsMutex.Lock()
+		clear(sessionBindings)
+		bindingsMutex.Unlock()
 	}
 	return handler, closeSessions
 }
