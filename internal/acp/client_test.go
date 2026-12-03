@@ -537,10 +537,25 @@ func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
 
 				send(map[string]any{
 					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "session-local",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-write",
+							"title":         "orchestra_hub:post_room_message",
+							"kind":          "other",
+							"status":        "pending",
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
 					"id":      202,
 					"method":  "session/request_permission",
 					"params": map[string]any{
 						"sessionId": "session-local",
+						"_meta":     map[string]any{"mcp": map[string]any{"elicitation": true}},
 						"toolCall": map[string]any{
 							"toolCallId": "tc-write",
 							"title":      "Grant write access",
@@ -578,8 +593,12 @@ func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
 	client.Wait()
 
 	require.Len(t, localRequests, 2)
+	assert.True(t, localRequests[0].ExplicitTitle)
 	assert.Contains(t, string(localRequests[0].RawInput), `"path":"config.go"`)
 	assert.Contains(t, string(localRequests[1].RawInput), `"additionalPermissions"`)
+	assert.Contains(t, string(localRequests[1].Meta), `"elicitation":true`)
+	assert.Equal(t, "orchestra_hub:post_room_message", localRequests[1].CorrelatedToolTitle)
+	assert.Equal(t, "other", localRequests[1].CorrelatedToolKind)
 
 	require.Len(t, escalatedRequests, 1)
 	assert.Equal(t, "Grant write access", escalatedRequests[0].Title)

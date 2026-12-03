@@ -12,6 +12,8 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 )
 
+const fallbackPermissionTitle = "Permission requested"
+
 type ApprovalPolicies map[string]string
 
 var ApprovalPolicyHarnessIDs = []string{
@@ -63,6 +65,15 @@ var escalationTitleIndicators = []string{
 	"allow write",
 	"workspace-write",
 	"danger-full-access",
+	"network access",
+	"network request",
+	"network permission",
+	"internet access",
+	"outbound",
+	"http network",
+	"https network",
+	"allow network",
+	"web access",
 }
 
 var escalationValueIndicators = []string{
@@ -84,7 +95,7 @@ func (policies ApprovalPolicies) For(harnessID string) string {
 func ApprovalPolicyEffect(policy string) string {
 	switch policy {
 	case protocol.ApprovalPolicyAutoReadOnly:
-		return "read-only ACP permission requests and non-escalated verification commands in read-only workspaces are auto-approved, while mutating or escalated requests are sent to Orchestra"
+		return "read-only ACP permission requests and non-escalated verification commands in read-only workspaces are auto-approved, while mutating, network, or escalated requests are sent to Orchestra"
 	case protocol.ApprovalPolicyAuto:
 		return "the harness decides permission requests itself, and only requests it still escalates are sent to Orchestra"
 	case protocol.ApprovalPolicyBypass:
@@ -183,7 +194,10 @@ func rawInputValueIndicatesEscalation(value any) bool {
 				"bypasssandbox",
 				"network",
 				"networkaccess",
-				"allownetwork":
+				"allownetwork",
+				"networkapprovalcontext",
+				"networkapproval",
+				"networkpolicy":
 				if isTruthyOrNonEmptyValue(entryValue) {
 					return true
 				}
@@ -198,22 +212,153 @@ func rawInputValueIndicatesEscalation(value any) bool {
 	}
 }
 
-func requestIndicatesEscalationOrWriteGrant(request acp.PermissionRequest) bool {
-	lowerTitle := strings.ToLower(strings.TrimSpace(request.Title))
+func jsonIndicatesEscalation(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var decoded any
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return true
+	}
+	return rawInputValueIndicatesEscalation(decoded)
+}
+
+func titleIndicatesEscalation(title string) bool {
+	lowerTitle := strings.ToLower(strings.TrimSpace(title))
 	for _, indicator := range escalationTitleIndicators {
 		if strings.Contains(lowerTitle, indicator) {
 			return true
 		}
 	}
+	return false
+}
+
+func requestIndicatesEscalationOrWriteGrant(request acp.PermissionRequest) bool {
+	if titleIndicatesEscalation(request.Title) || titleIndicatesEscalation(request.CorrelatedToolTitle) {
+		return true
+	}
+	return jsonIndicatesEscalation(request.RawInput) ||
+		jsonIndicatesEscalation(request.Meta) ||
+		jsonIndicatesEscalation(request.ToolCallMeta)
+}
+
+func valueIndicatesMCPElicitation(value any) bool {
+	switch typed := value.(type) {
+	case string:
+		lower := strings.ToLower(typed)
+		return strings.Contains(lower, "elicitation") ||
+			strings.Contains(lower, "mcp__") ||
+			strings.Contains(lower, mcpServerName)
+	case []any:
+		return slices.ContainsFunc(typed, valueIndicatesMCPElicitation)
+	case map[string]any:
+		for key, entryValue := range typed {
+			switch normalizePolicyKey(key) {
+			case "mcp", "mcpserver", "mcptool", "elicitation", "elicitationid", "servername", "server", "tool", "toolname":
+				if isTruthyOrNonEmptyValue(entryValue) {
+					return true
+				}
+			}
+			if valueIndicatesMCPElicitation(entryValue) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func jsonIndicatesMCPElicitation(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var decoded any
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return true
+	}
+	return valueIndicatesMCPElicitation(decoded)
+}
+
+func titleIndicatesMCPElicitation(title string) bool {
+	lower := strings.ToLower(strings.TrimSpace(title))
+	return strings.Contains(lower, "mcp__") ||
+		strings.Contains(lower, mcpServerName) ||
+		strings.Contains(lower, "mcp tool") ||
+		strings.Contains(lower, "elicitation")
+}
+
+func requestIndicatesMCPElicitation(request acp.PermissionRequest) bool {
+	if titleIndicatesMCPElicitation(request.Title) || titleIndicatesMCPElicitation(request.CorrelatedToolTitle) {
+		return true
+	}
+	if jsonIndicatesMCPElicitation(request.Meta) || jsonIndicatesMCPElicitation(request.ToolCallMeta) {
+		return true
+	}
 	trimmedInput := bytes.TrimSpace(request.RawInput)
 	if len(trimmedInput) == 0 || bytes.Equal(trimmedInput, []byte("null")) {
 		return false
 	}
-	var decoded any
-	if err := json.Unmarshal(trimmedInput, &decoded); err != nil {
-		return true
+	var payload map[string]any
+	if err := json.Unmarshal(trimmedInput, &payload); err != nil || payload == nil {
+		return false
 	}
-	return rawInputValueIndicatesEscalation(decoded)
+	if payloadHasShellCommandField(payload) {
+		return false
+	}
+	return valueIndicatesMCPElicitation(payload)
+}
+
+func payloadHasShellCommandField(payload map[string]any) bool {
+	for key, entryValue := range payload {
+		switch normalizePolicyKey(key) {
+		case "command", "cmd", "argv", "parsedcmd", "script", "shellcommand":
+			if isTruthyOrNonEmptyValue(entryValue) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func payloadIndicatesNetworkApproval(payload map[string]any) bool {
+	for key, entryValue := range payload {
+		switch normalizePolicyKey(key) {
+		case "url", "host", "hostname", "domain", "port", "protocol", "networkapprovalcontext", "networkapproval":
+			if isTruthyOrNonEmptyValue(entryValue) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isFallbackPermissionTitle(title string) bool {
+	trimmed := strings.TrimSpace(title)
+	return trimmed == "" || strings.EqualFold(trimmed, fallbackPermissionTitle)
+}
+
+func isSafeReadOnlyCommandExecution(request acp.PermissionRequest) bool {
+	if requestIndicatesMCPElicitation(request) {
+		return false
+	}
+	trimmedInput := bytes.TrimSpace(request.RawInput)
+	if len(trimmedInput) > 0 && !bytes.Equal(trimmedInput, []byte("null")) {
+		var payload map[string]any
+		if err := json.Unmarshal(trimmedInput, &payload); err != nil || payload == nil {
+			return false
+		}
+		if payloadIndicatesNetworkApproval(payload) {
+			return false
+		}
+		return payloadHasShellCommandField(payload)
+	}
+	if isFallbackPermissionTitle(request.Title) {
+		return false
+	}
+	return true
 }
 
 func extractAllowedReadOnlyMCPToolName(raw string) string {
@@ -244,42 +389,63 @@ func extractAllowedReadOnlyMCPToolName(raw string) string {
 	return ""
 }
 
-func matchesAllowedReadOnlyMCPTool(request acp.PermissionRequest) bool {
-	if extractAllowedReadOnlyMCPToolName(request.Title) != "" {
-		return true
-	}
-	trimmedInput := bytes.TrimSpace(request.RawInput)
-	if len(trimmedInput) == 0 || bytes.Equal(trimmedInput, []byte("null")) {
+func jsonPayloadMatchesAllowedReadOnlyMCPTool(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return false
 	}
 	var payload map[string]any
-	if err := json.Unmarshal(trimmedInput, &payload); err != nil || payload == nil {
+	if err := json.Unmarshal(trimmed, &payload); err != nil || payload == nil {
 		return false
 	}
-	for _, serverKey := range []string{"server", "mcpServer", "mcp_server"} {
-		if serverValue, present := payload[serverKey]; present {
-			serverName, ok := serverValue.(string)
+	return mapMatchesAllowedReadOnlyMCPTool(payload)
+}
+
+func mapMatchesAllowedReadOnlyMCPTool(payload map[string]any) bool {
+	for key, value := range payload {
+		switch normalizePolicyKey(key) {
+		case "server", "mcpserver", "servername":
+			serverName, ok := value.(string)
 			if !ok || !strings.EqualFold(strings.TrimSpace(serverName), mcpServerName) {
 				return false
 			}
 		}
 	}
-	for _, toolKey := range []string{"tool", "toolName", "tool_name", "name"} {
-		if toolValue, present := payload[toolKey]; present {
-			if toolName, ok := toolValue.(string); ok && extractAllowedReadOnlyMCPToolName(toolName) != "" {
+	for key, value := range payload {
+		switch normalizePolicyKey(key) {
+		case "tool", "toolname", "mcptool", "name":
+			if toolName, ok := value.(string); ok && extractAllowedReadOnlyMCPToolName(toolName) != "" {
 				return true
 			}
+		}
+		if nested, ok := value.(map[string]any); ok && mapMatchesAllowedReadOnlyMCPTool(nested) {
+			return true
 		}
 	}
 	return false
 }
 
+func matchesAllowedReadOnlyMCPTool(request acp.PermissionRequest) bool {
+	if extractAllowedReadOnlyMCPToolName(request.Title) != "" {
+		return true
+	}
+	if extractAllowedReadOnlyMCPToolName(request.CorrelatedToolTitle) != "" {
+		return true
+	}
+	return jsonPayloadMatchesAllowedReadOnlyMCPTool(request.RawInput) ||
+		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.Meta) ||
+		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.ToolCallMeta)
+}
+
 func autoApproveReadOnlyPermission(request acp.PermissionRequest, readOnlyWorkspace bool) bool {
-	if isMutatingPermissionKind(request.Kind) {
+	if isMutatingPermissionKind(request.Kind) || isMutatingPermissionKind(request.CorrelatedToolKind) {
 		return false
 	}
 	if requestIndicatesEscalationOrWriteGrant(request) {
 		return false
+	}
+	if requestIndicatesMCPElicitation(request) {
+		return readOnlyWorkspace && matchesAllowedReadOnlyMCPTool(request)
 	}
 	if isReadOnlyPermissionKind(request.Kind) {
 		return true
@@ -288,7 +454,10 @@ func autoApproveReadOnlyPermission(request acp.PermissionRequest, readOnlyWorksp
 		return false
 	}
 	if request.Kind == "execute" {
-		return true
+		if isSafeReadOnlyCommandExecution(request) {
+			return true
+		}
+		return matchesAllowedReadOnlyMCPTool(request)
 	}
 	if request.Kind == "other" || request.Kind == "" {
 		return matchesAllowedReadOnlyMCPTool(request)

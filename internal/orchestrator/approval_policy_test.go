@@ -460,7 +460,7 @@ func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {
 	httpServer := httptest.NewServer(service.Handler())
 	defer httpServer.Close()
 
-	callMCP := func(sessionID string, method string, parameters any) (string, map[string]any) {
+	callMCP := func(sessionID string, method string, parameters any) (string, []byte, map[string]any) {
 		t.Helper()
 		payload, marshalErr := json.Marshal(map[string]any{
 			"jsonrpc": "2.0",
@@ -482,19 +482,39 @@ func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {
 		require.NoError(t, doErr)
 		defer response.Body.Close()
 		require.Equal(t, http.StatusOK, response.StatusCode)
+		var rawBuffer bytes.Buffer
+		_, copyErr := rawBuffer.ReadFrom(response.Body)
+		require.NoError(t, copyErr)
+		rawBytes := rawBuffer.Bytes()
 		var decoded map[string]any
-		require.NoError(t, json.NewDecoder(response.Body).Decode(&decoded))
-		return response.Header.Get("Mcp-Session-Id"), decoded
+		require.NoError(t, json.Unmarshal(rawBytes, &decoded))
+		return response.Header.Get("Mcp-Session-Id"), rawBytes, decoded
 	}
 
-	sessionID, _ := callMCP("", "initialize", map[string]any{
+	sessionID, _, _ := callMCP("", "initialize", map[string]any{
 		"protocolVersion": "2025-06-18",
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "test-client", "version": "1.0.0"},
 	})
 	require.NotEmpty(t, sessionID)
 
-	_, threadContextResponse := callMCP(sessionID, "tools/call", map[string]any{
+	_, listToolsRaw, listToolsResponse := callMCP(sessionID, "tools/list", map[string]any{})
+	assert.NotContains(t, string(listToolsRaw), `"outputSchema":null`)
+	assert.NotContains(t, string(listToolsRaw), `"outputSchema": null`)
+	listedTools := listToolsResponse["result"].(map[string]any)["tools"].([]any)
+	toolsByName := map[string]map[string]any{}
+	for _, rawTool := range listedTools {
+		toolMap := rawTool.(map[string]any)
+		toolsByName[toolMap["name"].(string)] = toolMap
+	}
+	_, createHasOutputSchema := toolsByName["create_thread"]["outputSchema"]
+	assert.False(t, createHasOutputSchema, "tools without an OutputSchema must omit outputSchema")
+	_, threadContextOutputIsObject := toolsByName["get_thread_context"]["outputSchema"].(map[string]any)
+	assert.True(t, threadContextOutputIsObject, "get_thread_context must advertise an object outputSchema")
+	_, listApprovalsOutputIsObject := toolsByName["list_approvals"]["outputSchema"].(map[string]any)
+	assert.True(t, listApprovalsOutputIsObject, "list_approvals must advertise an object outputSchema")
+
+	_, _, threadContextResponse := callMCP(sessionID, "tools/call", map[string]any{
 		"name":      "get_thread_context",
 		"arguments": map[string]any{"threadId": thread.ID},
 	})
@@ -504,7 +524,7 @@ func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {
 	assert.Equal(t, []any{}, structuredContext["pendingApprovals"])
 	assert.Equal(t, []any{}, structuredContext["approvals"])
 
-	_, listResponse := callMCP(sessionID, "tools/call", map[string]any{
+	_, _, listResponse := callMCP(sessionID, "tools/call", map[string]any{
 		"name":      "list_approvals",
 		"arguments": map[string]any{"threadId": thread.ID},
 	})

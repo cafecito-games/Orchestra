@@ -36,14 +36,19 @@ var stopReasons = map[string]bool{
 }
 
 type PermissionRequest struct {
-	RunID      string
-	SessionID  string
-	ApprovalID string
-	ToolCallID string
-	Title      string
-	Kind       string
-	RawInput   json.RawMessage
-	Options    []protocol.ApprovalOption
+	RunID               string
+	SessionID           string
+	ApprovalID          string
+	ToolCallID          string
+	Title               string
+	ExplicitTitle       bool
+	Kind                string
+	CorrelatedToolTitle string
+	CorrelatedToolKind  string
+	RawInput            json.RawMessage
+	Meta                json.RawMessage
+	ToolCallMeta        json.RawMessage
+	Options             []protocol.ApprovalOption
 }
 
 type PermissionDecision struct {
@@ -569,6 +574,11 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 	}
 	client.stateMutex.Lock()
 	sessionID, completed, loading := client.sessionID, client.completed, client.loading
+	var correlatedToolTitle, correlatedToolKind string
+	if tracked, found := client.normalization.toolCalls[request.ToolCall.ToolCallID]; found && tracked != nil {
+		correlatedToolTitle = tracked.title
+		correlatedToolKind = tracked.kind
+	}
 	client.stateMutex.Unlock()
 	if sessionID == "" || request.SessionID != sessionID || completed || loading {
 		client.emit(warningEvent(WarningPermissionMalformed, "permission request does not belong to the active prompt turn and was cancelled"))
@@ -583,8 +593,10 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 
 	approvalID := fmt.Sprintf("acp-permission-%d", client.approvalCount.Add(1))
 	title := "Permission requested"
-	if request.ToolCall.Title != nil && *request.ToolCall.Title != "" {
+	explicitTitle := false
+	if request.ToolCall.Title != nil && strings.TrimSpace(*request.ToolCall.Title) != "" {
 		title = truncateBytes(*request.ToolCall.Title, eventTitleBytes)
+		explicitTitle = true
 	}
 	kind := "other"
 	if request.ToolCall.Kind != nil {
@@ -593,14 +605,19 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 		}
 	}
 	permissionRequest := PermissionRequest{
-		RunID:      client.options.RunID,
-		SessionID:  sessionID,
-		ApprovalID: approvalID,
-		ToolCallID: toolCallID,
-		Title:      client.redaction.apply(title),
-		Kind:       kind,
-		RawInput:   request.ToolCall.RawInput,
-		Options:    client.redactOptions(options),
+		RunID:               client.options.RunID,
+		SessionID:           sessionID,
+		ApprovalID:          approvalID,
+		ToolCallID:          toolCallID,
+		Title:               client.redaction.apply(title),
+		ExplicitTitle:       explicitTitle,
+		Kind:                kind,
+		CorrelatedToolTitle: client.redaction.apply(correlatedToolTitle),
+		CorrelatedToolKind:  correlatedToolKind,
+		RawInput:            request.ToolCall.RawInput,
+		Meta:                request.Meta,
+		ToolCallMeta:        request.ToolCall.Meta,
+		Options:             client.redactOptions(options),
 	}
 	if client.options.LocalPermission != nil {
 		if decision, handled := client.options.LocalPermission(permissionRequest); handled {

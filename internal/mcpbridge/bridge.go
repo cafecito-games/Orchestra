@@ -442,12 +442,15 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 }
 
 func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrator.MCPToolDefinition) {
-	protocolServer.AddTool(&mcp.Tool{
-		Name:         definition.Name,
-		Description:  definition.Description,
-		InputSchema:  definition.InputSchema,
-		OutputSchema: definition.OutputSchema,
-	}, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	tool := &mcp.Tool{
+		Name:        definition.Name,
+		Description: definition.Description,
+		InputSchema: definition.InputSchema,
+	}
+	if len(definition.OutputSchema) > 0 {
+		tool.OutputSchema = definition.OutputSchema
+	}
+	protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments)
 		if rpcErr != nil {
 			errorText, _ := json.Marshal(rpcErr)

@@ -598,12 +598,15 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		}
 	})
 	for _, definition := range service.toolDefinitions() {
-		protocolServer.AddTool(&mcp.Tool{
-			Name:         definition.Name,
-			Description:  definition.Description,
-			InputSchema:  definition.InputSchema,
-			OutputSchema: definition.OutputSchema,
-		}, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		tool := &mcp.Tool{
+			Name:        definition.Name,
+			Description: definition.Description,
+			InputSchema: definition.InputSchema,
+		}
+		if len(definition.OutputSchema) > 0 {
+			tool.OutputSchema = definition.OutputSchema
+		}
+		protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			caller := callerFromMCPRequest(operationContext, request)
 			resultBytes, err := service.ExecuteOrchestratorTool(
 				operationContext,

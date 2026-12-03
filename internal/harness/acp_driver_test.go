@@ -271,7 +271,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$request_id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute"},"options":[{"optionId":"opt-allow-exec","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-exec","name":"Reject","kind":"reject_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute","rawInput":{"command":["go","test","./..."]}},"options":[{"optionId":"opt-allow-exec","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-exec","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_1
       echo "resp1:$permission_response_1" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-read","title":"orchestra_hub:read_room","kind":"other"},"options":[{"optionId":"opt-allow-mcp","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp","name":"Reject","kind":"reject_once"}]}}\n'
@@ -280,9 +280,16 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":103,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-write-grant","title":"Approve additional permissions","kind":"other","rawInput":{"additionalPermissions":{"fileSystem":{"write":["/repo"]}}}},"options":[{"optionId":"opt-allow-grant","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-grant","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_3
       echo "resp3:$permission_response_3" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","id":104,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":104,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-network","title":"https network access to example.com","kind":"execute","rawInput":{"url":"https://example.com"}},"options":[{"optionId":"opt-allow-net","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-net","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_4
       echo "resp4:$permission_response_4" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"tool_call","toolCallId":"tc-mcp-write","title":"orchestra_hub:post_room_message","kind":"other","status":"pending"}}}\n'
+      printf '{"jsonrpc":"2.0","id":105,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-write","kind":"execute"},"_meta":{"mcp":{"elicitation":true}},"options":[{"optionId":"opt-allow-mcp-write","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp-write","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_5
+      echo "resp5:$permission_response_5" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":106,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_6
+      echo "resp6:$permission_response_6" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"verified clean"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$request_id"
       ;;
@@ -344,8 +351,14 @@ done
 	require.NoError(t, err)
 	assert.Equal(t, "verified clean", result)
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, startedSelection.ApprovalPolicy)
-	assert.Equal(t, []string{"Approve additional permissions", "write main.go"}, escalatedTitles)
-	assert.Equal(t, []string{"Approve additional permissions", "write main.go"}, emittedPermissionRequestedTitles)
+	expectedEscalated := []string{
+		"Approve additional permissions",
+		"https network access to example.com",
+		fallbackPermissionTitle,
+		"write main.go",
+	}
+	assert.Equal(t, expectedEscalated, escalatedTitles)
+	assert.Equal(t, expectedEscalated, emittedPermissionRequestedTitles)
 
 	recordedBytes, readErr := os.ReadFile(modeRecordPath)
 	require.NoError(t, readErr)
@@ -354,5 +367,7 @@ done
 	assert.Contains(t, recordedText, `"optionId":"opt-allow-exec"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-allow-mcp"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-grant"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-net"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-mcp-write"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-edit"`)
 }

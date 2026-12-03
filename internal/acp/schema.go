@@ -195,6 +195,7 @@ type toolCallFields struct {
 	Kind       *string            `json:"kind"`
 	Status     *string            `json:"status"`
 	RawInput   json.RawMessage    `json:"rawInput,omitempty"`
+	Meta       json.RawMessage    `json:"_meta,omitempty"`
 	Content    *[]toolCallContent `json:"content"`
 }
 
@@ -219,6 +220,7 @@ type requestPermissionRequest struct {
 	SessionID string             `json:"sessionId"`
 	ToolCall  toolCallFields     `json:"toolCall"`
 	Options   []permissionOption `json:"options"`
+	Meta      json.RawMessage    `json:"_meta,omitempty"`
 }
 
 type permissionOutcome struct {

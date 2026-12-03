@@ -170,14 +170,17 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name              string
-		kind              string
-		title             string
-		rawInput          json.RawMessage
-		readOnlyWorkspace bool
-		options           []protocol.ApprovalOption
-		expectAutoApprove bool
-		expectedOptionID  string
+		name                string
+		kind                string
+		title               string
+		correlatedToolTitle string
+		correlatedToolKind  string
+		rawInput            json.RawMessage
+		meta                json.RawMessage
+		readOnlyWorkspace   bool
+		options             []protocol.ApprovalOption
+		expectAutoApprove   bool
+		expectedOptionID    string
 	}{
 		{
 			name:              "read kind auto-approved in writable workspace preferring allow-once",
@@ -217,6 +220,64 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectedOptionID:  "allow-once-1",
 		},
 		{
+			name:              "codex https network access reported as execute escalates in read-only workspace",
+			kind:              "execute",
+			title:             "https network access to example.com",
+			rawInput:          json.RawMessage(`{"url":"https://example.com"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "execute with url rawInput without command field escalates even with generic title",
+			kind:              "execute",
+			title:             "Run request",
+			rawInput:          json.RawMessage(`{"url":"https://example.com"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "execute with networkApprovalContext escalates in read-only workspace",
+			kind:              "execute",
+			title:             "curl https://example.com",
+			rawInput:          json.RawMessage(`{"command":["curl","https://example.com"],"networkApprovalContext":{"host":"example.com","protocol":"https"}}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:                "codex correlated MCP write approval reported as execute with empty title escalates",
+			kind:                "execute",
+			title:               fallbackPermissionTitle,
+			correlatedToolTitle: "orchestra_hub:post_room_message",
+			correlatedToolKind:  "other",
+			meta:                json.RawMessage(`{"mcp":{"elicitation":true}}`),
+			readOnlyWorkspace:   true,
+			options:             standardOptions,
+			expectAutoApprove:   false,
+		},
+		{
+			name:              "execute with fallback title and empty rawInput without correlation escalates",
+			kind:              "execute",
+			title:             fallbackPermissionTitle,
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:                "codex correlated read-only MCP approval reported as execute auto-approves in read-only workspace",
+			kind:                "execute",
+			title:               fallbackPermissionTitle,
+			correlatedToolTitle: "orchestra_hub:read_room",
+			correlatedToolKind:  "other",
+			meta:                json.RawMessage(`{"mcp":{"elicitation":true}}`),
+			readOnlyWorkspace:   true,
+			options:             standardOptions,
+			expectAutoApprove:   true,
+			expectedOptionID:    "allow-once-1",
+		},
+		{
 			name:              "execute with sandbox escalation rawInput escalates even in read-only workspace",
 			kind:              "execute",
 			title:             "go test ./...",
@@ -254,7 +315,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "empty kind without allowlisted read-only tool escalates in read-only workspace",
 			kind:              "",
-			title:             "Permission requested",
+			title:             fallbackPermissionTitle,
 			readOnlyWorkspace: true,
 			options:           standardOptions,
 			expectAutoApprove: false,
@@ -299,6 +360,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			name:              "execute escalates in writable workspace",
 			kind:              "execute",
 			title:             "go test ./...",
+			rawInput:          json.RawMessage(`{"command":["go","test","./..."]}`),
 			readOnlyWorkspace: false,
 			options:           standardOptions,
 			expectAutoApprove: false,
@@ -363,10 +425,13 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			}
 			handler := autoReadOnlyPermissionHandler(testCase.readOnlyWorkspace, fallback)
 			decision, err := handler(t.Context(), acp.PermissionRequest{
-				Kind:     testCase.kind,
-				Title:    testCase.title,
-				RawInput: testCase.rawInput,
-				Options:  testCase.options,
+				Kind:                testCase.kind,
+				Title:               testCase.title,
+				CorrelatedToolTitle: testCase.correlatedToolTitle,
+				CorrelatedToolKind:  testCase.correlatedToolKind,
+				RawInput:            testCase.rawInput,
+				Meta:                testCase.meta,
+				Options:             testCase.options,
 			})
 			require.NoError(t, err)
 			if testCase.expectAutoApprove {
