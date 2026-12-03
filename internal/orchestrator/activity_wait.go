@@ -496,12 +496,6 @@ func payloadAuthorityMatchesCaller(payload protocol.EventCursorPayload, caller C
 		payload.GrantID == caller.GrantID
 }
 
-func isTailscalePrincipalKind(principalKind string) bool {
-	return principalKind == protocol.PrincipalKindTailscaleUser ||
-		principalKind == protocol.PrincipalKindTailscaleTag ||
-		principalKind == protocol.PrincipalKindTailscaleNode
-}
-
 func decodeThreadEventCursor(
 	state *store.State,
 	caller CallerIdentity,
@@ -514,20 +508,7 @@ func decodeThreadEventCursor(
 		return 0, invalidRequest(err.Error())
 	}
 
-	if payloadHasAuthority(payload) {
-		if !payloadAuthorityMatchesCaller(payload, caller) {
-			return 0, invalidRequest("event cursor belongs to another caller")
-		}
-		if payload.ReaderKey == readerKey {
-			return payload.Sequence, nil
-		}
-		if canResumeCoordinatorEventCursor(state, caller, threadID, payload) {
-			return payload.Sequence, nil
-		}
-		return 0, invalidRequest("event cursor belongs to another caller")
-	}
-
-	if caller.GrantID != "" || isTailscalePrincipalKind(caller.PrincipalKind) {
+	if payloadHasAuthority(payload) && !payloadAuthorityMatchesCaller(payload, caller) {
 		return 0, invalidRequest("event cursor belongs to another caller")
 	}
 	if payload.ReaderKey == readerKey {
@@ -562,13 +543,7 @@ func canResumeCoordinatorEventCursor(
 	}
 
 	if payloadHasAuthority(payload) {
-		if !payloadAuthorityMatchesCaller(payload, caller) {
-			return false
-		}
-		if caller.GrantID == "" && caller.Scope != nil {
-			return false
-		}
-		return true
+		return payloadAuthorityMatchesCaller(payload, caller)
 	}
 
 	if caller.GrantID != "" || caller.Scope != nil || caller.PrincipalKind != "" || caller.PrincipalID != "" {

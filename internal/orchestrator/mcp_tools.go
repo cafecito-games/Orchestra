@@ -111,7 +111,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "get_thread_context",
-			Description: "Retrieve full thread snapshot including task DAG, resident instances, runs, pending approvals, artifacts, and recent messages.",
+			Description: "Retrieve full thread snapshot including task DAG, resident instances, runs, pending approvals, artifacts, recent messages, and a fresh eventCursor for coordinator recovery.",
 			InputSchema: objectSchema(map[string]any{
 				"threadId": map[string]any{"type": "string"},
 			}, []string{"threadId"}),
