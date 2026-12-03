@@ -194,7 +194,9 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
 		}
 		if existingReceipt, found := state.TaskSubmissions[receiptKey]; found {
-			if existingReceipt.Digest != digest && existingReceipt.Digest != legacyDigest {
+			digestMatches := existingReceipt.Digest == digest ||
+				(existingReceipt.DigestVersion < protocol.CurrentReceiptDigestVersion && existingReceipt.Digest == legacyDigest)
+			if !digestMatches {
 				return conflictError("idempotency_conflict", "idempotencyKey was already used with a different task batch")
 			}
 			tasks := make([]protocol.Task, 0, len(existingReceipt.TaskIDs))
@@ -491,6 +493,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			SourceKey:      sourceKey,
 			IdempotencyKey: idempotencyKey,
 			Digest:         digest,
+			DigestVersion:  protocol.CurrentReceiptDigestVersion,
 			TaskIDs:        provisionalIDs,
 			ClientTaskMap:  savedClientMap,
 			CreatedAt:      nowText,

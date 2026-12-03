@@ -28,7 +28,7 @@ func registerTestLiveNode(
 ) <-chan protocol.MasterControlMessage {
 	t.Helper()
 	nowText := time.Now().UTC().Format(time.RFC3339Nano)
-	instanceCapacity := 4
+	instanceCapacity := 8
 	activeInstances := 0
 
 	_, inboundMessages := connectMockSlaveNode(t, httpServer, service, protocol.ComputeNode{
@@ -670,11 +670,12 @@ func TestApprovalPolicy_PreUpgradeIdempotencyReceiptsReplayCleanly(t *testing.T)
 			require.NoError(t, submitErr)
 			require.False(t, initial.Replayed)
 
-			// Overwrite the stored receipt digest with the exact pre-upgrade origin/main SHA-256 digest.
+			// Overwrite the stored receipt digest with the exact pre-upgrade origin/main SHA-256 digest (DigestVersion=0).
 			receiptKey := caller.SourceKey() + "\x00" + thread.ID + "\x00" + testCase.key
 			_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
 				receipt := state.TaskSubmissions[receiptKey]
 				receipt.Digest = hashRawJSON(testCase.preUpgradeJSONBody)
+				receipt.DigestVersion = 0
 				state.TaskSubmissions[receiptKey] = receipt
 				return nil
 			})
@@ -773,6 +774,7 @@ func TestApprovalPolicy_PreUpgradeIdempotencyReceiptsReplayCleanly(t *testing.T)
 			_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
 				receipt := state.InstanceReceipts[receiptKey]
 				receipt.Digest = hashRawJSON(testCase.preUpgradeJSONBody)
+				receipt.DigestVersion = 0
 				state.InstanceReceipts[receiptKey] = receipt
 				return nil
 			})
@@ -803,6 +805,91 @@ func TestApprovalPolicy_PreUpgradeIdempotencyReceiptsReplayCleanly(t *testing.T)
 			assert.Contains(t, conflictErr.Error(), "different spawn_instance request")
 		})
 	}
+
+	// Post-upgrade receipts (DigestVersion >= 2) must strictly reject changing omitted writable to writable:false.
+	t.Run("post-upgrade submit_tasks rejects path-only to writable:false change", func(t *testing.T) {
+		var pathOnlyInput SubmitTasksInput
+		pathOnlyPayload, marshalErr := json.Marshal(map[string]any{
+			"threadId":       thread.ID,
+			"idempotencyKey": "submit-v2-strict-read-only",
+			"tasks": []map[string]any{{
+				"title":        "Strict v2 task",
+				"instructions": "Run check",
+				"requirements": map[string]any{
+					"workspace": map[string]any{
+						"path": workspaceRoot,
+					},
+				},
+			}},
+		})
+		require.NoError(t, marshalErr)
+		require.NoError(t, json.Unmarshal(pathOnlyPayload, &pathOnlyInput))
+
+		created, createErr := service.SubmitTasks(caller, pathOnlyInput)
+		require.NoError(t, createErr)
+		require.False(t, created.Replayed)
+
+		var explicitReadOnlyInput SubmitTasksInput
+		explicitPayload, marshalErr := json.Marshal(map[string]any{
+			"threadId":       thread.ID,
+			"idempotencyKey": "submit-v2-strict-read-only",
+			"tasks": []map[string]any{{
+				"title":        "Strict v2 task",
+				"instructions": "Run check",
+				"requirements": map[string]any{
+					"workspace": map[string]any{
+						"path":     workspaceRoot,
+						"writable": false,
+					},
+				},
+			}},
+		})
+		require.NoError(t, marshalErr)
+		require.NoError(t, json.Unmarshal(explicitPayload, &explicitReadOnlyInput))
+
+		_, conflictErr := service.SubmitTasks(caller, explicitReadOnlyInput)
+		require.Error(t, conflictErr)
+		assert.Contains(t, conflictErr.Error(), "different task batch")
+	})
+
+	t.Run("post-upgrade spawn_instance rejects path-only to writable:false change", func(t *testing.T) {
+		var pathOnlyInput SpawnInstanceInput
+		pathOnlyPayload, marshalErr := json.Marshal(map[string]any{
+			"threadId":       thread.ID,
+			"idempotencyKey": "spawn-v2-strict-read-only",
+			"requirements": map[string]any{
+				"harnessIds": []string{protocol.HarnessCodexCLI},
+				"workspace": map[string]any{
+					"path": workspaceRoot,
+				},
+			},
+		})
+		require.NoError(t, marshalErr)
+		require.NoError(t, json.Unmarshal(pathOnlyPayload, &pathOnlyInput))
+
+		created, createErr := service.SpawnInstance(caller, pathOnlyInput)
+		require.NoError(t, createErr)
+		require.False(t, created.Replayed)
+
+		var explicitReadOnlyInput SpawnInstanceInput
+		explicitPayload, marshalErr := json.Marshal(map[string]any{
+			"threadId":       thread.ID,
+			"idempotencyKey": "spawn-v2-strict-read-only",
+			"requirements": map[string]any{
+				"harnessIds": []string{protocol.HarnessCodexCLI},
+				"workspace": map[string]any{
+					"path":     workspaceRoot,
+					"writable": false,
+				},
+			},
+		})
+		require.NoError(t, marshalErr)
+		require.NoError(t, json.Unmarshal(explicitPayload, &explicitReadOnlyInput))
+
+		_, conflictErr := service.SpawnInstance(caller, explicitReadOnlyInput)
+		require.Error(t, conflictErr)
+		assert.Contains(t, conflictErr.Error(), "different spawn_instance request")
+	})
 }
 
 func TestApprovalPolicy_ChooseTransportFiltersByEffectivePolicy(t *testing.T) {
@@ -883,6 +970,43 @@ func TestApprovalPolicy_ChooseTransportFiltersByEffectivePolicy(t *testing.T) {
 	require.NotNil(t, spawnedInherited.Allocation)
 	assert.Equal(t, "node-opencode-default-ro", spawnedInherited.Allocation.NodeID)
 	assert.Equal(t, protocol.TransportACP, spawnedInherited.Allocation.Transport)
+
+	// Explicit native-cli + auto-read-only must be rejected even on Codex, while allowing both selects acp-v1.
+	registerTestLiveNode(t, httpServer, service, "node-codex-both", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportNativeCLI, protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	_, nativeOnlyErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-codex-native-only-ro",
+		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+			Transports: &[]string{protocol.TransportNativeCLI},
+		},
+	})
+	require.Error(t, nativeOnlyErr)
+	assert.Contains(t, nativeOnlyErr.Error(), "cannot enforce approvalPolicy")
+
+	spawnedCodexACP, err := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-codex-auto-ro-selects-acp",
+		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+			Transports: &[]string{protocol.TransportNativeCLI, protocol.TransportACP},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, spawnedCodexACP.Allocation)
+	assert.Equal(t, protocol.TransportACP, spawnedCodexACP.Allocation.Transport)
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

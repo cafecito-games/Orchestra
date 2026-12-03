@@ -1832,10 +1832,12 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 	require.NoError(t, selection.Validate())
 
 	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
-	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
-	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
 	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
 
 	var pathOnlyWorkspace protocol.WorkspaceRequirements

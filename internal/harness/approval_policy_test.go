@@ -1,8 +1,10 @@
 package harness
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"testing"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
@@ -195,6 +197,17 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			options:           standardOptions,
 			expectAutoApprove: true,
 			expectedOptionID:  "allow-once-1",
+		},
+		{
+			name:               "correlated read tool call with omitted permission kind auto-approved in writable workspace",
+			harnessID:          protocol.HarnessCodexCLI,
+			kind:               "other",
+			title:              "Read main.go",
+			correlatedToolKind: "read",
+			readOnlyWorkspace:  false,
+			options:            standardOptions,
+			expectAutoApprove:  true,
+			expectedOptionID:   "allow-once-1",
 		},
 		{
 			name:              "search kind auto-approved in writable workspace",
@@ -628,4 +641,113 @@ func TestRunner_ApprovalPolicyCeilingEnforcement(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds worker ceiling")
+}
+
+func TestAutoReadOnlyLocalPermission_CorrelatedReadOmittingKindAutoApproves(t *testing.T) {
+	clientReader, adapterWriter := io.Pipe()
+	adapterReader, clientWriter := io.Pipe()
+
+	var events []protocol.HarnessEvent
+	fallbackCalled := false
+
+	client := acp.NewClient(clientReader, clientWriter, acp.Options{
+		RunID: "run-correlated-read",
+		Events: func(event protocol.HarnessEvent) {
+			events = append(events, event)
+		},
+		LocalPermission: autoReadOnlyLocalPermissionHandler(protocol.HarnessCodexCLI, false),
+		Permission: func(_ context.Context, _ acp.PermissionRequest) (acp.PermissionDecision, error) {
+			fallbackCalled = true
+			return acp.PermissionDecision{OptionID: "reject-once"}, nil
+		},
+	})
+
+	var permissionResponse map[string]any
+	go func() {
+		defer adapterWriter.Close()
+		scanner := bufio.NewScanner(adapterReader)
+		send := func(message any) {
+			encoded, _ := json.Marshal(message)
+			_, _ = adapterWriter.Write(append(encoded, '\n'))
+		}
+		for scanner.Scan() {
+			var frame map[string]any
+			if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+				return
+			}
+			method, _ := frame["method"].(string)
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"protocolVersion": 1},
+				})
+			case "session/new":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"sessionId": "session-correlated-read"},
+				})
+			case "session/prompt":
+				promptID := frame["id"]
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "session-correlated-read",
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "read-1",
+							"title":         "Read README.md",
+							"kind":          "read",
+							"status":        "pending",
+							"rawInput":      map[string]any{"path": "README.md"},
+						},
+					},
+				})
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      501,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "session-correlated-read",
+						"toolCall": map[string]any{
+							"toolCallId": "read-1",
+							"title":      "Read README.md",
+						},
+						"options": []map[string]any{
+							{"optionId": "allow-read", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+						},
+					},
+				})
+				if !scanner.Scan() {
+					return
+				}
+				_ = json.Unmarshal(scanner.Bytes(), &permissionResponse)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      promptID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}
+		}
+	}()
+
+	_, err := client.Run(t.Context(), acp.SessionRequest{
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "inspect README",
+	})
+	require.NoError(t, err)
+	client.Close()
+	client.Wait()
+
+	assert.False(t, fallbackCalled)
+	require.NotNil(t, permissionResponse)
+	outcome := permissionResponse["result"].(map[string]any)["outcome"].(map[string]any)
+	assert.Equal(t, "allow-read", outcome["optionId"])
+	for _, event := range events {
+		assert.NotEqual(t, "permission.requested", event.Type)
+	}
 }

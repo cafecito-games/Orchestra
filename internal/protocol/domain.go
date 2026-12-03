@@ -341,12 +341,15 @@ func (task Task) EffectiveExecutionMode() string {
 	return TaskExecutionModeDispatched
 }
 
+const CurrentReceiptDigestVersion = 2
+
 type TaskSubmissionReceipt struct {
 	ID             string            `json:"id"`
 	ThreadID       string            `json:"threadId"`
 	SourceKey      string            `json:"sourceKey"`
 	IdempotencyKey string            `json:"idempotencyKey"`
 	Digest         string            `json:"digest"`
+	DigestVersion  int               `json:"digestVersion,omitempty"`
 	TaskIDs        []string          `json:"taskIds"`
 	ClientTaskMap  map[string]string `json:"clientTaskMap,omitempty"`
 	CreatedAt      string            `json:"createdAt"`
@@ -555,6 +558,7 @@ type InstanceLifecycleReceipt struct {
 	IdempotencyKey    string   `json:"idempotencyKey"`
 	Operation         string   `json:"operation"`
 	Digest            string   `json:"digest"`
+	DigestVersion     int      `json:"digestVersion,omitempty"`
 	InstanceID        string   `json:"instanceId"`
 	InitialTaskID     *string  `json:"initialTaskId,omitempty"`
 	InstanceIDs       []string `json:"instanceIds,omitempty"`

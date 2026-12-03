@@ -170,7 +170,9 @@ func (service *Service) SpawnInstance(
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
 		}
 		if existingReceipt, found := state.InstanceReceipts[receiptKey]; found {
-			if existingReceipt.Digest != digest && existingReceipt.Digest != legacyDigest {
+			digestMatches := existingReceipt.Digest == digest ||
+				(existingReceipt.DigestVersion < protocol.CurrentReceiptDigestVersion && existingReceipt.Digest == legacyDigest)
+			if !digestMatches {
 				return conflictError("idempotency_conflict", "idempotencyKey was already used for a different spawn_instance request")
 			}
 			instance := state.Instances[existingReceipt.InstanceID]
@@ -463,6 +465,7 @@ func (service *Service) SpawnInstance(
 			IdempotencyKey:    idempotencyKey,
 			Operation:         "create",
 			Digest:            digest,
+			DigestVersion:     protocol.CurrentReceiptDigestVersion,
 			InstanceID:        spawnedInstances[0].ID,
 			InitialTaskID:     primaryTaskID,
 			InstanceIDs:       slices.Clone(createdInstanceIDs),

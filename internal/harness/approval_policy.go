@@ -543,7 +543,11 @@ func autoApproveReadOnlyPermission(harnessID string, request acp.PermissionReque
 	if requestIndicatesMCPElicitation(request) {
 		return readOnlyWorkspace && matchesAllowedReadOnlyMCPTool(request)
 	}
-	if isReadOnlyPermissionKind(request.Kind) {
+	effectiveKind := request.Kind
+	if (effectiveKind == "" || effectiveKind == "other") && request.CorrelatedToolKind != "" {
+		effectiveKind = request.CorrelatedToolKind
+	}
+	if isReadOnlyPermissionKind(effectiveKind) {
 		return true
 	}
 	if !readOnlyWorkspace {
