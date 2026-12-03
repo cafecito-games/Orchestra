@@ -724,3 +724,62 @@ func TestStorePaginationAndSubscriberBackpressure(t *testing.T) {
 
 	assert.NotEmpty(t, subscriberChannel)
 }
+
+func TestEnsureCursorSigningKey_ConcurrentOpenDoesNotOverwrite(t *testing.T) {
+	dataDirectory := t.TempDir()
+
+	storeOne, err := Open(dataDirectory)
+	require.NoError(t, err)
+	defer storeOne.Close()
+
+	storeTwo, err := Open(dataDirectory)
+	require.NoError(t, err)
+	defer storeTwo.Close()
+
+	firstCandidate := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	secondCandidate := "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+
+	winnerOne, err := storeOne.EnsureCursorSigningKey(firstCandidate)
+	require.NoError(t, err)
+	assert.Equal(t, firstCandidate, winnerOne)
+
+	// Overlapping store opened before the key was persisted must observe the winning key
+	// and never overwrite it.
+	winnerTwo, err := storeTwo.EnsureCursorSigningKey(secondCandidate)
+	require.NoError(t, err)
+	assert.Equal(t, firstCandidate, winnerTwo)
+
+	// Subsequent mutations on the second store must not clobber the persisted key.
+	_, err = storeTwo.Mutate(func(state *State, _ *Mutation) error {
+		state.Threads["thread-key-preserve"] = protocol.Thread{
+			ID:        "thread-key-preserve",
+			Title:     "Key preservation check",
+			Status:    "open",
+			CreatedAt: "2026-10-30T15:00:00Z",
+			UpdatedAt: "2026-10-30T15:00:00Z",
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	storeThree, err := Open(dataDirectory)
+	require.NoError(t, err)
+	defer storeThree.Close()
+
+	var loadedKey string
+	require.NoError(t, storeThree.Read(func(state *State) error {
+		loadedKey = state.CursorSigningKey
+		return nil
+	}))
+	assert.Equal(t, firstCandidate, loadedKey)
+}
+
+func TestEnsureCursorSigningKey_ClosedStoreReturnsErrStoreClosed(t *testing.T) {
+	openedStore, err := Open(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, openedStore.Close())
+
+	key, err := openedStore.EnsureCursorSigningKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	require.ErrorIs(t, err, ErrStoreClosed)
+	assert.Empty(t, key)
+}

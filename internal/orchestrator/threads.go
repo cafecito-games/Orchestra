@@ -65,6 +65,7 @@ type ThreadContextResponse struct {
 	Room             protocol.ThreadRoomHead     `json:"room"`
 	Stall            *protocol.ThreadStallReport `json:"stall,omitempty"`
 	EventStream      protocol.ThreadEventStream  `json:"eventStream"`
+	EventCursor      string                      `json:"eventCursor,omitempty"`
 }
 
 func (service *Service) CreateThread(
@@ -134,6 +135,9 @@ func (service *Service) CreateThread(
 				ThreadID:        threadID,
 				ClientID:        caller.ClientID,
 				SessionID:       caller.SessionID,
+				PrincipalKind:   caller.PrincipalKind,
+				PrincipalID:     caller.PrincipalID,
+				GrantID:         caller.GrantID,
 				Status:          "attached",
 				LastHeartbeatAt: nowText,
 				CreatedAt:       nowText,
@@ -216,6 +220,14 @@ func (service *Service) AttachThread(
 	if sessionID == "" {
 		sessionID = clientID
 	}
+	effectiveCaller := caller
+	if effectiveCaller.Kind == "" {
+		effectiveCaller.Kind = "orchestrator-client"
+	}
+	if effectiveCaller.Kind == "orchestrator-client" && effectiveCaller.ClientID == "" {
+		effectiveCaller.ClientID = clientID
+	}
+	readerKey := eventCursorReaderKey(effectiveCaller, "orchestrator-client:"+clientID)
 
 	var attached protocol.ThreadAttachment
 	var latestCursor string
@@ -237,7 +249,7 @@ func (service *Service) AttachThread(
 				state.Attachments[attachmentID] = existing
 				attached = existing
 				stream := state.EventStreams[input.ThreadID]
-				cursor, _ := protocol.EncodeEventCursor(input.ThreadID, caller.SourceKey(), stream.Head)
+				cursor, _ := service.encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
 				latestCursor = cursor
 				return nil
 			}
@@ -254,6 +266,9 @@ func (service *Service) AttachThread(
 			ThreadID:        input.ThreadID,
 			ClientID:        clientID,
 			SessionID:       sessionID,
+			PrincipalKind:   caller.PrincipalKind,
+			PrincipalID:     caller.PrincipalID,
+			GrantID:         caller.GrantID,
 			Status:          "attached",
 			LastHeartbeatAt: nowText,
 			AcknowledgedSeq: stream.Head,
@@ -262,7 +277,7 @@ func (service *Service) AttachThread(
 			UpdatedAt:       nowText,
 		}
 		state.Attachments[attached.ID] = attached
-		cursor, _ := protocol.EncodeEventCursor(input.ThreadID, caller.SourceKey(), stream.Head)
+		cursor, _ := service.encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
 		latestCursor = cursor
 
 		if displacedSessionID != "" {
@@ -604,6 +619,18 @@ func (service *Service) GetThreadContext(threadID string) (ThreadContextResponse
 	}
 	if response.RecentMessages == nil {
 		response.RecentMessages = []protocol.TaskMessage{}
+	}
+	return response, nil
+}
+
+func (service *Service) GetThreadContextForCaller(caller CallerIdentity, threadID string) (ThreadContextResponse, error) {
+	response, err := service.GetThreadContext(threadID)
+	if err != nil {
+		return ThreadContextResponse{}, err
+	}
+	readerKey := eventCursorReaderKey(caller, "orchestrator-client:default")
+	if cursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, response.EventStream.Head); cursorErr == nil {
+		response.EventCursor = cursor
 	}
 	return response, nil
 }

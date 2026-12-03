@@ -89,10 +89,7 @@ func (service *Service) WaitForActivity(
 		rawEventCursor = strings.TrimSpace(input.Cursor)
 	}
 
-	readerKey := caller.SourceKey()
-	if readerKey == "" {
-		readerKey = "orchestrator-client:default"
-	}
+	readerKey := eventCursorReaderKey(caller, "orchestrator-client:default")
 
 	threadID := strings.TrimSpace(input.ThreadID)
 	if caller.Kind == "run" {
@@ -151,9 +148,9 @@ func (service *Service) WaitForActivity(
 		}
 
 		if rawEventCursor != "" {
-			decodedSequence, decodeErr := protocol.DecodeEventCursor(rawEventCursor, threadID, readerKey)
+			decodedSequence, decodeErr := service.decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
 			if decodeErr != nil {
-				return invalidRequest(decodeErr.Error())
+				return decodeErr
 			}
 			eventBaselineSequence = decodedSequence
 		} else {
@@ -203,11 +200,8 @@ func (service *Service) WaitForActivity(
 				roomHead := state.RoomHeads[threadID]
 				snapshot.RoomHeadSequence = roomHead.HeadSequence
 				allRoomMessages := state.RoomMessages[threadID]
-				visibleRoomMessageIDs := map[string]bool{}
+				matchingEventRoomMessageIDs := map[string]bool{}
 				for _, entry := range allRoomMessages {
-					if entry.Sequence <= roomBaselineSequence {
-						continue
-					}
 					if caller.Kind == "run" && !protocol.InstanceSubscribesToRoomChannel(callerRoomChannels, entry.Channel) {
 						continue
 					}
@@ -217,7 +211,10 @@ func (service *Service) WaitForActivity(
 					if !protocol.MatchesLabelFilters(entry.Labels, labelFilters) {
 						continue
 					}
-					visibleRoomMessageIDs[entry.ID] = true
+					matchingEventRoomMessageIDs[entry.ID] = true
+					if entry.Sequence <= roomBaselineSequence {
+						continue
+					}
 					if len(snapshot.RoomMessages) >= limit {
 						continue
 					}
@@ -230,7 +227,7 @@ func (service *Service) WaitForActivity(
 
 				stream := state.EventStreams[threadID]
 				if eventBaselineSequence < stream.Floor {
-					nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, stream.Floor)
+					nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
 					if cursorErr != nil {
 						return cursorErr
 					}
@@ -261,13 +258,19 @@ func (service *Service) WaitForActivity(
 					if entry.Sequence <= eventBaselineSequence {
 						continue
 					}
-					if len(labelFilters) > 0 && entry.Type == "room.message_posted" && entry.MessageID != "" && !visibleRoomMessageIDs[entry.MessageID] {
-						lastScanned = entry.Sequence
-						continue
+					if entry.Type == "room.message_posted" && entry.MessageID != "" {
+						if len(labelFilters) > 0 && !matchingEventRoomMessageIDs[entry.MessageID] {
+							lastScanned = entry.Sequence
+							continue
+						}
+						if caller.Scope != nil && !matchingEventRoomMessageIDs[entry.MessageID] {
+							lastScanned = entry.Sequence
+							continue
+						}
 					}
 					if caller.Kind == "run" {
 						if entry.Type == "room.message_posted" {
-							if entry.MessageID != "" && !visibleRoomMessageIDs[entry.MessageID] {
+							if entry.MessageID != "" && !matchingEventRoomMessageIDs[entry.MessageID] {
 								if channelValue, hasChannel := entry.Detail["channel"].(string); hasChannel &&
 									!protocol.InstanceSubscribesToRoomChannel(callerRoomChannels, channelValue) {
 									lastScanned = entry.Sequence
@@ -293,8 +296,11 @@ func (service *Service) WaitForActivity(
 				if !hasMoreEvents && stream.Head > lastScanned {
 					lastScanned = stream.Head
 				}
+				if lastScanned > stream.Head {
+					lastScanned = stream.Head
+				}
 
-				nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, lastScanned)
+				nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -450,4 +456,118 @@ func (service *Service) WaitForActivity(
 			}
 		}
 	}
+}
+
+func eventCursorReaderKey(caller CallerIdentity, fallback string) string {
+	switch caller.Kind {
+	case "orchestrator-client":
+		if caller.ClientID == "" {
+			return fallback
+		}
+		return "orchestrator-client:" + caller.ClientID
+	case "run":
+		if caller.RunID == "" {
+			return fallback
+		}
+		return "run:" + caller.RunID
+	case "operator":
+		if caller.OperatorID != "" {
+			return "operator:" + caller.OperatorID
+		}
+		return "operator:cli"
+	default:
+		if caller.Kind == "" {
+			return fallback
+		}
+		return caller.Kind
+	}
+}
+
+func eventCursorAuthority(caller CallerIdentity) protocol.EventCursorAuthority {
+	return protocol.EventCursorAuthority{
+		PrincipalKind: caller.PrincipalKind,
+		PrincipalID:   caller.PrincipalID,
+		GrantID:       caller.GrantID,
+	}
+}
+
+func (service *Service) encodeThreadEventCursor(threadID string, caller CallerIdentity, readerKey string, sequence int64) (string, error) {
+	return protocol.EncodeAuthenticatedEventCursor(threadID, readerKey, eventCursorAuthority(caller), sequence, service.cursorSigningKey)
+}
+
+func payloadHasAuthority(payload protocol.EventCursorPayload) bool {
+	return payload.PrincipalKind != "" || payload.PrincipalID != "" || payload.GrantID != ""
+}
+
+func payloadAuthorityMatchesCaller(payload protocol.EventCursorPayload, caller CallerIdentity) bool {
+	return payload.PrincipalKind == caller.PrincipalKind &&
+		payload.PrincipalID == caller.PrincipalID &&
+		payload.GrantID == caller.GrantID
+}
+
+func (service *Service) decodeThreadEventCursor(
+	state *store.State,
+	caller CallerIdentity,
+	threadID string,
+	rawCursor string,
+	readerKey string,
+) (int64, error) {
+	payload, authenticated, err := protocol.DecodeAuthenticatedEventCursorPayload(rawCursor, threadID, service.cursorSigningKey)
+	if err != nil {
+		return 0, invalidRequest(err.Error())
+	}
+
+	if authenticated {
+		if !payloadAuthorityMatchesCaller(payload, caller) {
+			return 0, invalidRequest("event cursor belongs to another caller")
+		}
+		if payload.ReaderKey == readerKey {
+			return payload.Sequence, nil
+		}
+		if state != nil && canResumeCoordinatorEventCursor(state, caller, threadID, payload) {
+			return payload.Sequence, nil
+		}
+		return 0, invalidRequest("event cursor belongs to another caller")
+	}
+
+	// Legacy unsigned tev1 cursors never carry authority claims and cannot be
+	// handed off across sessions; accept only exact same-readerKey continuity
+	// within the thread's committed event stream head.
+	if payloadHasAuthority(payload) {
+		return 0, invalidRequest("event cursor belongs to another caller")
+	}
+	if payload.ReaderKey != readerKey {
+		return 0, invalidRequest("event cursor belongs to another caller")
+	}
+	if state != nil {
+		if _, exists := state.Threads[threadID]; exists && payload.Sequence > state.EventStreams[threadID].Head {
+			return 0, invalidRequest("event cursor sequence exceeds thread event stream head")
+		}
+	}
+	return payload.Sequence, nil
+}
+
+func canResumeCoordinatorEventCursor(
+	state *store.State,
+	caller CallerIdentity,
+	threadID string,
+	payload protocol.EventCursorPayload,
+) bool {
+	if caller.Kind != "orchestrator-client" || caller.ClientID == "" {
+		return false
+	}
+	cursorClientID, isOrchestratorCursor := strings.CutPrefix(payload.ReaderKey, "orchestrator-client:")
+	if !isOrchestratorCursor || cursorClientID == "" {
+		return false
+	}
+
+	activeAttachment, attached := state.ActiveAttachmentForThread(threadID)
+	if !attached || activeAttachment.ClientID != caller.ClientID {
+		return false
+	}
+	if caller.SessionID != "" && activeAttachment.SessionID != "" && activeAttachment.SessionID != caller.SessionID {
+		return false
+	}
+
+	return payloadAuthorityMatchesCaller(payload, caller)
 }
