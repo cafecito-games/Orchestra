@@ -3967,3 +3967,272 @@ func TestAuthorNudgeWithoutSourceLease_InfersAuthorWorktreeOverVerifierPreviousL
 		return nil
 	}))
 }
+
+func TestUnreadFollowUpCollector_DoesNotFallbackToOtherVerifierAfterAnsweringOwnNudge(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "No fallback to other verifier after answering own nudge"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	nowText := service.nowUTC()
+	verifierAName := "verifier-a"
+	verifierBName := "verifier-b"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "claude-cli", Label: "Claude", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-subscription", Models: []string{"sonnet"}, Transports: []string{protocol.TransportACP},
+			}},
+		}
+		verifierA := protocol.AgentInstance{
+			ID: "inst-verifier-a", ThreadID: thread.ID, Handle: verifierAName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierAName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		allocationA := protocol.InstanceAllocation{
+			ID: "alloc-verifier-a", InstanceID: "inst-verifier-a", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierB := protocol.AgentInstance{
+			ID: "inst-verifier-b", ThreadID: thread.ID, Handle: verifierBName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierBName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "idle", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		allocationB := protocol.InstanceAllocation{
+			ID: "alloc-verifier-b", InstanceID: "inst-verifier-b", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[verifierA.ID] = verifierA
+		state.Allocations[allocationA.ID] = allocationA
+		service.ensureInstanceMailboxInState(state, verifierA, allocationA, nowText)
+		state.Instances[verifierB.ID] = verifierB
+		state.Allocations[allocationB.ID] = allocationB
+		service.ensureInstanceMailboxInState(state, verifierB, allocationB, nowText)
+
+		for _, leaseID := range []string{"lease-a", "lease-b"} {
+			state.WorkspaceLeases[leaseID] = protocol.WorkspaceLease{
+				ID: leaseID, ThreadID: thread.ID, TaskID: "task-" + leaseID, RunID: "run-" + leaseID,
+				NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+				Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+				Branch:       protocol.WorkspaceLeaseBranch("task-"+leaseID, "run-"+leaseID),
+				WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, leaseID),
+				Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+			}
+		}
+
+		taskAID := "task-verifier-a-running"
+		attempt := 1
+		state.Tasks[taskAID] = protocol.Task{
+			ID: taskAID, ThreadID: thread.ID, Title: "Verifier A work", Instructions: "Verify A",
+			Status: "running", AttemptCount: 1, MaxAttempts: 3, PlacementInstanceID: "inst-verifier-a",
+			Assignment: &protocol.TaskAssignment{
+				RunID: "run-verifier-a-1", InstanceID: "inst-verifier-a", AllocationID: "alloc-verifier-a", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			},
+			CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.Runs["run-verifier-a-1"] = protocol.Run{
+			ID: "run-verifier-a-1", ThreadID: thread.ID, InstanceID: "inst-verifier-a", AllocationID: "alloc-verifier-a",
+			NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportACP,
+			Status: "running", TaskID: &taskAID, Attempt: &attempt, CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 1. #1 mentions @verifier-b with lease-b.
+	_, err = service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "mention-b-1",
+		Channel:        "main",
+		Kind:           "guidance",
+		Body:           "@verifier-b inspect lease-b",
+		SourceLeaseID:  "lease-b",
+	})
+	require.NoError(t, err)
+
+	// 2. #2 nudges @verifier-a with lease-a.
+	nudgeTwo, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "nudge-a-2",
+		Channel:        "main",
+		Kind:           "guidance",
+		Body:           "Please inspect lease-a",
+		SourceLeaseID:  "lease-a",
+		NudgeTaskIDs:   []string{"task-verifier-a-running"},
+	})
+	require.NoError(t, err)
+
+	// 3. @verifier-a reads #2 with afterSequence: 1 (leaving task LastReadRoomSequence=0 because #1 was skipped), replies to #2, and completes.
+	verifierACaller := CallerIdentity{Kind: "run", RunID: "run-verifier-a-1", TaskID: "task-verifier-a-running", ThreadID: thread.ID, InstanceID: "inst-verifier-a"}
+	_, err = service.ReadRoom(verifierACaller, ReadRoomInput{AfterSequence: 1})
+	require.NoError(t, err)
+
+	replyTwo := nudgeTwo.Message.Sequence
+	_, err = service.PostRoomMessage(verifierACaller, PostRoomMessageInput{
+		IdempotencyKey:  "verifier-a-reply-3",
+		Kind:            "answer",
+		Body:            "Inspected lease-a, all green",
+		ReplyToSequence: &replyTwo,
+	})
+	require.NoError(t, err)
+
+	output := "done"
+	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+		Type: "run.completed", RunID: "run-verifier-a-1", Output: &output,
+	})
+
+	// ZERO follow-up wakes should be created for verifier-a (must NOT fall back to #1 for verifier-b!).
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		var verifierAWakes []protocol.Task
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.PlacementInstanceID == "inst-verifier-a" {
+				verifierAWakes = append(verifierAWakes, candidate)
+			}
+		}
+		assert.Empty(t, verifierAWakes, "verifier-a answered #2 and must not receive a fallback wake for verifier-b's #1")
+		return nil
+	}))
+}
+
+func TestLatestWorktreeLease_RFC3339NanoSubsecondWinsOverWholeSecond(t *testing.T) {
+	state := &store.State{
+		Tasks: map[string]protocol.Task{
+			"task-1": {ID: "task-1", ThreadID: "thread-1", PlacementInstanceID: "inst-author"},
+			"task-2": {ID: "task-2", ThreadID: "thread-1", PlacementInstanceID: "inst-author"},
+		},
+		WorkspaceLeases: map[string]protocol.WorkspaceLease{
+			"lease-whole": {
+				ID: "lease-whole", ThreadID: "thread-1", TaskID: "task-1", RunID: "run-1",
+				NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Status: "retained",
+				CreatedAt: "2026-12-03T15:44:36Z", UpdatedAt: "2026-12-03T15:44:36Z",
+			},
+			"lease-subsecond": {
+				ID: "lease-subsecond", ThreadID: "thread-1", TaskID: "task-2", RunID: "run-2",
+				NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Status: "retained",
+				CreatedAt: "2026-12-03T15:44:36.5Z", UpdatedAt: "2026-12-03T15:44:36.5Z",
+			},
+		},
+	}
+
+	latest, found := latestWorktreeLeaseForInstanceInState(state, "thread-1", "inst-author", true)
+	require.True(t, found)
+	assert.Equal(t, "lease-subsecond", latest.ID, "2026-12-03T15:44:36.5Z is chronologically after 2026-12-03T15:44:36Z")
+}
+
+func TestDeliveredMention_DoesNotTriggerFalseMentionTargetReleasedStallAfterVerifierExpires(t *testing.T) {
+	currentTime := time.Date(2026, 12, 3, 20, 0, 0, 0, time.UTC)
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+		Now:   func() time.Time { return currentTime },
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "op-1"}
+	thread, _, err := service.CreateThread(operatorCaller, CreateThreadInput{Title: "Delivered mention does not false-stall after expiry"})
+	require.NoError(t, err)
+
+	nowText := currentTime.Format(time.RFC3339Nano)
+	verifierName := "verifier"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Instances["inst-verifier"] = protocol.AgentInstance{
+			ID: "inst-verifier", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Status:  "idle", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
+		}
+		state.Allocations["alloc-verifier"] = protocol.InstanceAllocation{
+			ID: "alloc-verifier", InstanceID: "inst-verifier", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: t.TempDir(), Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
+		}
+		service.ensureInstanceMailboxInState(state, state.Instances["inst-verifier"], state.Allocations["alloc-verifier"], nowText)
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 1. Mention wakes LIVE idle @verifier cleanly (ReleasedMentionHandles must be empty).
+	posted, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "wake-live-verifier",
+		Kind:           "guidance",
+		Body:           "@verifier please run final verification",
+	})
+	require.NoError(t, err)
+	require.Len(t, posted.WakeTaskIDs, 1)
+	assert.Empty(t, posted.Message.ReleasedMentionHandles)
+	wakeTaskID := posted.WakeTaskIDs[0]
+
+	// 2. Verifier completes wake task and posts a standalone result (no replyToSequence), then later expires and becomes released.
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		wakeTask := state.Tasks[wakeTaskID]
+		wakeTask.Status = "completed"
+		wakeTask.FinishedAt = nowText
+		state.Tasks[wakeTaskID] = wakeTask
+
+		state.Runs["run-verifier-1"] = protocol.Run{
+			ID: "run-verifier-1", ThreadID: thread.ID, InstanceID: "inst-verifier", NodeID: "node-1",
+			Status: "completed", TaskID: &wakeTaskID, CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	verifierCaller := CallerIdentity{Kind: "run", RunID: "run-verifier-1", TaskID: wakeTaskID, ThreadID: thread.ID, InstanceID: "inst-verifier"}
+	_, err = service.PostRoomMessage(verifierCaller, PostRoomMessageInput{
+		IdempotencyKey: "verifier-standalone-result",
+		Kind:           "finding",
+		Body:           "All tests passed",
+	})
+	require.NoError(t, err)
+
+	// Verifier's idle lease later expires and transitions to released.
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		verifier := state.Instances["inst-verifier"]
+		verifier.Status = "released"
+		verifier.UpdatedAt = currentTime.Add(15 * time.Minute).Format(time.RFC3339Nano)
+		state.Instances[verifier.ID] = verifier
+		return nil
+	})
+	require.NoError(t, err)
+
+	report, _, err := service.CheckThreadStall(thread.ID)
+	require.NoError(t, err)
+	if report != nil {
+		assert.NotEqual(t, protocol.StallKindMentionTargetReleased, report.Kind,
+			"a delivered mention to a live verifier must not become a false mention_target_released stall when the verifier later expires")
+		for _, condition := range report.Conditions {
+			assert.NotEqual(t, protocol.StallKindMentionTargetReleased, condition.Kind)
+		}
+	}
+}

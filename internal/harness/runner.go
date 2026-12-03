@@ -59,6 +59,9 @@ func (driver nativeDriver) Execute(operationContext context.Context, invocation 
 			return "", configurationErr
 		}
 		command.Env = replaceEnvironmentValue(command.Env, opencodeConfigEnvironment, configuration)
+		if run.WorkspaceReadOnly {
+			command.Env = replaceEnvironmentValue(command.Env, opencodeDisableProjectConfigEnvironment, "true")
+		}
 	}
 	if mcpConfiguration.URL != "" && run.HarnessID != protocol.HarnessAntigravityCLI {
 		command.Env = append(command.Env, "ORCHESTRA_MCP_TOKEN="+mcpConfiguration.Token)

@@ -8,7 +8,10 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/mcpserver"
 )
 
-const opencodeConfigEnvironment = "OPENCODE_CONFIG_CONTENT"
+const (
+	opencodeConfigEnvironment               = "OPENCODE_CONFIG_CONTENT"
+	opencodeDisableProjectConfigEnvironment = "OPENCODE_DISABLE_PROJECT_CONFIG"
+)
 
 func opencodeInlineConfiguration(existing string, mcpConfiguration mcpserver.Configuration) (string, error) {
 	return opencodeRuntimeConfiguration(existing, mcpConfiguration, false)
@@ -51,7 +54,7 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 
 	if readOnly {
 		configuration["default_agent"] = "plan"
-		permission, err := objectAt(configuration, "permission")
+		permission, err := permissionObjectAt(configuration, "permission")
 		if err != nil {
 			return "", err
 		}
@@ -69,7 +72,7 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 			if agentErr != nil {
 				return "", agentErr
 			}
-			agentPermission, permissionErr := objectAt(agentConfiguration, "permission")
+			agentPermission, permissionErr := permissionObjectAt(agentConfiguration, "permission")
 			if permissionErr != nil {
 				return "", permissionErr
 			}
@@ -89,6 +92,25 @@ func applyOpenCodeReadOnlyPermissions(permission map[string]any) {
 	permission["write"] = "deny"
 	permission["patch"] = "deny"
 	permission["bash"] = "deny"
+}
+
+func permissionObjectAt(parent map[string]any, name string) (map[string]any, error) {
+	raw, present := parent[name]
+	if !present || raw == nil {
+		child := map[string]any{}
+		parent[name] = child
+		return child, nil
+	}
+	if action, isString := raw.(string); isString {
+		child := map[string]any{"*": action}
+		parent[name] = child
+		return child, nil
+	}
+	child, valid := raw.(map[string]any)
+	if !valid || child == nil {
+		return nil, errors.New("OpenCode OPENCODE_CONFIG_CONTENT " + name + " must be an object or permission string")
+	}
+	return child, nil
 }
 
 func objectAt(parent map[string]any, name string) (map[string]any, error) {

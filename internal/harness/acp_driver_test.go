@@ -253,7 +253,11 @@ func TestACPDriver_WorkspaceReadOnlyClampsApprovalPolicyForAllProviders(t *testi
 	}
 	temporaryDirectory := t.TempDir()
 	fakeAdapter := filepath.Join(temporaryDirectory, "fake-acp")
+	recordedEnvPath := filepath.Join(temporaryDirectory, "recorded-opencode-env.txt")
 	script := `#!/bin/sh
+if [ -n "$TEST_RECORD_OPENCODE_ENV" ]; then
+  printf 'DISABLE=%s\nCONFIG=%s\n' "$OPENCODE_DISABLE_PROJECT_CONFIG" "$OPENCODE_CONFIG_CONTENT" > "$TEST_RECORD_OPENCODE_ENV"
+fi
 mode="default"
 render_options() {
   printf '[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"%s","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"},{"value":"read-only","name":"Read Only"},{"value":"sandbox","name":"Sandbox"},{"value":"bypass","name":"Bypass"},{"value":"bypassPermissions","name":"Bypass"}]}]' "$mode"
@@ -322,9 +326,13 @@ done
 				RequireMCPConnection: false,
 			}
 
+			adapter := ACPAdapter{Binary: fakeAdapter}
+			if harnessID == protocol.HarnessOpenCodeCLI {
+				adapter.Environment = []string{"TEST_RECORD_OPENCODE_ENV=" + recordedEnvPath}
+			}
 			driver := NewACPDriver(ACPDriverOptions{
 				Adapters: map[string]ACPAdapter{
-					harnessID: {Binary: fakeAdapter},
+					harnessID: adapter,
 				},
 				Providers: map[string]ACPProvider{
 					harnessID: wrappedProvider,
@@ -353,6 +361,10 @@ done
 			assert.Equal(t, protocol.ApprovalPolicyManual, configurationPolicy)
 
 			if harnessID == protocol.HarnessOpenCodeCLI {
+				recordedBytes, readErr := os.ReadFile(recordedEnvPath)
+				require.NoError(t, readErr)
+				assert.Contains(t, string(recordedBytes), "DISABLE=true")
+				assert.Contains(t, string(recordedBytes), `"default_agent":"plan"`)
 				// Confirm OpenCode permission handler routes to fallback (operator gate) rather than bypass auto-approve.
 				handler := opencodePermissionHandler(permissionPolicy, func(context.Context, acp.PermissionRequest) (acp.PermissionDecision, error) {
 					fallbackPermissionInvoked = true

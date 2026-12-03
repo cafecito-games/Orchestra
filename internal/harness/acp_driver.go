@@ -298,6 +298,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 			return "", configErr
 		}
 		effectiveAdapter.Environment = replaceEnvironmentValue(append([]string{}, adapter.Environment...), opencodeConfigEnvironment, readOnlyConfig)
+		effectiveAdapter.Environment = replaceEnvironmentValue(effectiveAdapter.Environment, opencodeDisableProjectConfigEnvironment, "true")
 	}
 	process, err := driver.start(invocation.Run.HarnessID, effectiveAdapter, provider, effectiveApprovalPolicy, workingDirectory, secrets)
 	if err != nil {

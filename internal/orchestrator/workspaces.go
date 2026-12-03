@@ -668,15 +668,33 @@ func latestWorktreeLeaseForInstanceInState(
 		if !workspaceLeaseBelongsToInstanceInState(state, lease, instanceID) {
 			continue
 		}
+		updatedComparison := compareTimestamps(lease.UpdatedAt, best.UpdatedAt)
+		createdComparison := compareTimestamps(lease.CreatedAt, best.CreatedAt)
 		if !found ||
-			lease.UpdatedAt > best.UpdatedAt ||
-			(lease.UpdatedAt == best.UpdatedAt && lease.CreatedAt > best.CreatedAt) ||
-			(lease.UpdatedAt == best.UpdatedAt && lease.CreatedAt == best.CreatedAt && lease.ID > best.ID) {
+			updatedComparison > 0 ||
+			(updatedComparison == 0 && createdComparison > 0) ||
+			(updatedComparison == 0 && createdComparison == 0 && lease.ID > best.ID) {
 			best = lease
 			found = true
 		}
 	}
 	return best, found
+}
+
+func compareTimestamps(left, right string) int {
+	leftTime, leftOK := protocol.ParseTimestamp(left)
+	rightTime, rightOK := protocol.ParseTimestamp(right)
+	if leftOK && rightOK {
+		switch {
+		case leftTime.After(rightTime):
+			return 1
+		case leftTime.Before(rightTime):
+			return -1
+		default:
+			return 0
+		}
+	}
+	return cmp.Compare(left, right)
 }
 
 func latestInspectableAuthorWorktreeLeaseForCallerInState(

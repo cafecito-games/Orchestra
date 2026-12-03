@@ -608,23 +608,24 @@ type RoomAuthor struct {
 }
 
 type RoomMessage struct {
-	Sequence           int64             `json:"seq"`
-	ID                 string            `json:"id"`
-	ThreadID           string            `json:"threadId"`
-	CreatedAt          string            `json:"createdAt"`
-	Author             RoomAuthor        `json:"author"`
-	Kind               string            `json:"kind"`
-	Channel            string            `json:"channel,omitempty"`
-	Topic              string            `json:"topic,omitempty"`
-	Body               string            `json:"body"`
-	Blocks             []StructuredBlock `json:"blocks,omitempty"`
-	Labels             map[string]string `json:"labels,omitempty"`
-	Mentions           []string          `json:"mentions,omitempty"`
-	SourceLeaseID      string            `json:"sourceLeaseId,omitempty"`
-	Wake               *bool             `json:"wake,omitempty"`
-	ReplyToSequence    *int64            `json:"replyToSequence,omitempty"`
-	SupersedesSequence *int64            `json:"supersedesSequence,omitempty"`
-	ArtifactIDs        []string          `json:"artifactIds,omitempty"`
+	Sequence               int64             `json:"seq"`
+	ID                     string            `json:"id"`
+	ThreadID               string            `json:"threadId"`
+	CreatedAt              string            `json:"createdAt"`
+	Author                 RoomAuthor        `json:"author"`
+	Kind                   string            `json:"kind"`
+	Channel                string            `json:"channel,omitempty"`
+	Topic                  string            `json:"topic,omitempty"`
+	Body                   string            `json:"body"`
+	Blocks                 []StructuredBlock `json:"blocks,omitempty"`
+	Labels                 map[string]string `json:"labels,omitempty"`
+	Mentions               []string          `json:"mentions,omitempty"`
+	ReleasedMentionHandles []string          `json:"releasedMentionHandles,omitempty"`
+	SourceLeaseID          string            `json:"sourceLeaseId,omitempty"`
+	Wake                   *bool             `json:"wake,omitempty"`
+	ReplyToSequence        *int64            `json:"replyToSequence,omitempty"`
+	SupersedesSequence     *int64            `json:"supersedesSequence,omitempty"`
+	ArtifactIDs            []string          `json:"artifactIds,omitempty"`
 }
 
 type ThreadRoomHead struct {

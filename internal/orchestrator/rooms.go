@@ -675,6 +675,14 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			releasedMentionTargets = findReleasedOnlyMentionedHandlesInState(state, threadID, callerInstanceID, parsedMentions)
 			doorbellSessionIDs, notifyAttachedDoorbell = resolveMentionedOrchestratorSessionsInState(state, threadID, caller, parsedMentions)
 			if len(releasedMentionTargets) > 0 {
+				releasedHandles := make([]string, 0, len(releasedMentionTargets))
+				for _, target := range releasedMentionTargets {
+					if !slices.Contains(releasedHandles, target.Handle) {
+						releasedHandles = append(releasedHandles, target.Handle)
+					}
+				}
+				message.ReleasedMentionHandles = releasedHandles
+				state.RoomMessages[threadID][len(state.RoomMessages[threadID])-1] = message
 				if attachment, hasAttachment := state.ActiveAttachmentForThread(threadID); hasAttachment && attachment.SessionID != "" {
 					callerSessionID := ""
 					if caller.Kind == "orchestrator-client" {
@@ -1196,12 +1204,16 @@ func findReleasedOnlyMentionedHandlesInState(
 			}
 			if protocol.IsTerminalInstanceStatus(instance.Status) {
 				instanceCopy := instance
-				if latestReleased == nil ||
-					(latestReleased.Status != "released" && instanceCopy.Status == "released") ||
-					(latestReleased.Status == instanceCopy.Status &&
-						(instanceCopy.UpdatedAt > latestReleased.UpdatedAt ||
-							(instanceCopy.UpdatedAt == latestReleased.UpdatedAt && instanceCopy.ID > latestReleased.ID))) {
+				if latestReleased == nil {
 					latestReleased = &instanceCopy
+				} else {
+					updatedComparison := compareTimestamps(instanceCopy.UpdatedAt, latestReleased.UpdatedAt)
+					if (latestReleased.Status != "released" && instanceCopy.Status == "released") ||
+						(latestReleased.Status == instanceCopy.Status &&
+							(updatedComparison > 0 ||
+								(updatedComparison == 0 && instanceCopy.ID > latestReleased.ID))) {
+						latestReleased = &instanceCopy
+					}
 				}
 			}
 		}
@@ -1841,7 +1853,6 @@ func collectUnreadRoomMessagesForTaskInState(
 	}
 
 	var relevant []protocol.RoomMessage
-	var fallback []protocol.RoomMessage
 	for _, entry := range allMessages {
 		if entry.Sequence <= task.LastReadRoomSequence {
 			continue
@@ -1859,7 +1870,6 @@ func collectUnreadRoomMessagesForTaskInState(
 		if entry.Author.InstanceID != "" && entry.Author.InstanceID == instance.ID {
 			continue
 		}
-		fallback = append(fallback, entry)
 		parsedMentions := parsedMentionsForRoomMessage(entry)
 		isRelevant := entry.Sequence == task.RequiredRoomSequence ||
 			explicitlyNudged ||
@@ -1868,10 +1878,7 @@ func collectUnreadRoomMessagesForTaskInState(
 			relevant = append(relevant, entry)
 		}
 	}
-	if len(relevant) > 0 {
-		return relevant
-	}
-	return fallback
+	return relevant
 }
 
 func (service *Service) createUnreadRoomFollowUpWakeTaskInState(
@@ -1980,12 +1987,8 @@ func (service *Service) enqueueUnreadRoomFollowUpWakeTaskInState(
 	}
 	unreadMessages := collectUnreadRoomMessagesForTaskInState(state, instance, completedTask, completedRun.ID)
 
-	if len(unreadMessages) == 0 && completedRun.ID != "" && completedTask.RequiredRoomSequence > 0 {
-		for _, entry := range state.RoomMessages[completedTask.ThreadID] {
-			if entry.Author.RunID == completedRun.ID && entry.ReplyToSequence != nil && *entry.ReplyToSequence == completedTask.RequiredRoomSequence {
-				return ""
-			}
-		}
+	if len(unreadMessages) == 0 && len(state.RoomMessages[completedTask.ThreadID]) > 0 {
+		return ""
 	}
 
 	var priorOutput string

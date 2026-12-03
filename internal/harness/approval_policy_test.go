@@ -3,6 +3,9 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
@@ -248,6 +251,34 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 			assert.Equal(t, "deny", agentPermissions["bash"], "agent %s bash must be denied", agentName)
 		}
 
+		stringPermissionJSON, stringPermissionErr := opencodeRuntimeConfiguration(`{"permission":"ask"}`, mcpserver.Configuration{}, true)
+		require.NoError(t, stringPermissionErr)
+		var decodedStringPermission map[string]any
+		require.NoError(t, json.Unmarshal([]byte(stringPermissionJSON), &decodedStringPermission))
+		topPermissions, topOK := decodedStringPermission["permission"].(map[string]any)
+		require.True(t, topOK)
+		assert.Equal(t, "ask", topPermissions["*"])
+		assert.Equal(t, "deny", topPermissions["edit"])
+		assert.Equal(t, "deny", topPermissions["write"])
+		assert.Equal(t, "deny", topPermissions["patch"])
+		assert.Equal(t, "deny", topPermissions["bash"])
+
+		agentStringPermissionJSON, agentStringErr := opencodeRuntimeConfiguration(`{"agent":{"plan":{"permission":"allow"}}}`, mcpserver.Configuration{}, true)
+		require.NoError(t, agentStringErr)
+		var decodedAgentString map[string]any
+		require.NoError(t, json.Unmarshal([]byte(agentStringPermissionJSON), &decodedAgentString))
+		agentStringMap, agentMapOK := decodedAgentString["agent"].(map[string]any)
+		require.True(t, agentMapOK)
+		planAgentMap, planOK := agentStringMap["plan"].(map[string]any)
+		require.True(t, planOK)
+		planPermissions, planPermOK := planAgentMap["permission"].(map[string]any)
+		require.True(t, planPermOK)
+		assert.Equal(t, "allow", planPermissions["*"])
+		assert.Equal(t, "deny", planPermissions["edit"])
+		assert.Equal(t, "deny", planPermissions["write"])
+		assert.Equal(t, "deny", planPermissions["patch"])
+		assert.Equal(t, "deny", planPermissions["bash"])
+
 		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{
 				HarnessID:         protocol.HarnessAntigravityCLI,
@@ -264,5 +295,45 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 		assert.Contains(t, antigravityNativeArguments, "--sandbox")
 		assert.NotContains(t, antigravityNativeArguments, "accept-edits")
 		assert.NotContains(t, antigravityNativeArguments, "--dangerously-skip-permissions")
+	}
+
+	if runtime.GOOS != "windows" {
+		temporaryDirectory := t.TempDir()
+		fakeOpenCode := filepath.Join(temporaryDirectory, "opencode")
+		recordedPath := filepath.Join(temporaryDirectory, "native-opencode-env.txt")
+		script := `#!/bin/sh
+printf 'DISABLE=%s\nCONFIG=%s\nARGS=%s\n' "$OPENCODE_DISABLE_PROJECT_CONFIG" "$OPENCODE_CONFIG_CONTENT" "$*" > "` + recordedPath + `"
+printf '{"type":"text","sessionID":"ses_ro","part":{"type":"text","text":"verified"}}\n'
+printf '{"type":"step_finish","sessionID":"ses_ro","part":{"type":"step-finish","reason":"stop"}}\n'
+`
+		require.NoError(t, os.WriteFile(fakeOpenCode, []byte(script), 0o755))
+		runner := NewRunner([]protocol.HarnessProfile{{
+			ID:         protocol.HarnessOpenCodeCLI,
+			Label:      "OpenCode",
+			Binary:     fakeOpenCode,
+			Available:  true,
+			AuthMode:   "local-account",
+			Transports: []string{TransportNative},
+		}})
+		output, err := runner.Execute(t.Context(), Invocation{
+			Run: protocol.Run{
+				ID:                "run-opencode-ro-native",
+				HarnessID:         protocol.HarnessOpenCodeCLI,
+				Workspace:         temporaryDirectory,
+				Prompt:            "Inspect read-only worktree",
+				Transport:         TransportNative,
+				WorkspaceReadOnly: true,
+			},
+			Workspace:      temporaryDirectory,
+			approvalPolicy: protocol.ApprovalPolicyBypass,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "verified", output)
+		recordedBytes, readErr := os.ReadFile(recordedPath)
+		require.NoError(t, readErr)
+		recorded := string(recordedBytes)
+		assert.Contains(t, recorded, "DISABLE=true")
+		assert.Contains(t, recorded, `"default_agent":"plan"`)
+		assert.Contains(t, recorded, "--agent plan")
 	}
 }

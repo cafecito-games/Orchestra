@@ -346,13 +346,17 @@ func evaluateMentionTargetReleasedConditions(state *store.State, threadID string
 		if supersededOrHandledSequences[message.Sequence] {
 			continue
 		}
-		parsedMentions := parsedMentionsForRoomMessage(message)
-		if len(parsedMentions.Handles) == 0 {
+		if len(message.ReleasedMentionHandles) == 0 {
 			continue
 		}
 
 		authorInstanceID := authorInstanceIDForRoomMessage(state, message)
-		releasedTargets := findReleasedOnlyMentionedHandlesInState(state, threadID, authorInstanceID, parsedMentions)
+		releasedTargets := findReleasedOnlyMentionedHandlesInState(
+			state,
+			threadID,
+			authorInstanceID,
+			protocol.ParsedRoomMentions{Handles: message.ReleasedMentionHandles},
+		)
 		if len(releasedTargets) == 0 {
 			continue
 		}
