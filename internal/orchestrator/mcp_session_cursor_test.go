@@ -681,9 +681,9 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	aliceCursorAlpha, err := protocol.EncodeEventCursor(threadAlpha.ID, aliceSessionOne.SourceKey(), 0)
+	aliceCursorAlpha, err := encodeThreadEventCursor(threadAlpha.ID, aliceSessionOne, aliceSessionOne.SourceKey(), 0)
 	require.NoError(t, err)
-	aliceCursorBeta, err := protocol.EncodeEventCursor(threadBeta.ID, aliceSessionOne.SourceKey(), 0)
+	aliceCursorBeta, err := encodeThreadEventCursor(threadBeta.ID, aliceSessionOne, aliceSessionOne.SourceKey(), 0)
 	require.NoError(t, err)
 
 	nowText := service.nowUTC()
@@ -1011,5 +1011,103 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		})
 		assertOperationErrorCodeValue(t, bobEventsErr, "invalid_request")
 		assert.Contains(t, bobEventsErr.Error(), "another caller")
+	})
+
+	t.Run("distinct grants sharing client ID cannot hijack cursor directly or via attachment overwrite and re-attach", func(t *testing.T) {
+		sharedScope := &protocol.AccessGrantScope{
+			ThreadIDs:    []string{threadAlpha.ID},
+			RoomChannels: []string{"main"},
+			Operations:   []string{protocol.AccessOpRead},
+		}
+		grantAShared := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      "shared",
+			SessionID:     "sess-shared-a-1",
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-shared-a",
+			Scope:         sharedScope,
+		}
+		grantBShared := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      "shared",
+			SessionID:     "sess-shared-b-1",
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-shared-b",
+			Scope:         sharedScope,
+		}
+		grantBNew := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      "b-new",
+			SessionID:     "sess-shared-b-2",
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-shared-b",
+			Scope:         sharedScope,
+		}
+		grantANew := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      "a-new",
+			SessionID:     "sess-shared-a-2",
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-shared-a",
+			Scope:         sharedScope,
+		}
+
+		// Grant A attaches with shared client ID and saves its cursor.
+		_, grantASharedCursor, attachAErr := service.AttachThread(grantAShared, AttachThreadInput{ThreadID: threadAlpha.ID})
+		require.NoError(t, attachAErr)
+		require.NotEmpty(t, grantASharedCursor)
+
+		// Grant B using the same shared client ID directly MUST be rejected.
+		_, directHijackWaitErr := service.WaitForActivity(t.Context(), grantBShared, WaitForActivityInput{
+			ThreadID:            threadAlpha.ID,
+			EventCursor:         grantASharedCursor,
+			TimeoutMilliseconds: 0,
+		})
+		assertOperationErrorCodeValue(t, directHijackWaitErr, "invalid_request")
+		assert.Contains(t, directHijackWaitErr.Error(), "another caller")
+
+		_, directHijackEventsErr := service.GetThreadEvents(grantBShared, GetThreadEventsInput{
+			ThreadID: threadAlpha.ID,
+			Cursor:   grantASharedCursor,
+		})
+		assertOperationErrorCodeValue(t, directHijackEventsErr, "invalid_request")
+		assert.Contains(t, directHijackEventsErr.Error(), "another caller")
+
+		// Grant B supersedes the shared client ID attachment, then re-attaches under b-new,
+		// and submits Grant A's saved cursor: MUST still be rejected.
+		_, _, attachBSharedErr := service.AttachThread(grantBShared, AttachThreadInput{ThreadID: threadAlpha.ID})
+		require.NoError(t, attachBSharedErr)
+		_, _, attachBNewErr := service.AttachThread(grantBNew, AttachThreadInput{ThreadID: threadAlpha.ID})
+		require.NoError(t, attachBNewErr)
+
+		_, reattachHijackWaitErr := service.WaitForActivity(t.Context(), grantBNew, WaitForActivityInput{
+			ThreadID:            threadAlpha.ID,
+			EventCursor:         grantASharedCursor,
+			TimeoutMilliseconds: 0,
+		})
+		assertOperationErrorCodeValue(t, reattachHijackWaitErr, "invalid_request")
+		assert.Contains(t, reattachHijackWaitErr.Error(), "another caller")
+
+		_, reattachHijackEventsErr := service.GetThreadEvents(grantBNew, GetThreadEventsInput{
+			ThreadID: threadAlpha.ID,
+			Cursor:   grantASharedCursor,
+		})
+		assertOperationErrorCodeValue(t, reattachHijackEventsErr, "invalid_request")
+		assert.Contains(t, reattachHijackEventsErr.Error(), "another caller")
+
+		// Grant A re-attaching under a fresh client ID CAN still resume its own saved cursor.
+		_, _, attachANewErr := service.AttachThread(grantANew, AttachThreadInput{ThreadID: threadAlpha.ID})
+		require.NoError(t, attachANewErr)
+		resumedGrantA, resumeGrantAErr := service.WaitForActivity(t.Context(), grantANew, WaitForActivityInput{
+			ThreadID:            threadAlpha.ID,
+			EventCursor:         grantASharedCursor,
+			TimeoutMilliseconds: 0,
+		})
+		require.NoError(t, resumeGrantAErr)
+		assert.NotEmpty(t, resumedGrantA.EventCursor)
 	})
 }

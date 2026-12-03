@@ -1149,6 +1149,27 @@ func TestEventCursorChecksumsAndOwnership(t *testing.T) {
 	assert.Equal(t, "thread-1", payload.ThreadID)
 	assert.Equal(t, "orchestrator-client:main", payload.ReaderKey)
 	assert.Equal(t, int64(42), payload.Sequence)
+	assert.Empty(t, payload.PrincipalKind)
+	assert.Empty(t, payload.PrincipalID)
+	assert.Empty(t, payload.GrantID)
+
+	scopedCursor, err := protocol.EncodeScopedEventCursor(
+		"thread-1",
+		"orchestrator-client:shared",
+		protocol.EventCursorAuthority{
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-alpha",
+		},
+		99,
+	)
+	require.NoError(t, err)
+	scopedPayload, err := protocol.DecodeEventCursorPayload(scopedCursor, "thread-1")
+	require.NoError(t, err)
+	assert.Equal(t, protocol.PrincipalKindTailscaleUser, scopedPayload.PrincipalKind)
+	assert.Equal(t, "alice@example.com", scopedPayload.PrincipalID)
+	assert.Equal(t, "grant-alpha", scopedPayload.GrantID)
+	assert.Equal(t, int64(99), scopedPayload.Sequence)
 
 	_, err = protocol.DecodeEventCursorPayload(cursor, "thread-2")
 	require.Error(t, err, "wrong thread must be rejected by payload decoder")

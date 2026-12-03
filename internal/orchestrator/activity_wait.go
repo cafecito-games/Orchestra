@@ -227,7 +227,7 @@ func (service *Service) WaitForActivity(
 
 				stream := state.EventStreams[threadID]
 				if eventBaselineSequence < stream.Floor {
-					nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, stream.Floor)
+					nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
 					if cursorErr != nil {
 						return cursorErr
 					}
@@ -291,7 +291,7 @@ func (service *Service) WaitForActivity(
 					lastScanned = stream.Head
 				}
 
-				nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, lastScanned)
+				nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -474,6 +474,34 @@ func eventCursorReaderKey(caller CallerIdentity, fallback string) string {
 	}
 }
 
+func eventCursorAuthority(caller CallerIdentity) protocol.EventCursorAuthority {
+	return protocol.EventCursorAuthority{
+		PrincipalKind: caller.PrincipalKind,
+		PrincipalID:   caller.PrincipalID,
+		GrantID:       caller.GrantID,
+	}
+}
+
+func encodeThreadEventCursor(threadID string, caller CallerIdentity, readerKey string, sequence int64) (string, error) {
+	return protocol.EncodeScopedEventCursor(threadID, readerKey, eventCursorAuthority(caller), sequence)
+}
+
+func payloadHasAuthority(payload protocol.EventCursorPayload) bool {
+	return payload.PrincipalKind != "" || payload.PrincipalID != "" || payload.GrantID != ""
+}
+
+func payloadAuthorityMatchesCaller(payload protocol.EventCursorPayload, caller CallerIdentity) bool {
+	return payload.PrincipalKind == caller.PrincipalKind &&
+		payload.PrincipalID == caller.PrincipalID &&
+		payload.GrantID == caller.GrantID
+}
+
+func isTailscalePrincipalKind(principalKind string) bool {
+	return principalKind == protocol.PrincipalKindTailscaleUser ||
+		principalKind == protocol.PrincipalKindTailscaleTag ||
+		principalKind == protocol.PrincipalKindTailscaleNode
+}
+
 func decodeThreadEventCursor(
 	state *store.State,
 	caller CallerIdentity,
@@ -485,10 +513,27 @@ func decodeThreadEventCursor(
 	if err != nil {
 		return 0, invalidRequest(err.Error())
 	}
+
+	if payloadHasAuthority(payload) {
+		if !payloadAuthorityMatchesCaller(payload, caller) {
+			return 0, invalidRequest("event cursor belongs to another caller")
+		}
+		if payload.ReaderKey == readerKey {
+			return payload.Sequence, nil
+		}
+		if canResumeCoordinatorEventCursor(state, caller, threadID, payload) {
+			return payload.Sequence, nil
+		}
+		return 0, invalidRequest("event cursor belongs to another caller")
+	}
+
+	if caller.GrantID != "" || isTailscalePrincipalKind(caller.PrincipalKind) {
+		return 0, invalidRequest("event cursor belongs to another caller")
+	}
 	if payload.ReaderKey == readerKey {
 		return payload.Sequence, nil
 	}
-	if canResumeCoordinatorEventCursor(state, caller, threadID, payload.ReaderKey) {
+	if canResumeCoordinatorEventCursor(state, caller, threadID, payload) {
 		return payload.Sequence, nil
 	}
 	return 0, invalidRequest("event cursor belongs to another caller")
@@ -498,12 +543,12 @@ func canResumeCoordinatorEventCursor(
 	state *store.State,
 	caller CallerIdentity,
 	threadID string,
-	cursorReaderKey string,
+	payload protocol.EventCursorPayload,
 ) bool {
 	if caller.Kind != "orchestrator-client" || caller.ClientID == "" {
 		return false
 	}
-	cursorClientID, isOrchestratorCursor := strings.CutPrefix(cursorReaderKey, "orchestrator-client:")
+	cursorClientID, isOrchestratorCursor := strings.CutPrefix(payload.ReaderKey, "orchestrator-client:")
 	if !isOrchestratorCursor || cursorClientID == "" {
 		return false
 	}
@@ -516,34 +561,26 @@ func canResumeCoordinatorEventCursor(
 		return false
 	}
 
-	var priorAttachment protocol.ThreadAttachment
-	foundPriorAttachment := false
-	for _, candidate := range state.Attachments {
-		if candidate.ThreadID != threadID || candidate.ClientID != cursorClientID {
-			continue
-		}
-		if !foundPriorAttachment ||
-			candidate.UpdatedAt > priorAttachment.UpdatedAt ||
-			(candidate.UpdatedAt == priorAttachment.UpdatedAt && candidate.ID > priorAttachment.ID) {
-			priorAttachment = candidate
-			foundPriorAttachment = true
-		}
-	}
-
-	if foundPriorAttachment {
-		if priorAttachment.GrantID != caller.GrantID {
+	if payloadHasAuthority(payload) {
+		if !payloadAuthorityMatchesCaller(payload, caller) {
 			return false
 		}
-		if priorAttachment.PrincipalKind != caller.PrincipalKind || priorAttachment.PrincipalID != caller.PrincipalID {
+		if caller.GrantID == "" && caller.Scope != nil {
 			return false
 		}
 		return true
 	}
 
-	if caller.GrantID != "" || caller.Scope != nil {
+	if caller.GrantID != "" || caller.Scope != nil || caller.PrincipalKind != "" || caller.PrincipalID != "" {
 		return false
 	}
-	return caller.PrincipalKind == "" ||
-		caller.PrincipalKind == protocol.PrincipalKindLocal ||
-		caller.PrincipalKind == protocol.PrincipalKindToken
+	for _, candidate := range state.Attachments {
+		if candidate.ThreadID != threadID || candidate.ClientID != cursorClientID {
+			continue
+		}
+		if candidate.GrantID != "" || candidate.PrincipalKind != "" || candidate.PrincipalID != "" {
+			return false
+		}
+	}
+	return true
 }

@@ -2670,7 +2670,7 @@ func (service *Service) WaitRoom(
 
 			stream := state.EventStreams[threadID]
 			if eventBaselineSequence < stream.Floor {
-				nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, stream.Floor)
+				nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -2702,7 +2702,7 @@ func (service *Service) WaitRoom(
 			if !hasMoreEvents && stream.Head > lastScanned {
 				lastScanned = stream.Head
 			}
-			nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, lastScanned)
+			nextCursor, cursorErr := encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 			if cursorErr != nil {
 				return cursorErr
 			}

@@ -721,24 +721,45 @@ type ProjectProfile struct {
 	Requirements    ExecutionRequirements  `json:"requirements"`
 }
 
+type EventCursorAuthority struct {
+	PrincipalKind string `json:"principalKind,omitempty"`
+	PrincipalID   string `json:"principalId,omitempty"`
+	GrantID       string `json:"grantId,omitempty"`
+}
+
 type EventCursorPayload struct {
-	Version   int    `json:"v"`
-	ThreadID  string `json:"threadId"`
-	ReaderKey string `json:"readerKey"`
-	Sequence  int64  `json:"sequence"`
+	Version       int    `json:"v"`
+	ThreadID      string `json:"threadId"`
+	ReaderKey     string `json:"readerKey"`
+	PrincipalKind string `json:"principalKind,omitempty"`
+	PrincipalID   string `json:"principalId,omitempty"`
+	GrantID       string `json:"grantId,omitempty"`
+	Sequence      int64  `json:"sequence"`
 }
 
 const cursorPrefix = "tev1."
 
 func EncodeEventCursor(threadID, readerKey string, sequence int64) (string, error) {
+	return EncodeScopedEventCursor(threadID, readerKey, EventCursorAuthority{}, sequence)
+}
+
+func EncodeScopedEventCursor(
+	threadID string,
+	readerKey string,
+	authority EventCursorAuthority,
+	sequence int64,
+) (string, error) {
 	if !IsIdentifier(threadID) || readerKey == "" || sequence < 0 {
 		return "", errors.New("cursor parameters are malformed")
 	}
 	payload := EventCursorPayload{
-		Version:   1,
-		ThreadID:  threadID,
-		ReaderKey: readerKey,
-		Sequence:  sequence,
+		Version:       1,
+		ThreadID:      threadID,
+		ReaderKey:     readerKey,
+		PrincipalKind: authority.PrincipalKind,
+		PrincipalID:   authority.PrincipalID,
+		GrantID:       authority.GrantID,
+		Sequence:      sequence,
 	}
 	encodedBytes, err := json.Marshal(payload)
 	if err != nil {
