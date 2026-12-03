@@ -581,6 +581,36 @@ func TestApprovalPolicy_ProjectProfilePersistsOnInstanceAndPathOnlyWorkspaceIsNo
 	assert.False(t, nullWritableTask.Requirements.Workspace.ExplicitReadOnly)
 	assert.False(t, nullWritableTask.Requirements.Workspace.IsExplicitlyReadOnly())
 
+	// Smuggled explicitReadOnly:true without explicit writable:false must be ignored on API ingress.
+	var smuggledSpawn SpawnInstanceInput
+	require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+		`{"threadId":%q,"idempotencyKey":"smuggled-spawn","requirements":{"workspace":{"path":%q,"explicitReadOnly":true}}}`,
+		thread.ID,
+		workspaceRoot,
+	), &smuggledSpawn))
+	require.NotNil(t, smuggledSpawn.Requirements)
+	require.NotNil(t, smuggledSpawn.Requirements.Workspace)
+	assert.False(t, smuggledSpawn.Requirements.Workspace.ExplicitReadOnly)
+	assert.False(t, smuggledSpawn.Requirements.Workspace.IsExplicitlyReadOnly())
+
+	var smuggledTask SubmittedTaskSpec
+	require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+		`{"title":"Smuggled","instructions":"Check","requirements":{"workspace":{"path":%q,"explicitReadOnly":true}}}`,
+		workspaceRoot,
+	), &smuggledTask))
+	require.NotNil(t, smuggledTask.Requirements.Workspace)
+	assert.False(t, smuggledTask.Requirements.Workspace.ExplicitReadOnly)
+	assert.False(t, smuggledTask.Requirements.Workspace.IsExplicitlyReadOnly())
+
+	var smuggledDelegate DelegateTaskInput
+	require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+		`{"idempotencyKey":"smuggled-delegate","title":"Smuggled","instructions":"Check","requirements":{"workspace":{"path":%q,"explicitReadOnly":true}}}`,
+		workspaceRoot,
+	), &smuggledDelegate))
+	require.NotNil(t, smuggledDelegate.Requirements.Workspace)
+	assert.False(t, smuggledDelegate.Requirements.Workspace.ExplicitReadOnly)
+	assert.False(t, smuggledDelegate.Requirements.Workspace.IsExplicitlyReadOnly())
+
 	// Spawning an instance with a path-only workspace (omitting writable) must remain non-read-only
 	// even after State.Clone() persistence round-trips.
 	var pathOnlySpawnInput SpawnInstanceInput

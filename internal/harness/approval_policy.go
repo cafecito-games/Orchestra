@@ -196,6 +196,8 @@ func rawInputValueIndicatesEscalation(value any) bool {
 				if isTruthyOrNonEmptyValue(entryValue) {
 					return true
 				}
+			case "cwd", "workdir", "workingdirectory", "path":
+				continue
 			}
 			if rawInputValueIndicatesEscalation(entryValue) {
 				return true

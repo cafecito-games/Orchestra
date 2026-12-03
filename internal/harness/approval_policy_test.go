@@ -284,6 +284,17 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectedOptionID:  "allow-once-1",
 		},
 		{
+			name:              "codex execute verification command in cwd named workspace-write does not falsely escalate",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "execute",
+			title:             "go test ./...",
+			rawInput:          json.RawMessage(`{"command":["go","test","./..."],"cwd":"/work/workspace-write"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: true,
+			expectedOptionID:  "allow-once-1",
+		},
+		{
 			name:              "claude execute command escalates even in read-only workspace",
 			harnessID:         protocol.HarnessClaudeCLI,
 			kind:              "execute",
