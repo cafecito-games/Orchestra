@@ -55,11 +55,9 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 	if readOnly {
 		configuration["default_agent"] = "plan"
 		for _, permissionKey := range []string{"permission", "permissions"} {
-			permission, err := permissionObjectAt(configuration, permissionKey)
-			if err != nil {
+			if err := clampOpenCodeReadOnlyPermissionField(configuration, permissionKey); err != nil {
 				return "", err
 			}
-			applyOpenCodeReadOnlyPermissions(permission)
 		}
 
 		for _, agentsKey := range []string{"agent", "agents"} {
@@ -76,11 +74,9 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 					return "", agentErr
 				}
 				for _, permissionKey := range []string{"permission", "permissions"} {
-					agentPermission, permissionErr := permissionObjectAt(agentConfiguration, permissionKey)
-					if permissionErr != nil {
+					if permissionErr := clampOpenCodeReadOnlyPermissionField(agentConfiguration, permissionKey); permissionErr != nil {
 						return "", permissionErr
 					}
-					applyOpenCodeReadOnlyPermissions(agentPermission)
 				}
 			}
 		}
@@ -93,30 +89,49 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 	return string(encoded), nil
 }
 
+var openCodeReadOnlyDeniedActions = []string{"edit", "write", "patch", "bash"}
+
 func applyOpenCodeReadOnlyPermissions(permission map[string]any) {
-	permission["edit"] = "deny"
-	permission["write"] = "deny"
-	permission["patch"] = "deny"
-	permission["bash"] = "deny"
+	for _, action := range openCodeReadOnlyDeniedActions {
+		permission[action] = "deny"
+	}
 }
 
-func permissionObjectAt(parent map[string]any, name string) (map[string]any, error) {
+func clampOpenCodeReadOnlyPermissionField(parent map[string]any, name string) error {
 	raw, present := parent[name]
 	if !present || raw == nil {
 		child := map[string]any{}
+		applyOpenCodeReadOnlyPermissions(child)
 		parent[name] = child
-		return child, nil
+		return nil
 	}
-	if action, isString := raw.(string); isString {
-		child := map[string]any{"*": action}
+	switch typed := raw.(type) {
+	case string:
+		child := map[string]any{"*": typed}
+		applyOpenCodeReadOnlyPermissions(child)
 		parent[name] = child
-		return child, nil
+		return nil
+	case map[string]any:
+		if typed == nil {
+			typed = map[string]any{}
+			parent[name] = typed
+		}
+		applyOpenCodeReadOnlyPermissions(typed)
+		return nil
+	case []any:
+		rules := append(make([]any, 0, len(typed)+len(openCodeReadOnlyDeniedActions)), typed...)
+		for _, action := range openCodeReadOnlyDeniedActions {
+			rules = append(rules, map[string]any{
+				"action":   action,
+				"resource": "*",
+				"effect":   "deny",
+			})
+		}
+		parent[name] = rules
+		return nil
+	default:
+		return errors.New("OpenCode OPENCODE_CONFIG_CONTENT " + name + " must be an object, array, or permission string")
 	}
-	child, valid := raw.(map[string]any)
-	if !valid || child == nil {
-		return nil, errors.New("OpenCode OPENCODE_CONFIG_CONTENT " + name + " must be an object or permission string")
-	}
-	return child, nil
 }
 
 func objectAt(parent map[string]any, name string) (map[string]any, error) {

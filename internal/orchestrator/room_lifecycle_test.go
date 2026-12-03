@@ -4489,3 +4489,207 @@ func TestLegacyWakeFallback_IgnoresQuotedRoomHeadersInInstructions(t *testing.T)
 		return nil
 	}))
 }
+
+func TestBusyRunCompletion_CancelsMainWakeReadViaReadRoomWithoutReply(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Main mention read cancels queued wake"})
+	require.NoError(t, err)
+
+	submitted, err := service.SubmitTasks(coordinatorCaller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "sub-read-cancels-wake",
+		Tasks: []SubmittedTaskSpec{{
+			ClientTaskID: "author-work",
+			Title:        "Author work",
+			Instructions: "Work",
+		}},
+	})
+	require.NoError(t, err)
+	taskID := submitted.ClientTaskMap["author-work"]
+
+	nowText := service.nowUTC()
+	authorName := "author"
+	peerName := "peer"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Instances["inst-author"] = protocol.AgentInstance{
+			ID: "inst-author", ThreadID: thread.ID, Handle: authorName,
+			Purpose: &protocol.InstancePurpose{Name: &authorName},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances["inst-peer"] = protocol.AgentInstance{
+			ID: "inst-peer", ThreadID: thread.ID, Handle: peerName,
+			Purpose: &protocol.InstancePurpose{Name: &peerName},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		attempt := 1
+		task := state.Tasks[taskID]
+		task.Status = "running"
+		task.AttemptCount = 1
+		task.PlacementInstanceID = "inst-author"
+		task.Assignment = &protocol.TaskAssignment{
+			RunID: "run-author-1", InstanceID: "inst-author", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+		}
+		state.Tasks[taskID] = task
+		state.Runs["run-author-1"] = protocol.Run{
+			ID: "run-author-1", ThreadID: thread.ID, InstanceID: "inst-author", NodeID: "node-1",
+			Status: "running", TaskID: &taskID, Attempt: &attempt, CreatedAt: nowText,
+		}
+		state.Runs["run-peer-1"] = protocol.Run{
+			ID: "run-peer-1", ThreadID: thread.ID, InstanceID: "inst-peer", NodeID: "node-1",
+			Status: "running", CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	peerCaller := CallerIdentity{Kind: "run", RunID: "run-peer-1", ThreadID: thread.ID, InstanceID: "inst-peer"}
+	authorCaller := CallerIdentity{Kind: "run", RunID: "run-author-1", TaskID: taskID, ThreadID: thread.ID, InstanceID: "inst-author"}
+
+	// 1. Sibling mentions busy @author on subscribed main channel (#1).
+	mention, err := service.PostRoomMessage(peerCaller, PostRoomMessageInput{
+		IdempotencyKey: "main-mention-1",
+		Channel:        "main",
+		Kind:           "guidance",
+		Body:           "@author please also include unit test for edge case X",
+	})
+	require.NoError(t, err)
+	require.Len(t, mention.WakeTaskIDs, 1)
+	wakeTaskID := mention.WakeTaskIDs[0]
+
+	// 2. Busy @author calls ReadRoom (receiving #1 in result.Messages) and completes WITHOUT posting a reply.
+	readResult, err := service.ReadRoom(authorCaller, ReadRoomInput{})
+	require.NoError(t, err)
+	require.Len(t, readResult.Messages, 1)
+	assert.Equal(t, int64(1), readResult.Messages[0].Sequence)
+
+	output := "included edge case X unit test and finished"
+	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+		Type: "run.completed", RunID: "run-author-1", Output: &output,
+	})
+
+	// Queued wake for #1 MUST be cancelled because #1 was actually delivered to run-author-1 via read_room.
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		assert.Equal(t, []int64{1}, state.Runs["run-author-1"].DeliveredRoomSequences)
+		assert.Equal(t, "cancelled", state.Tasks[wakeTaskID].Status)
+		return nil
+	}))
+}
+
+func TestLegacyCoalescedWake_PreservesPreUpgradeEmbeddedMessagesWhenCoalescing(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Legacy coalesced wake preserves pre-upgrade body"})
+	require.NoError(t, err)
+
+	nowText := service.nowUTC()
+	authorName := "author"
+	legacyWakeID := "task-legacy-coalesced-11"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Instances["inst-author"] = protocol.AgentInstance{
+			ID: "inst-author", ThreadID: thread.ID, Handle: authorName,
+			Purpose: &protocol.InstancePurpose{Name: &authorName},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Tasks["task-running"] = protocol.Task{
+			ID: "task-running", ThreadID: thread.ID, Title: "Busy", Instructions: "Busy",
+			Status: "running", AttemptCount: 1, PlacementInstanceID: "inst-author", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.RoomHeads[thread.ID] = protocol.ThreadRoomHead{ThreadID: thread.ID, HeadSequence: 12, CreatedAt: nowText, UpdatedAt: nowText}
+		roomMessages := make([]protocol.RoomMessage, 0, 12)
+		for sequence := int64(1); sequence <= 10; sequence++ {
+			roomMessages = append(roomMessages, protocol.RoomMessage{
+				Sequence: sequence, ID: fmt.Sprintf("rm-%d", sequence), ThreadID: thread.ID, CreatedAt: nowText,
+				Author: protocol.RoomAuthor{Kind: "orchestrator"}, Kind: "finding", Channel: "main",
+				Body: fmt.Sprintf("Earlier message #%d", sequence),
+			})
+		}
+		roomMessages = append(roomMessages,
+			protocol.RoomMessage{
+				Sequence: 11, ID: "rm-11", ThreadID: thread.ID, CreatedAt: nowText,
+				Author: protocol.RoomAuthor{Kind: "orchestrator"}, Kind: "question", Channel: "main",
+				Body: "@author first legacy message #11",
+			},
+			protocol.RoomMessage{
+				Sequence: 12, ID: "rm-12", ThreadID: thread.ID, CreatedAt: nowText,
+				Author: protocol.RoomAuthor{Kind: "orchestrator"}, Kind: "question", Channel: "reviews",
+				Body: "@author pre-upgrade coalesced reviews message #12",
+			},
+		)
+		state.RoomMessages[thread.ID] = roomMessages
+		// Pre-upgrade queued wake whose Instructions already contain BOTH #11 and #12 on reviews.
+		state.Tasks[legacyWakeID] = protocol.Task{
+			ID: legacyWakeID, ThreadID: thread.ID,
+			Origin: protocol.TaskOrigin{
+				Kind:         "room-wake",
+				SubmissionID: "room-seq-11",
+			},
+			Title: "Room messages through #12",
+			Instructions: "You were woken on room #11.\n\n--- Room #11 ---\nChannel: main\n\n@author first legacy message #11\n\n" +
+				"--- Room #12 ---\nChannel: reviews\n\n@author pre-upgrade coalesced reviews message #12\n",
+			Status:              "ready",
+			AttemptCount:        0,
+			MaxAttempts:         3,
+			PlacementInstanceID: "inst-author",
+			PreferredInstanceID: "inst-author",
+			CreatedAt:           nowText,
+			UpdatedAt:           nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// Coalesce #13 and then #14 on main -> Instructions MUST preserve #12 and reviews across both coalesces!
+	postThirteen, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "mention-13",
+		Channel:        "main",
+		Kind:           "finding",
+		Body:           "@author new message #13",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{legacyWakeID}, postThirteen.WakeTaskIDs)
+
+	postFourteen, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "mention-14",
+		Channel:        "main",
+		Kind:           "finding",
+		Body:           "@author second new message #14",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{legacyWakeID}, postFourteen.WakeTaskIDs)
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		wakeTask := state.Tasks[legacyWakeID]
+		assert.Contains(t, wakeTask.Instructions, "--- Room #12 ---")
+		assert.Contains(t, wakeTask.Instructions, "Channel: reviews")
+		assert.Contains(t, wakeTask.Instructions, "pre-upgrade coalesced reviews message #12")
+		assert.Contains(t, wakeTask.Instructions, "--- Room #13 ---")
+		assert.Contains(t, wakeTask.Instructions, "--- Room #14 ---")
+		return nil
+	}))
+}

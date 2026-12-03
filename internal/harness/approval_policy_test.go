@@ -304,6 +304,50 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 		assert.Equal(t, "deny", pluralPlanPermissions["patch"])
 		assert.Equal(t, "deny", pluralPlanPermissions["bash"])
 
+		for _, arrayCase := range []struct {
+			name      string
+			input     string
+			extractFn func(map[string]any) []any
+		}{
+			{
+				name:  "top-level permissions array",
+				input: `{"permissions":[{"action":"read","resource":"*","effect":"allow"}]}`,
+				extractFn: func(decoded map[string]any) []any {
+					rules, ok := decoded["permissions"].([]any)
+					require.True(t, ok)
+					return rules
+				},
+			},
+			{
+				name:  "agent permissions array",
+				input: `{"agents":{"plan":{"permissions":[{"action":"edit","resource":"*","effect":"allow"}]}}}`,
+				extractFn: func(decoded map[string]any) []any {
+					agents, ok := decoded["agents"].(map[string]any)
+					require.True(t, ok)
+					plan, ok := agents["plan"].(map[string]any)
+					require.True(t, ok)
+					rules, ok := plan["permissions"].([]any)
+					require.True(t, ok)
+					return rules
+				},
+			},
+		} {
+			arrayConfigJSON, arrayErr := opencodeRuntimeConfiguration(arrayCase.input, mcpserver.Configuration{}, true)
+			require.NoError(t, arrayErr, arrayCase.name)
+			var decodedArray map[string]any
+			require.NoError(t, json.Unmarshal([]byte(arrayConfigJSON), &decodedArray))
+			rules := arrayCase.extractFn(decodedArray)
+			require.Len(t, rules, 5, arrayCase.name)
+			trailing := rules[1:]
+			for index, expectedAction := range []string{"edit", "write", "patch", "bash"} {
+				rule, ruleOK := trailing[index].(map[string]any)
+				require.True(t, ruleOK)
+				assert.Equal(t, expectedAction, rule["action"])
+				assert.Equal(t, "*", rule["resource"])
+				assert.Equal(t, "deny", rule["effect"])
+			}
+		}
+
 		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{
 				HarnessID:         protocol.HarnessAntigravityCLI,

@@ -274,9 +274,18 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		return ReadRoomResult{}, err
 	}
 
-	if shouldAdvanceTask || shouldAdvanceInstance || shouldAdvanceAttachment {
+	shouldRecordDelivered := caller.Kind == "run" && caller.RunID != "" && len(result.Messages) > 0
+	if shouldAdvanceTask || shouldAdvanceInstance || shouldAdvanceAttachment || shouldRecordDelivered {
 		_, mutateErr := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 			nowText := service.nowUTC()
+			if shouldRecordDelivered {
+				if runRecord, runExists := state.Runs[caller.RunID]; runExists && runRecord.ThreadID == threadID {
+					for _, delivered := range result.Messages {
+						runRecord.DeliveredRoomSequences = appendUniqueSortedRoomSequence(runRecord.DeliveredRoomSequences, delivered.Sequence)
+					}
+					state.Runs[runRecord.ID] = runRecord
+				}
+			}
 			if shouldAdvanceTask && caller.TaskID != "" {
 				if task, taskExists := state.Tasks[caller.TaskID]; taskExists && task.ThreadID == threadID {
 					if targetTaskSequence > task.LastReadRoomSequence {
@@ -1732,6 +1741,7 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	if !exists {
 		return
 	}
+	isStructuredWake := len(task.Origin.RoomSequences) > 0 && strings.Contains(task.Instructions, "Triggering room messages:\n")
 	channel := protocol.EffectiveRoomChannel(message.Channel)
 	authorLabel := formatRoomAuthorLabel(message.Author)
 	embeddedSequences := appendUniqueSortedRoomSequence(roomWakeEmbeddedSequences(task), message.Sequence)
@@ -1754,7 +1764,7 @@ func appendMessageToQueuedRoomWakeTaskInState(
 		}
 	}
 	resolvedMessages := lookupRoomMessagesBySequencesInState(state, task.ThreadID, embeddedSequences)
-	if len(resolvedMessages) == len(embeddedSequences) {
+	if isStructuredWake && len(resolvedMessages) == len(embeddedSequences) {
 		task.Instructions = renderRoomWakeInstructionsInState(
 			state,
 			instance,
@@ -1764,12 +1774,14 @@ func appendMessageToQueuedRoomWakeTaskInState(
 			maxSequence,
 		)
 	} else {
-		combined := task.Instructions + "\n" + formatRoomWakeMessageBlock(message)
+		var headerBuilder strings.Builder
+		fmt.Fprintf(&headerBuilder, "Additional coalesced room message: #%d (%s/%s from %s)\n", message.Sequence, channel, message.Kind, authorLabel)
 		if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) {
 			channelHintMarker := fmt.Sprintf("`channel: %q`", channel)
-			if !strings.Contains(combined, channelHintMarker) {
-				combined += fmt.Sprintf(
-					"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
+			if !strings.Contains(task.Instructions, channelHintMarker) {
+				fmt.Fprintf(
+					&headerBuilder,
+					"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
 					task.LastReadRoomSequence,
 					channel,
 					message.Sequence,
@@ -1777,6 +1789,8 @@ func appendMessageToQueuedRoomWakeTaskInState(
 				)
 			}
 		}
+		headerBuilder.WriteByte('\n')
+		combined := headerBuilder.String() + task.Instructions + "\n" + formatRoomWakeMessageBlock(message)
 		task.Instructions = protocol.TruncateUTF8Head(combined, protocol.PromptMaximumBytes)
 	}
 
@@ -2151,13 +2165,20 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 	if completedRunID == "" {
 		return
 	}
-	repliedSequences := map[int64]bool{}
+	handledSequences := map[int64]bool{}
 	for _, entry := range state.RoomMessages[threadID] {
 		if entry.Author.RunID == completedRunID && entry.ReplyToSequence != nil && *entry.ReplyToSequence > 0 {
-			repliedSequences[*entry.ReplyToSequence] = true
+			handledSequences[*entry.ReplyToSequence] = true
 		}
 	}
-	if len(repliedSequences) == 0 {
+	if completedRun, exists := state.Runs[completedRunID]; exists {
+		for _, deliveredSequence := range completedRun.DeliveredRoomSequences {
+			if deliveredSequence > 0 {
+				handledSequences[deliveredSequence] = true
+			}
+		}
+	}
+	if len(handledSequences) == 0 {
 		return
 	}
 	for taskID, task := range state.Tasks {
@@ -2172,16 +2193,16 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 		if len(embeddedSequences) == 0 {
 			continue
 		}
-		allReplied := true
+		allHandled := true
 		for _, sequence := range embeddedSequences {
-			if !repliedSequences[sequence] {
-				allReplied = false
+			if !handledSequences[sequence] {
+				allHandled = false
 				break
 			}
 		}
-		if allReplied {
+		if allHandled {
 			task.Status = "cancelled"
-			task.Summary = fmt.Sprintf("directly replied to room #%d during prior run", embeddedSequences[len(embeddedSequences)-1])
+			task.Summary = fmt.Sprintf("room #%d already read or replied to during prior run", embeddedSequences[len(embeddedSequences)-1])
 			task.UpdatedAt = nowText
 			task.FinishedAt = nowText
 			state.Tasks[taskID] = task
