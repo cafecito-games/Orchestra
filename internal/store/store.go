@@ -586,6 +586,9 @@ func (store *Store) EnsureCursorSigningKey(candidateHex string) (string, error) 
 
 	store.mutex.Lock()
 	defer store.mutex.Unlock()
+	if store.database == nil {
+		return "", ErrStoreClosed
+	}
 
 	operationContext := context.Background()
 	transaction, err := store.database.BeginTx(operationContext, nil)

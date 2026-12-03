@@ -773,3 +773,13 @@ func TestEnsureCursorSigningKey_ConcurrentOpenDoesNotOverwrite(t *testing.T) {
 	}))
 	assert.Equal(t, firstCandidate, loadedKey)
 }
+
+func TestEnsureCursorSigningKey_ClosedStoreReturnsErrStoreClosed(t *testing.T) {
+	openedStore, err := Open(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, openedStore.Close())
+
+	key, err := openedStore.EnsureCursorSigningKey("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+	require.ErrorIs(t, err, ErrStoreClosed)
+	assert.Empty(t, key)
+}
