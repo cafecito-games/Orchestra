@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -226,9 +227,9 @@ func NewService(options ServiceOptions) (*Service, error) {
 		}
 	}
 
-	cursorSigningKey := make([]byte, 32)
-	if _, err := rand.Read(cursorSigningKey); err != nil {
-		return nil, fmt.Errorf("generate cursor signing key: %w", err)
+	cursorSigningKey, keyErr := loadOrCreateCursorSigningKey(options.Store)
+	if keyErr != nil {
+		return nil, keyErr
 	}
 
 	service := &Service{
@@ -310,6 +311,39 @@ func NewService(options ServiceOptions) (*Service, error) {
 	})
 
 	return service, nil
+}
+
+func loadOrCreateCursorSigningKey(openedStore *store.Store) ([]byte, error) {
+	var persistedHex string
+	if err := openedStore.Read(func(state *store.State) error {
+		persistedHex = strings.TrimSpace(state.CursorSigningKey)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("read cursor signing key: %w", err)
+	}
+	if decoded, err := hex.DecodeString(persistedHex); err == nil && len(decoded) == 32 {
+		return decoded, nil
+	}
+
+	var resolvedKey []byte
+	if _, err := openedStore.Mutate(func(state *store.State, _ *store.Mutation) error {
+		if existingHex := strings.TrimSpace(state.CursorSigningKey); existingHex != "" {
+			if decoded, decodeErr := hex.DecodeString(existingHex); decodeErr == nil && len(decoded) == 32 {
+				resolvedKey = decoded
+				return nil
+			}
+		}
+		generated := make([]byte, 32)
+		if _, randErr := rand.Read(generated); randErr != nil {
+			return fmt.Errorf("generate cursor signing key: %w", randErr)
+		}
+		state.CursorSigningKey = hex.EncodeToString(generated)
+		resolvedKey = generated
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("persist cursor signing key: %w", err)
+	}
+	return resolvedKey, nil
 }
 
 func (service *Service) Close() {

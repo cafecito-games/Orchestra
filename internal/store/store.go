@@ -62,6 +62,8 @@ const (
 	collectionMailReceipts        = "mail_receipts"
 	collectionAccessGrants        = "access_grants"
 	collectionSchedules           = "schedules"
+	collectionInternalSecrets     = "internal_secrets"
+	recordCursorSigningKey        = "cursor_signing_key"
 )
 
 type Mutation struct {
@@ -868,6 +870,15 @@ func serializeCollections(state *State) (map[string]map[string]string, error) {
 	if result[collectionSchedules], err = serializeMap(state.Schedules); err != nil {
 		return nil, err
 	}
+	if state.CursorSigningKey != "" {
+		encodedKey, encodeErr := json.Marshal(state.CursorSigningKey)
+		if encodeErr != nil {
+			return nil, encodeErr
+		}
+		result[collectionInternalSecrets] = map[string]string{
+			recordCursorSigningKey: string(encodedKey),
+		}
+	}
 	return result, nil
 }
 
@@ -948,6 +959,15 @@ func decodeRecordIntoState(state *State, collection, recordID string, data []byt
 		return decodeInto(state.AccessGrants, recordID, data)
 	case collectionSchedules:
 		return decodeInto(state.Schedules, recordID, data)
+	case collectionInternalSecrets:
+		if recordID == recordCursorSigningKey {
+			var decodedKey string
+			if err := json.Unmarshal(data, &decodedKey); err != nil {
+				return err
+			}
+			state.CursorSigningKey = decodedKey
+		}
+		return nil
 	default:
 		return nil
 	}

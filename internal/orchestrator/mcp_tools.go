@@ -791,12 +791,9 @@ func wrapMCPHTTPHandler(
 			writeSessionExpired(writer, sessionID)
 			return
 		}
-		if !wrapped.wroteHeader && request.Method == http.MethodPost {
-			live := liveSessionSet()
-			if _, active := live[sessionID]; !active {
-				writeSessionExpired(writer, sessionID)
-				return
-			}
+		if !wrapped.wroteHeader && request.Method == http.MethodPost && request.Context().Err() == nil {
+			writeSessionExpired(writer, sessionID)
+			return
 		}
 		if request.Method == http.MethodDelete && wrapped.statusCode >= 200 && wrapped.statusCode < 300 {
 			bindingsMutex.Lock()

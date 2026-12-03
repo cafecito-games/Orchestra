@@ -1739,59 +1739,190 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 }
 
 func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T) {
-	liveSessions := map[string]struct{}{
-		"sess-raced": {},
-	}
-	var liveMutex sync.Mutex
-
-	stubHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Header.Get("Mcp-Session-Id") == "" {
-			writer.Header().Set("Mcp-Session-Id", "sess-raced")
-			writer.Header().Set("Content-Type", "application/json")
-			writer.WriteHeader(http.StatusOK)
-			_, _ = writer.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
-			return
-		}
-		// Simulate go-sdk servePOST racing session.Close(): sets response headers,
-		// session disappears from live set, and handler returns without writing body or status.
-		writer.Header().Set("Cache-Control", "no-cache, no-transform")
-		writer.Header().Set("Content-Type", "application/json")
-		liveMutex.Lock()
-		delete(liveSessions, "sess-raced")
-		liveMutex.Unlock()
-	})
-
-	wrappedHandler, clearBindings := wrapMCPHTTPHandler(stubHandler, func() map[string]struct{} {
-		liveMutex.Lock()
-		defer liveMutex.Unlock()
-		snapshot := make(map[string]struct{}, len(liveSessions))
-		for sessionID := range liveSessions {
-			snapshot[sessionID] = struct{}{}
-		}
-		return snapshot
-	})
-	defer clearBindings()
-
-	auth := AuthContext{
-		PrincipalKind: protocol.PrincipalKindLocal,
-		PrincipalID:   "local",
-		FullAuthority: true,
+	testCases := []struct {
+		name               string
+		removeFromLivePool bool
+	}{
+		{
+			name:               "session already removed from live set",
+			removeFromLivePool: true,
+		},
+		{
+			name:               "session still transiently in live set while c.done closed",
+			removeFromLivePool: false,
+		},
 	}
 
-	initRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
-	initRecorder := httptest.NewRecorder()
-	wrappedHandler.ServeHTTP(initRecorder, initRequest)
-	require.Equal(t, http.StatusOK, initRecorder.Code)
-	require.Equal(t, "sess-raced", initRecorder.Header().Get("Mcp-Session-Id"))
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			liveSessions := map[string]struct{}{
+				"sess-raced": {},
+			}
+			var liveMutex sync.Mutex
 
-	racedRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
-	racedRequest.Header.Set("Mcp-Session-Id", "sess-raced")
-	racedRecorder := httptest.NewRecorder()
-	wrappedHandler.ServeHTTP(racedRecorder, racedRequest)
+			stubHandler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if request.Header.Get("Mcp-Session-Id") == "" {
+					writer.Header().Set("Mcp-Session-Id", "sess-raced")
+					writer.Header().Set("Content-Type", "application/json")
+					writer.WriteHeader(http.StatusOK)
+					_, _ = writer.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+					return
+				}
+				// Simulate go-sdk servePOST racing session.Close(): sets response headers
+				// and returns without writing body or status.
+				writer.Header().Set("Cache-Control", "no-cache, no-transform")
+				writer.Header().Set("Content-Type", "application/json")
+				if testCase.removeFromLivePool {
+					liveMutex.Lock()
+					delete(liveSessions, "sess-raced")
+					liveMutex.Unlock()
+				}
+			})
 
-	require.Equal(t, http.StatusNotFound, racedRecorder.Code, racedRecorder.Body.String())
-	assert.Contains(t, racedRecorder.Header().Get("Content-Type"), "application/json")
-	var errorEnvelope testMCPErrorEnvelope
-	require.NoError(t, json.Unmarshal(racedRecorder.Body.Bytes(), &errorEnvelope))
-	assert.Equal(t, "session_expired", errorEnvelope.Error.Code)
+			wrappedHandler, clearBindings := wrapMCPHTTPHandler(stubHandler, func() map[string]struct{} {
+				liveMutex.Lock()
+				defer liveMutex.Unlock()
+				snapshot := make(map[string]struct{}, len(liveSessions))
+				for sessionID := range liveSessions {
+					snapshot[sessionID] = struct{}{}
+				}
+				return snapshot
+			})
+			defer clearBindings()
+
+			auth := AuthContext{
+				PrincipalKind: protocol.PrincipalKindLocal,
+				PrincipalID:   "local",
+				FullAuthority: true,
+			}
+
+			initRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+			initRecorder := httptest.NewRecorder()
+			wrappedHandler.ServeHTTP(initRecorder, initRequest)
+			require.Equal(t, http.StatusOK, initRecorder.Code)
+			require.Equal(t, "sess-raced", initRecorder.Header().Get("Mcp-Session-Id"))
+
+			racedRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
+			racedRequest.Header.Set("Mcp-Session-Id", "sess-raced")
+			racedRecorder := httptest.NewRecorder()
+			wrappedHandler.ServeHTTP(racedRecorder, racedRequest)
+
+			require.Equal(t, http.StatusNotFound, racedRecorder.Code, racedRecorder.Body.String())
+			assert.Contains(t, racedRecorder.Header().Get("Content-Type"), "application/json")
+			var errorEnvelope testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(racedRecorder.Body.Bytes(), &errorEnvelope))
+			assert.Equal(t, "session_expired", errorEnvelope.Error.Code)
+		})
+	}
+}
+
+func TestEventCursorPersistsAcrossServiceRestart(t *testing.T) {
+	dataDirectory := t.TempDir()
+
+	storeOne, err := store.Open(dataDirectory)
+	require.NoError(t, err)
+
+	serviceOne, err := NewService(ServiceOptions{
+		Store: storeOne,
+		Token: "restart-cursor-secret",
+	})
+	require.NoError(t, err)
+
+	coordinatorSessionOne := CallerIdentity{
+		Kind:          "orchestrator-client",
+		ClientID:      "sess-before-restart",
+		SessionID:     "sess-before-restart",
+		PrincipalKind: protocol.PrincipalKindToken,
+		PrincipalID:   "master-token",
+	}
+	operatorCaller := CallerIdentity{
+		Kind:          "operator",
+		OperatorID:    "cli",
+		PrincipalKind: protocol.PrincipalKindToken,
+		PrincipalID:   "master-token",
+	}
+
+	thread, _, err := serviceOne.CreateThread(coordinatorSessionOne, CreateThreadInput{
+		Title:  "Persistent Cursor Thread",
+		Attach: true,
+	})
+	require.NoError(t, err)
+
+	_, err = serviceOne.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "before-restart-1",
+		Kind:           "finding",
+		Body:           "Message before restart",
+	})
+	require.NoError(t, err)
+
+	initialActivity, err := serviceOne.WaitForActivity(t.Context(), coordinatorSessionOne, WaitForActivityInput{
+		ThreadID:            thread.ID,
+		TimeoutMilliseconds: 0,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, initialActivity.EventCursor)
+
+	initialRoomWait, err := serviceOne.WaitRoom(t.Context(), operatorCaller, WaitRoomInput{
+		ThreadID:            thread.ID,
+		TimeoutMilliseconds: 0,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, initialRoomWait.EventCursor)
+
+	// Shut down service and store completely to simulate a master restart.
+	serviceOne.Close()
+	require.NoError(t, storeOne.Close())
+
+	storeTwo, err := store.Open(dataDirectory)
+	require.NoError(t, err)
+	defer storeTwo.Close()
+
+	serviceTwo, err := NewService(ServiceOptions{
+		Store: storeTwo,
+		Token: "restart-cursor-secret",
+	})
+	require.NoError(t, err)
+	defer serviceTwo.Close()
+
+	postAfterRestart, err := serviceTwo.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "after-restart-2",
+		Kind:           "decision",
+		Body:           "Message after restart",
+	})
+	require.NoError(t, err)
+
+	// Coordinator re-attaches on a new session after restart and resumes from its pre-restart cursor.
+	coordinatorSessionTwo := CallerIdentity{
+		Kind:          "orchestrator-client",
+		ClientID:      "sess-after-restart",
+		SessionID:     "sess-after-restart",
+		PrincipalKind: protocol.PrincipalKindToken,
+		PrincipalID:   "master-token",
+	}
+	_, _, err = serviceTwo.AttachThread(coordinatorSessionTwo, AttachThreadInput{ThreadID: thread.ID})
+	require.NoError(t, err)
+
+	resumedActivity, err := serviceTwo.WaitForActivity(t.Context(), coordinatorSessionTwo, WaitForActivityInput{
+		ThreadID:            thread.ID,
+		EventCursor:         initialActivity.EventCursor,
+		EventTypes:          []string{"room.message_posted"},
+		TimeoutMilliseconds: 0,
+	})
+	require.NoError(t, err)
+	require.Len(t, resumedActivity.Events, 1)
+	assert.Equal(t, postAfterRestart.Message.ID, resumedActivity.Events[0].MessageID)
+
+	// CLI operator resumes WaitRoom from its pre-restart cursor as well.
+	afterOne := int64(1)
+	resumedRoomWait, err := serviceTwo.WaitRoom(t.Context(), operatorCaller, WaitRoomInput{
+		ThreadID:            thread.ID,
+		AfterSequence:       &afterOne,
+		EventCursor:         initialRoomWait.EventCursor,
+		TimeoutMilliseconds: 0,
+	})
+	require.NoError(t, err)
+	require.Len(t, resumedRoomWait.Messages, 1)
+	assert.Equal(t, postAfterRestart.Message.ID, resumedRoomWait.Messages[0].ID)
 }

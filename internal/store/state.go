@@ -59,6 +59,7 @@ type State struct {
 	Schedules           map[string]protocol.ScheduledMessage
 	EventStreams        map[string]protocol.ThreadEventStream
 	ThreadEvents        map[string][]protocol.TaskEventEntry
+	CursorSigningKey    string
 }
 
 func NewState() *State {
