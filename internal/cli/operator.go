@@ -50,8 +50,8 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 	tokenFromEnvironment := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TOKEN")
 	defaultToken := tokenFromEnvironment
 	defaultTLSCACert := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_CA")
-	defaultTLSInsecure := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_INSECURE") == "1" ||
-		strings.EqualFold(firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_INSECURE"), "true")
+	tlsInsecureFromEnvironment := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_TLS_INSECURE")
+	defaultTLSInsecure := tlsInsecureFromEnvironment == "1" || strings.EqualFold(tlsInsecureFromEnvironment, "true")
 
 	configFile := flagSet.String("config", "", "Path to Orchestra TOML config file (default ~/.orchestra/config.toml)")
 	profile := flagSet.String("profile", "", "Configuration profile name in config.toml (default \"default\")")
@@ -70,7 +70,7 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 		profileApplied:          &applied,
 		endpointFromEnvironment: endpointFromEnvironment,
 		tokenFromEnvironment:    tokenFromEnvironment,
-		tlsExplicitEnvironment:  defaultTLSCACert != "" || defaultTLSInsecure,
+		tlsExplicitEnvironment:  defaultTLSCACert != "" || tlsInsecureFromEnvironment != "",
 		configFile:              configFile,
 		profile:                 profile,
 		connectionFile:          connectionFile,

@@ -75,6 +75,7 @@ type Client struct {
 	loggerMutex        sync.RWMutex
 	logger             func(string)
 	onAdmitted         func(endpoint string, token string)
+	onDisconnected     func()
 	now                func() time.Time
 
 	mcpServer *mcpserver.Server
@@ -173,12 +174,27 @@ func (client *Client) SetOnAdmitted(callback func(endpoint string, token string)
 	client.loggerMutex.Unlock()
 }
 
+func (client *Client) SetOnDisconnected(callback func()) {
+	client.loggerMutex.Lock()
+	client.onDisconnected = callback
+	client.loggerMutex.Unlock()
+}
+
 func (client *Client) notifyAdmitted() {
 	client.loggerMutex.RLock()
 	callback := client.onAdmitted
 	client.loggerMutex.RUnlock()
 	if callback != nil {
 		callback(client.endpoint, client.token)
+	}
+}
+
+func (client *Client) notifyDisconnected() {
+	client.loggerMutex.RLock()
+	callback := client.onDisconnected
+	client.loggerMutex.RUnlock()
+	if callback != nil {
+		callback()
 	}
 }
 
@@ -292,7 +308,7 @@ func (client *Client) runConnection(operationContext context.Context) (bool, err
 	connectionContext, cancelConnection := context.WithCancel(operationContext)
 	defer func() {
 		cancelConnection()
-		client.admitted.Store(false)
+		wasAdmitted := client.admitted.Swap(false)
 		client.writeMutex.Lock()
 		if client.connection == connection {
 			client.connection = nil
@@ -300,6 +316,9 @@ func (client *Client) runConnection(operationContext context.Context) (bool, err
 		client.writeMutex.Unlock()
 		client.failPendingRPC()
 		_ = connection.Close(websocket.StatusNormalClosure, "closing")
+		if wasAdmitted {
+			client.notifyDisconnected()
+		}
 	}()
 
 	registrationNode := client.snapshotNode()

@@ -279,6 +279,8 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 		{name: "https and wss uppercase host", first: "https://Master.Tailnet.ts.net:8443/", second: "wss://master.tailnet.ts.net:8443", expected: true},
 		{name: "proxy prefix and control-agent suffix", first: "https://gateway.example.net/orchestra/", second: "wss://gateway.example.net/orchestra/control-agent", expected: true},
 		{name: "proxy prefix and orchestrator-client suffix", first: "https://gateway.example.net/orchestra", second: "wss://gateway.example.net/orchestra/orchestrator-client/", expected: true},
+		{name: "http proxy path named orchestrator-client matches ws control-agent leaf", first: "https://gateway.example.net/orchestrator-client", second: "wss://gateway.example.net/orchestrator-client/control-agent", expected: true},
+		{name: "http proxy path named orchestrator-client does not match root", first: "https://gateway.example.net/orchestrator-client", second: "https://gateway.example.net", expected: false},
 		{name: "different proxy prefixes", first: "https://gateway.example.net/orchestra", second: "https://gateway.example.net/other", expected: false},
 		{name: "implied http default port 80", first: "http://127.0.0.1", second: "http://127.0.0.1:80", expected: true},
 		{name: "implied https default port 443", first: "https://example.com", second: "https://example.com:443", expected: true},
@@ -301,7 +303,10 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
+	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestrator-client"))
+	assert.Equal(t, "https://gateway.example.net/control-agent", localstate.NormalizeEndpointURL("https://gateway.example.net/control-agent/"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("wss://gateway.example.net/orchestra/control-agent"))
+	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("wss://gateway.example.net/orchestrator-client/control-agent"))
 	assert.Equal(t, "http://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("ws://gateway.example.net/orchestra/orchestrator-client/"))
 	assert.Equal(t, "http://100.77.10.50:8787", localstate.NormalizeEndpointURL("ws://100.77.10.50:8787/control-agent"))
 	assert.Equal(t, "https://100.77.10.50:8443", localstate.NormalizeEndpointURL("wss://100.77.10.50:8443/"))
@@ -510,6 +515,22 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 
 	// Upgraded CLI with XDG_DATA_HOME set discovers the live base-version master.
 	active, activePath, found, err := localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacyConnectionPath, activePath)
+	assert.Equal(t, legacyEndpoint, active.Endpoint)
+	assert.Equal(t, "legacy-master-token", active.Token)
+
+	// Even when a live XDG slave record exists, a live legacy local master still takes precedence.
+	_, err = localstate.WriteSlaveConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.50:8787",
+		AuthMode:  "tailscale",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, legacyConnectionPath, activePath)

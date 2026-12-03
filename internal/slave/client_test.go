@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cafecito-games/Orchestra/internal/harness"
+	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/workspace"
 )
@@ -401,6 +402,30 @@ func TestParseConfiguration_ResolvesRelativeTLSCACertPath(t *testing.T) {
 	expectedAbsolutePath, err := filepath.Abs(relativeCAPath)
 	require.NoError(t, err)
 	assert.Equal(t, expectedAbsolutePath, configuration.TLSCACert)
+}
+
+func TestParseConfiguration_ExplicitTLSInsecureFalsePreventsDiscoveryOverride(t *testing.T) {
+	workingDirectory := t.TempDir()
+	connectionPath := filepath.Join(t.TempDir(), "connection.json")
+	require.NoError(t, localstate.WriteConnectionState(connectionPath, localstate.ConnectionState{
+		Endpoint:    "https://127.0.0.1:8787",
+		Token:       "discovered-token",
+		TLSInsecure: true,
+		Source:      localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--connection-file", connectionPath},
+		func(name string) (string, bool) {
+			if name == "ORCHESTRA_TLS_INSECURE" {
+				return "false", true
+			}
+			return "", false
+		},
+	)
+	require.NoError(t, err)
+	assert.True(t, configuration.TLSExplicit)
+	assert.False(t, configuration.TLSInsecure)
 }
 
 func TestParseConfiguration_RequireACPAndFallbackConflict(t *testing.T) {

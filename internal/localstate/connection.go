@@ -249,8 +249,9 @@ func parseSlaveRecordProcessID(fileName string) (int, bool) {
 
 // NormalizeEndpointURL converts an HTTP or WebSocket Orchestra endpoint into a
 // canonical http(s)://host[:port][/prefix] URL, stripping implied default ports
-// (:80 / :443), preserving reverse-proxy path prefixes, and trimming trailing
-// slashes, control WebSocket leaf suffixes, query strings, and fragments.
+// (:80 / :443), preserving HTTP(S) reverse-proxy path prefixes, and stripping
+// control WebSocket leaf suffixes (/control-agent, /orchestrator-client) only
+// when the input scheme is ws:// or wss://.
 func NormalizeEndpointURL(rawEndpoint string) string {
 	trimmed := strings.TrimSpace(rawEndpoint)
 	if trimmed == "" {
@@ -264,20 +265,30 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 	if err != nil || parsed.Host == "" {
 		return strings.TrimRight(trimmed, "/")
 	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "ws", "http":
+	originalScheme := strings.ToLower(parsed.Scheme)
+	isWebSocket := false
+	switch originalScheme {
+	case "ws":
 		parsed.Scheme = "http"
-	case "wss", "https":
+		isWebSocket = true
+	case "http":
+		parsed.Scheme = "http"
+	case "wss":
+		parsed.Scheme = "https"
+		isWebSocket = true
+	case "https":
 		parsed.Scheme = "https"
 	default:
-		parsed.Scheme = strings.ToLower(parsed.Scheme)
+		parsed.Scheme = originalScheme
 	}
 	parsed.Host = normalizeEndpointHost(parsed.Scheme, parsed.Host)
 	cleanPath := strings.TrimRight(parsed.Path, "/")
-	for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
-		if prefix, found := strings.CutSuffix(cleanPath, leafSuffix); found {
-			cleanPath = strings.TrimRight(prefix, "/")
-			break
+	if isWebSocket {
+		for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
+			if prefix, found := strings.CutSuffix(cleanPath, leafSuffix); found {
+				cleanPath = strings.TrimRight(prefix, "/")
+				break
+			}
 		}
 	}
 	parsed.Path = cleanPath
@@ -371,83 +382,139 @@ func ReadConnectionState(filePath string) (ConnectionState, bool, error) {
 // masters; when no live local master is running, the most recently updated
 // live slave record is returned.
 func ResolveActiveConnectionState(connectionFilePath string) (ConnectionState, string, bool, error) {
-	if IsDisabledConnectionFilePath(connectionFilePath) {
+	return ResolveActiveConnectionStateWithFallback(connectionFilePath, "")
+}
+
+// ResolveActiveConnectionStateWithFallback resolves discovery across a primary
+// path (for example under XDG_DATA_HOME) and an optional legacy fallback path
+// (for example ~/.local/share/orchestra/connection.json during upgrades) using
+// strict precedence:
+//  1. Live local master in primary path
+//  2. Live local master in fallback path
+//  3. Live slave in primary path
+//  4. Live slave in fallback path
+//  5. Stale/non-live fallback (primary before legacy fallback)
+func ResolveActiveConnectionStateWithFallback(
+	connectionFilePath string,
+	fallbackConnectionFilePath string,
+) (ConnectionState, string, bool, error) {
+	if IsDisabledConnectionFilePath(connectionFilePath) && IsDisabledConnectionFilePath(fallbackConnectionFilePath) {
 		return ConnectionState{}, "", false, nil
 	}
 
+	primary := inspectConnectionLocation(connectionFilePath)
+	var fallback connectionLocationSnapshot
+	hasDistinctFallback := !IsDisabledConnectionFilePath(fallbackConnectionFilePath) &&
+		(IsDisabledConnectionFilePath(connectionFilePath) ||
+			filepath.Clean(strings.TrimSpace(connectionFilePath)) != filepath.Clean(strings.TrimSpace(fallbackConnectionFilePath)))
+	if hasDistinctFallback {
+		fallback = inspectConnectionLocation(fallbackConnectionFilePath)
+	}
+
+	anyLiveSlave := primary.hasLiveSlave || fallback.hasLiveSlave
+
+	// 1. Live local master in primary path.
+	if primary.masterPIDAlive && (!anyLiveSlave || isEndpointTCPReachable(primary.masterState.Endpoint, localMasterDialTimeout)) {
+		return primary.masterState, primary.masterPath, true, nil
+	}
+	// 2. Live local master in legacy fallback path.
+	if fallback.masterPIDAlive && (!anyLiveSlave || isEndpointTCPReachable(fallback.masterState.Endpoint, localMasterDialTimeout)) {
+		return fallback.masterState, fallback.masterPath, true, nil
+	}
+	// 3. Live slave in primary path.
+	if primary.hasLiveSlave {
+		if primary.hasMaster && primary.masterState.ProcessID == 0 &&
+			parseStateTimestamp(primary.masterState.UpdatedAt).After(parseStateTimestamp(primary.bestLiveSlave.state.UpdatedAt)) {
+			return primary.masterState, primary.masterPath, true, nil
+		}
+		return primary.bestLiveSlave.state, primary.bestLiveSlave.path, true, nil
+	}
+	// 4. Live slave in legacy fallback path.
+	if fallback.hasLiveSlave {
+		if fallback.hasMaster && fallback.masterState.ProcessID == 0 &&
+			parseStateTimestamp(fallback.masterState.UpdatedAt).After(parseStateTimestamp(fallback.bestLiveSlave.state.UpdatedAt)) {
+			return fallback.masterState, fallback.masterPath, true, nil
+		}
+		return fallback.bestLiveSlave.state, fallback.bestLiveSlave.path, true, nil
+	}
+
+	// 5. Stale/non-live fallback: prefer primary location, then legacy fallback.
+	if state, path, ok := selectStaleLocationState(primary); ok {
+		return state, path, true, nil
+	}
+	if hasDistinctFallback {
+		if state, path, ok := selectStaleLocationState(fallback); ok {
+			return state, path, true, nil
+		}
+	}
+
+	if primary.firstError() != nil {
+		return ConnectionState{}, "", false, primary.firstError()
+	}
+	if hasDistinctFallback && fallback.firstError() != nil {
+		return ConnectionState{}, "", false, fallback.firstError()
+	}
+	return ConnectionState{}, "", false, nil
+}
+
+type connectionLocationSnapshot struct {
+	masterPath     string
+	masterState    ConnectionState
+	hasMaster      bool
+	masterPIDAlive bool
+	masterErr      error
+	bestLiveSlave  discoveredSlaveCandidate
+	hasLiveSlave   bool
+	bestDeadSlave  discoveredSlaveCandidate
+	hasDeadSlave   bool
+	slaveErr       error
+}
+
+func (snapshot connectionLocationSnapshot) firstError() error {
+	if snapshot.masterErr != nil {
+		return snapshot.masterErr
+	}
+	return snapshot.slaveErr
+}
+
+func inspectConnectionLocation(connectionFilePath string) connectionLocationSnapshot {
+	if IsDisabledConnectionFilePath(connectionFilePath) {
+		return connectionLocationSnapshot{}
+	}
 	trimmedMasterPath := strings.TrimSpace(connectionFilePath)
 	masterState, hasMaster, masterErr := ReadConnectionState(trimmedMasterPath)
 	if hasMaster && masterState.Source == "" {
 		masterState.Source = ConnectionSourceMaster
 	}
-
 	bestLiveSlave, hasLiveSlave, bestDeadSlave, hasDeadSlave, slaveErr := selectBestSlaveConnectionState(trimmedMasterPath)
-
-	if !hasMaster && !hasLiveSlave && !hasDeadSlave {
-		if masterErr != nil {
-			return ConnectionState{}, "", false, masterErr
-		}
-		return ConnectionState{}, "", false, slaveErr
+	return connectionLocationSnapshot{
+		masterPath:     trimmedMasterPath,
+		masterState:    masterState,
+		hasMaster:      hasMaster,
+		masterPIDAlive: hasMaster && masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID),
+		masterErr:      masterErr,
+		bestLiveSlave:  bestLiveSlave,
+		hasLiveSlave:   hasLiveSlave,
+		bestDeadSlave:  bestDeadSlave,
+		hasDeadSlave:   hasDeadSlave,
+		slaveErr:       slaveErr,
 	}
-
-	masterAlive := hasMaster && masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID)
-	if masterAlive {
-		if !hasLiveSlave || isEndpointTCPReachable(masterState.Endpoint, localMasterDialTimeout) {
-			return masterState, trimmedMasterPath, true, nil
-		}
-		return bestLiveSlave.state, bestLiveSlave.path, true, nil
-	}
-
-	if hasLiveSlave {
-		if hasMaster && masterState.ProcessID == 0 && parseStateTimestamp(masterState.UpdatedAt).After(parseStateTimestamp(bestLiveSlave.state.UpdatedAt)) {
-			return masterState, trimmedMasterPath, true, nil
-		}
-		return bestLiveSlave.state, bestLiveSlave.path, true, nil
-	}
-
-	if hasMaster && !hasDeadSlave {
-		return masterState, trimmedMasterPath, true, nil
-	}
-	if !hasMaster && hasDeadSlave {
-		return bestDeadSlave.state, bestDeadSlave.path, true, nil
-	}
-	if parseStateTimestamp(bestDeadSlave.state.UpdatedAt).After(parseStateTimestamp(masterState.UpdatedAt)) {
-		return bestDeadSlave.state, bestDeadSlave.path, true, nil
-	}
-	return masterState, trimmedMasterPath, true, nil
 }
 
-// ResolveActiveConnectionStateWithFallback resolves connectionFilePath first and,
-// when no live state is found there and fallbackConnectionFilePath is distinct
-// and enabled (for example, legacy ~/.local/share/orchestra/connection.json when
-// XDG_DATA_HOME is set during an upgrade), checks fallbackConnectionFilePath.
-func ResolveActiveConnectionStateWithFallback(
-	connectionFilePath string,
-	fallbackConnectionFilePath string,
-) (ConnectionState, string, bool, error) {
-	primaryState, primaryPath, hasPrimary, primaryErr := ResolveActiveConnectionState(connectionFilePath)
-	if IsDisabledConnectionFilePath(fallbackConnectionFilePath) {
-		return primaryState, primaryPath, hasPrimary, primaryErr
+func selectStaleLocationState(snapshot connectionLocationSnapshot) (ConnectionState, string, bool) {
+	if snapshot.hasMaster && !snapshot.hasDeadSlave {
+		return snapshot.masterState, snapshot.masterPath, true
 	}
-	if !IsDisabledConnectionFilePath(connectionFilePath) &&
-		filepath.Clean(strings.TrimSpace(connectionFilePath)) == filepath.Clean(strings.TrimSpace(fallbackConnectionFilePath)) {
-		return primaryState, primaryPath, hasPrimary, primaryErr
+	if !snapshot.hasMaster && snapshot.hasDeadSlave {
+		return snapshot.bestDeadSlave.state, snapshot.bestDeadSlave.path, true
 	}
-	if hasPrimary && isConnectionStateLive(primaryState) {
-		return primaryState, primaryPath, true, nil
+	if snapshot.hasMaster && snapshot.hasDeadSlave {
+		if parseStateTimestamp(snapshot.bestDeadSlave.state.UpdatedAt).After(parseStateTimestamp(snapshot.masterState.UpdatedAt)) {
+			return snapshot.bestDeadSlave.state, snapshot.bestDeadSlave.path, true
+		}
+		return snapshot.masterState, snapshot.masterPath, true
 	}
-
-	fallbackState, fallbackPath, hasFallback, fallbackErr := ResolveActiveConnectionState(fallbackConnectionFilePath)
-	if hasFallback && isConnectionStateLive(fallbackState) {
-		return fallbackState, fallbackPath, true, nil
-	}
-	if !hasPrimary && hasFallback {
-		return fallbackState, fallbackPath, true, nil
-	}
-	if !hasPrimary && primaryErr == nil && fallbackErr != nil {
-		return ConnectionState{}, "", false, fallbackErr
-	}
-	return primaryState, primaryPath, hasPrimary, primaryErr
+	return ConnectionState{}, "", false
 }
 
 type discoveredSlaveCandidate struct {
@@ -515,16 +582,6 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 		}
 	}
 	return bestLive, hasLive, bestDead, hasDead, firstErr
-}
-
-func isConnectionStateLive(state ConnectionState) bool {
-	if state.ProcessID <= 0 || !IsProcessAlive(state.ProcessID) {
-		return false
-	}
-	if state.Source == ConnectionSourceSlave {
-		return true
-	}
-	return isEndpointTCPReachable(state.Endpoint, localMasterDialTimeout)
 }
 
 func isEndpointTCPReachable(rawEndpoint string, timeout time.Duration) bool {

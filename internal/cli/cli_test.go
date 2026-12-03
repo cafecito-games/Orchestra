@@ -2011,9 +2011,12 @@ func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
 func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	// 1. Reverse-proxy path prefix (/orchestra) is preserved by zero-flag `orchestra status`.
 	const proxyToken = "reverse-proxy-token"
+	var seenPathsMutex sync.Mutex
 	var seenPaths []string
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seenPathsMutex.Lock()
 		seenPaths = append(seenPaths, request.URL.Path)
+		seenPathsMutex.Unlock()
 		if request.URL.Path != "/orchestra/api/status" {
 			http.NotFound(writer, request)
 			return
@@ -2057,7 +2060,11 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	exitCode := cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, proxyLookup)
 	require.Equal(t, 0, exitCode, stderr.String())
 	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.3")
-	assert.Equal(t, []string{"/orchestra/api/status"}, seenPaths)
+	proxyServer.Close()
+	seenPathsMutex.Lock()
+	recordedPaths := slices.Clone(seenPaths)
+	seenPathsMutex.Unlock()
+	assert.Equal(t, []string{"/orchestra/api/status"}, recordedPaths)
 
 	// 2. Operator with XDG_DATA_HOME set discovers a live base-version master at ~/.local/share/orchestra/connection.json.
 	upgradeHome := t.TempDir()
@@ -2105,4 +2112,154 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, legacyMaster.BaseURL, explicitMCPConfig.Endpoint)
 	assert.Empty(t, explicitMCPConfig.Token)
+}
+
+func TestCLIOperatorTLSInsecureFalseOverridesDiscoveredInsecure(t *testing.T) {
+	const bearerToken = "tls-strict-env-token"
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer "+bearerToken {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.StatusResponse{
+			Version:         "1.2.3",
+			ProtocolVersion: protocol.ProtocolVersion,
+			StartedAt:       protocol.NowTimestamp(),
+		})
+	}))
+	defer tlsServer.Close()
+
+	homeDirectory := t.TempDir()
+	xdgDataHome := filepath.Join(t.TempDir(), "xdg-data")
+	baseEnvironment := map[string]string{
+		"HOME":          homeDirectory,
+		"XDG_DATA_HOME": xdgDataHome,
+		"NO_COLOR":      "1",
+	}
+	baseLookup := func(name string) (string, bool) {
+		value, found := baseEnvironment[name]
+		return value, found
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(baseLookup)
+	_, err := localstate.WriteSlaveConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:    tlsServer.URL,
+		AuthMode:    "token",
+		Token:       bearerToken,
+		TLSInsecure: true,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	// Without ORCHESTRA_TLS_INSECURE set, discovery adopts TLSInsecure=true.
+	var stdout, stderr bytes.Buffer
+	exitCode := cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, baseLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.3")
+
+	// With ORCHESTRA_TLS_INSECURE=false explicitly set, TLS verification MUST remain enabled.
+	strictLookup := func(name string) (string, bool) {
+		if name == "ORCHESTRA_TLS_INSECURE" {
+			return "false", true
+		}
+		return baseLookup(name)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, strictLookup)
+	assert.Equal(t, 1, exitCode, "ORCHESTRA_TLS_INSECURE=false must reject untrusted certificate despite discovered TLSInsecure=true")
+	assert.NotEmpty(t, stderr.String())
+}
+
+func TestCLISlaveDisconnectRemovesDiscoveryRecordWhileOtherSlaveRemains(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	installFakeClaudeOnPath(t)
+
+	masterA, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "master-a-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "master-a"),
+		ConnectionFilePath: "none",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = masterA.Shutdown(t.Context())
+	})
+
+	hostHome := t.TempDir()
+	hostXDGData := filepath.Join(t.TempDir(), "xdg-data")
+	slaveDataRoot := filepath.Join(t.TempDir(), "slave-data")
+	workspaceDirectory := t.TempDir()
+	hostEnvironment := map[string]string{
+		"HOME":          hostHome,
+		"XDG_DATA_HOME": hostXDGData,
+		"NO_COLOR":      "1",
+	}
+	hostLookup := func(name string) (string, bool) {
+		value, found := hostEnvironment[name]
+		return value, found
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(hostLookup)
+	otherSlavePath := localstate.SlaveConnectionFilePath(connectionFilePath)
+	require.NoError(t, localstate.WriteConnectionState(otherSlavePath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.88:8787",
+		AuthMode:  "tailscale",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+		UpdatedAt: time.Now().UTC().Add(-1 * time.Minute).Format(time.RFC3339Nano),
+	}))
+
+	slaveContext, cancelSlave := context.WithCancel(t.Context())
+	defer cancelSlave()
+	var slaveStdout, slaveStderr synchronizedBuffer
+	slaveDone := make(chan int, 1)
+	go func() {
+		slaveDone <- cli.Run(
+			slaveContext,
+			[]string{
+				"slave",
+				"--endpoint", masterA.BaseURL,
+				"--token", masterA.Token,
+				"--id", "disconnect-worker",
+				"--workspace-root", workspaceDirectory,
+				"--data-root", slaveDataRoot,
+			},
+			nil,
+			&slaveStdout,
+			&slaveStderr,
+			hostLookup,
+		)
+	}()
+
+	perPIDSlavePath := localstate.SlaveProcessConnectionFilePath(connectionFilePath, os.Getpid())
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(perPIDSlavePath)
+		return readErr == nil && found && state.Endpoint == masterA.BaseURL
+	}, 10*time.Second, 25*time.Millisecond, "slave stderr:\n%s", slaveStderr.String())
+
+	// Stop master A while the slave stays running and enters reconnect backoff.
+	require.NoError(t, masterA.Shutdown(t.Context()))
+
+	// Disconnect must remove the retrying slave's record so the other connected slave becomes active.
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(perPIDSlavePath)
+		return os.IsNotExist(statErr)
+	}, 10*time.Second, 25*time.Millisecond, "retrying slave should remove its per-PID discovery record on disconnect")
+
+	active, activePath, found, err := localstate.ResolveActiveConnectionState(connectionFilePath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, otherSlavePath, activePath)
+	assert.Equal(t, "http://100.77.10.88:8787", active.Endpoint)
+
+	cancelSlave()
+	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
 }

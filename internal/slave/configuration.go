@@ -143,8 +143,8 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	defaultManifest := firstEnvironment(lookupEnvironment, "ORCHESTRA_ADAPTER_MANIFEST")
 	defaultClaudeAuthMode := firstEnvironment(lookupEnvironment, "ORCHESTRA_CLAUDE_ACP_AUTH_MODE")
 	defaultTLSCACert := firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_CA")
-	defaultTLSInsecure := firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_INSECURE") == "1" ||
-		strings.EqualFold(firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_INSECURE"), "true")
+	tlsInsecureFromEnvironment := firstEnvironment(lookupEnvironment, "ORCHESTRA_TLS_INSECURE")
+	defaultTLSInsecure := tlsInsecureFromEnvironment == "1" || strings.EqualFold(tlsInsecureFromEnvironment, "true")
 	defaultVerbose := firstEnvironment(lookupEnvironment, "ORCHESTRA_VERBOSE") == "1" ||
 		strings.EqualFold(firstEnvironment(lookupEnvironment, "ORCHESTRA_VERBOSE"), "true")
 	defaultLogLevelRaw := firstEnvironment(lookupEnvironment, "ORCHESTRA_LOG_LEVEL")
@@ -304,7 +304,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 
 	endpointExplicit := explicitFlags["endpoint"] || explicitFlags["control-endpoint"] || endpointFromEnvironment != ""
 	tokenExplicit := explicitFlags["token"] || tokenFromEnvironment != ""
-	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || defaultTLSCACert != "" || defaultTLSInsecure
+	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || defaultTLSCACert != "" || tlsInsecureFromEnvironment != ""
 	configuration.EndpointExplicit = endpointExplicit
 	configuration.TokenExplicit = tokenExplicit
 	configuration.TLSExplicit = tlsExplicit

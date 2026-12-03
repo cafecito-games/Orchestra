@@ -504,6 +504,12 @@ func runSlave(
 				)
 			}
 		})
+		runtimeWorker.Client.SetOnDisconnected(func() {
+			advertiseMutex.Lock()
+			lastAdvertisedEndpoint = ""
+			advertiseMutex.Unlock()
+			_ = localstate.RemoveSlaveConnectionState(configuration.ConnectionFilePath, os.Getpid())
+		})
 	}
 	if runErr := runtimeWorker.Client.Run(operationContext); runErr != nil && !errors.Is(runErr, context.Canceled) {
 		logger.Error("slave", "stopped with error", activitylog.String("error", runErr.Error()))
