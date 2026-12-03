@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/cafecito-games/Orchestra/internal/protocol"
@@ -44,9 +46,11 @@ var toolCallKinds = map[string]string{
 }
 
 type toolCallState struct {
-	title  string
-	kind   string
-	status string
+	title    string
+	kind     string
+	status   string
+	rawInput json.RawMessage
+	meta     json.RawMessage
 }
 
 type normalizer struct {
@@ -184,6 +188,12 @@ func (normalization *normalizer) toolCall(raw json.RawMessage, created bool) ([]
 			return nil, fmt.Errorf("%w: tool call status %q is unknown", ErrMalformedUpdate, truncateBytes(*fields.Status, eventIdentifierBytes))
 		}
 		state.status = status
+	}
+	if len(bytes.TrimSpace(fields.RawInput)) > 0 && !isNull(fields.RawInput) {
+		state.rawInput = slices.Clone(fields.RawInput)
+	}
+	if len(bytes.TrimSpace(fields.Meta)) > 0 && !isNull(fields.Meta) {
+		state.meta = slices.Clone(fields.Meta)
 	}
 
 	events := []protocol.HarnessEvent{}

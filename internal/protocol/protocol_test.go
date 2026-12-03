@@ -1830,4 +1830,29 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 		ApprovalPolicy:     protocol.ApprovalPolicyAutoReadOnly,
 	}
 	require.NoError(t, selection.Validate())
+
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+
+	var pathOnlyWorkspace protocol.WorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo"}`), &pathOnlyWorkspace))
+	assert.False(t, pathOnlyWorkspace.Writable)
+	assert.False(t, pathOnlyWorkspace.WritableSpecified)
+	assert.False(t, pathOnlyWorkspace.IsExplicitlyReadOnly())
+
+	var explicitReadOnlyWorkspace protocol.WorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &explicitReadOnlyWorkspace))
+	assert.False(t, explicitReadOnlyWorkspace.Writable)
+	assert.True(t, explicitReadOnlyWorkspace.WritableSpecified)
+	assert.True(t, explicitReadOnlyWorkspace.IsExplicitlyReadOnly())
+
+	var explicitWritableWorkspace protocol.InstanceWorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":true}`), &explicitWritableWorkspace))
+	assert.True(t, explicitWritableWorkspace.Writable)
+	assert.True(t, explicitWritableWorkspace.WritableSpecified)
+	assert.False(t, explicitWritableWorkspace.IsExplicitlyReadOnly())
 }

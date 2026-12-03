@@ -274,7 +274,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute","rawInput":{"command":["go","test","./..."]}},"options":[{"optionId":"opt-allow-exec","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-exec","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_1
       echo "resp1:$permission_response_1" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-read","title":"orchestra_hub:read_room","kind":"other"},"options":[{"optionId":"opt-allow-mcp","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp","name":"Reject","kind":"reject_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-read","title":"orchestra_hub:get_task_context","kind":"other"},"options":[{"optionId":"opt-allow-mcp","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_2
       echo "resp2:$permission_response_2" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","id":103,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-write-grant","title":"Approve additional permissions","kind":"other","rawInput":{"additionalPermissions":{"fileSystem":{"write":["/repo"]}}}},"options":[{"optionId":"opt-allow-grant","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-grant","name":"Reject","kind":"reject_once"}]}}\n'
@@ -283,13 +283,20 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":104,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-network","title":"https network access to example.com","kind":"execute","rawInput":{"url":"https://example.com"}},"options":[{"optionId":"opt-allow-net","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-net","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_4
       echo "resp4:$permission_response_4" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"tool_call","toolCallId":"tc-mcp-write","title":"orchestra_hub:post_room_message","kind":"other","status":"pending"}}}\n'
-      printf '{"jsonrpc":"2.0","id":105,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-write","kind":"execute"},"_meta":{"mcp":{"elicitation":true}},"options":[{"optionId":"opt-allow-mcp-write","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp-write","name":"Reject","kind":"reject_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"tool_call","toolCallId":"tc-corr-net","title":"Run command","kind":"execute","status":"pending","rawInput":{"networkApprovalContext":{"host":"example.com"}}}}}\n'
+      printf '{"jsonrpc":"2.0","id":105,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-corr-net","title":"Run command","kind":"execute"},"options":[{"optionId":"opt-allow-corr-net","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-corr-net","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_5
       echo "resp5:$permission_response_5" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","id":106,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"tool_call","toolCallId":"tc-mcp-write","title":"orchestra_hub:post_room_message","kind":"other","status":"pending"}}}\n'
+      printf '{"jsonrpc":"2.0","id":106,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-write","kind":"execute"},"_meta":{"mcp":{"elicitation":true}},"options":[{"optionId":"opt-allow-mcp-write","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp-write","name":"Reject","kind":"reject_once"}]}}\n'
       IFS= read -r permission_response_6
       echo "resp6:$permission_response_6" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":107,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-read-mail","title":"orchestra_hub:read_mail","kind":"other"},"options":[{"optionId":"opt-allow-mail","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mail","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_7
+      echo "resp7:$permission_response_7" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":108,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_8
+      echo "resp8:$permission_response_8" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"verified clean"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$request_id"
       ;;
@@ -354,7 +361,9 @@ done
 	expectedEscalated := []string{
 		"Approve additional permissions",
 		"https network access to example.com",
+		"Run command",
 		fallbackPermissionTitle,
+		"orchestra_hub:read_mail",
 		"write main.go",
 	}
 	assert.Equal(t, expectedEscalated, escalatedTitles)
@@ -368,6 +377,88 @@ done
 	assert.Contains(t, recordedText, `"optionId":"opt-allow-mcp"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-grant"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-net"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-corr-net"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-mcp-write"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-mail"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-edit"`)
+}
+
+func TestACPDriver_ClaudeAutoReadOnlyUsesPlanModeAndEscalatesExecute(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell fixture")
+	}
+	temporaryDirectory := t.TempDir()
+	adapterBinary := filepath.Join(temporaryDirectory, "fake-claude-acp")
+	recordPath := filepath.Join(temporaryDirectory, "claude-record.txt")
+
+	adapterScript := `#!/bin/sh
+while IFS= read -r line; do
+  request_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}},"agentInfo":{"name":"claude-acp","version":"1.0.0"}}}\n' "$request_id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-claude-ro","configOptions":[{"id":"mode","type":"select","currentValue":"default","options":[{"value":"default"},{"value":"plan"},{"value":"auto"},{"value":"bypassPermissions"}]}]}}\n' "$request_id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      echo "cfg:$line" >> "` + recordPath + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"plan","options":[{"value":"default"},{"value":"plan"},{"value":"auto"},{"value":"bypassPermissions"}]}]}}\n' "$request_id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":201,"method":"session/request_permission","params":{"sessionId":"sess-claude-ro","toolCall":{"toolCallId":"tc-touch","title":"touch verification-marker","kind":"execute","rawInput":{"command":["touch","verification-marker"]}},"options":[{"optionId":"opt-allow-touch","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-touch","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r touch_response
+      echo "touch:$touch_response" >> "` + recordPath + `"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-claude-ro","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"claude checked"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$request_id"
+      ;;
+  esac
+done
+`
+	require.NoError(t, os.WriteFile(adapterBinary, []byte(adapterScript), 0o755))
+
+	acpDriver := NewACPDriver(ACPDriverOptions{
+		Adapters: map[string]ACPAdapter{
+			protocol.HarnessClaudeCLI: {
+				Binary: adapterBinary,
+				ID:     "claude-acp",
+				Source: protocol.ACPAdapterSourceExternal,
+			},
+		},
+		Providers:     DefaultACPProviders(),
+		ClientVersion: "0.3.0",
+	})
+	runner := NewRunner([]protocol.HarnessProfile{{
+		ID:         protocol.HarnessClaudeCLI,
+		Available:  true,
+		Transports: []string{protocol.TransportACP},
+	}}).WithACP(acpDriver).WithApprovalPolicies(ApprovalPolicies{
+		protocol.HarnessClaudeCLI: protocol.ApprovalPolicyAuto,
+	})
+
+	var escalatedTitles []string
+	result, err := runner.Execute(t.Context(), Invocation{
+		Run: protocol.Run{
+			ID:                "run-claude-ro",
+			HarnessID:         protocol.HarnessClaudeCLI,
+			Transport:         protocol.TransportACP,
+			ApprovalPolicy:    protocol.ApprovalPolicyAutoReadOnly,
+			ReadOnlyWorkspace: true,
+			Prompt:            "Inspect repo",
+		},
+		Workspace: temporaryDirectory,
+		Permission: func(_ context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
+			escalatedTitles = append(escalatedTitles, request.Title)
+			return acp.PermissionDecision{OptionID: "opt-reject-touch"}, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "claude checked", result)
+	assert.Equal(t, []string{"touch verification-marker"}, escalatedTitles)
+
+	recordedBytes, readErr := os.ReadFile(recordPath)
+	require.NoError(t, readErr)
+	recordedText := string(recordedBytes)
+	assert.Contains(t, recordedText, `"value":"plan"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-touch"`)
 }

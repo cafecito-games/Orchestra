@@ -405,6 +405,15 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 									hostPolicy,
 								))
 							}
+							if !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectiveTaskPolicy) {
+								return invalidRequest(fmt.Sprintf(
+									"task[%d] requested approvalPolicy %q is not supported by harness %s over transport %s",
+									index,
+									effectiveTaskPolicy,
+									allocation.HarnessID,
+									allocation.Transport,
+								))
+							}
 						}
 					}
 				}

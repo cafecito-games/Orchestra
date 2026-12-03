@@ -156,7 +156,7 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 			ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
 			Requirements: &protocol.InstanceExecutionRequirements{
 				HarnessIDs: &[]string{protocol.HarnessCodexCLI},
-				Workspace:  &protocol.InstanceWorkspaceRequirements{Writable: false},
+				Workspace:  &protocol.InstanceWorkspaceRequirements{Writable: false, WritableSpecified: true},
 			},
 		})
 		require.NoError(t, spawnErr)
@@ -411,6 +411,117 @@ func TestApprovalPolicy_LegacyWorkerWithoutOverrideCapabilityRejectedForOverride
 	})
 	require.NoError(t, updatedReadOnlyErr)
 	assert.Equal(t, "node-updated-bypass", spawnedReadOnly.Allocation.NodeID)
+}
+
+func TestApprovalPolicy_ProjectProfilePersistsOnInstanceAndPathOnlyWorkspaceIsNotReadOnly(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	httpServer := httptest.NewServer(service.Handler())
+	defer httpServer.Close()
+
+	workspaceRoot := t.TempDir()
+	bypassInbound := registerTestLiveNode(t, httpServer, service, "node-bypass-profile", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyBypass,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+		state.ProjectProfiles["strict-manual"] = protocol.ProjectProfile{
+			ID:   "strict-manual",
+			Name: "Strict Manual Project",
+			Requirements: protocol.ExecutionRequirements{
+				ApprovalPolicy: protocol.ApprovalPolicyManual,
+			},
+		}
+		return nil
+	})
+	require.NoError(t, mutateErr)
+
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-profile"}
+	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Project Profile Policy Thread"})
+	require.NoError(t, err)
+
+	profileID := "strict-manual"
+	spawned, spawnErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-profile-manual",
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs:       &[]string{protocol.HarnessCodexCLI},
+			ProjectProfileID: &profileID,
+		},
+	})
+	require.NoError(t, spawnErr)
+	require.NotNil(t, spawned.Instance.Requirements.ApprovalPolicy)
+	assert.Equal(t, protocol.ApprovalPolicyManual, *spawned.Instance.Requirements.ApprovalPolicy)
+
+	_, readyErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+		instance := state.Instances[spawned.Instance.ID]
+		instance.Status = "ready"
+		state.Instances[instance.ID] = instance
+		allocation := state.Allocations[spawned.Allocation.ID]
+		allocation.Status = "active"
+		state.Allocations[allocation.ID] = allocation
+		return nil
+	})
+	require.NoError(t, readyErr)
+
+	// Pinned task omitting approvalPolicy inherits the persisted project profile's manual policy.
+	// Path-only workspace omitting writable must NOT set ReadOnlyWorkspace=true.
+	var pathOnlyInput SubmitTasksInput
+	rawPathOnly, marshalErr := json.Marshal(map[string]any{
+		"threadId":       thread.ID,
+		"idempotencyKey": "submit-profile-path-only",
+		"tasks": []map[string]any{{
+			"title":        "Inspect path-only checkout",
+			"instructions": "Check status",
+			"instanceId":   spawned.Instance.ID,
+			"requirements": map[string]any{
+				"workspace": map[string]any{
+					"path": workspaceRoot,
+				},
+			},
+		}},
+	})
+	require.NoError(t, marshalErr)
+	require.NoError(t, json.Unmarshal(rawPathOnly, &pathOnlyInput))
+
+	submitted, submitErr := service.SubmitTasks(caller, pathOnlyInput)
+	require.NoError(t, submitErr)
+	require.Len(t, submitted.Tasks, 1)
+
+	dispatched := waitForDispatchedRunForTask(t, bypassInbound, submitted.Tasks[0].ID)
+	require.NotNil(t, dispatched.Run)
+	assert.Equal(t, protocol.ApprovalPolicyManual, dispatched.Run.ApprovalPolicy)
+	assert.False(t, dispatched.Run.ReadOnlyWorkspace, "path-only workspace omitting writable must not be treated as read-only")
+
+	// Pinned task attempting to escalate above persisted project profile manual policy is rejected.
+	_, escalateErr := service.SubmitTasks(caller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "submit-profile-escalate",
+		Tasks: []SubmittedTaskSpec{{
+			Title:          "Escalate above profile",
+			Instructions:   "Should fail",
+			InstanceID:     spawned.Instance.ID,
+			ApprovalPolicy: protocol.ApprovalPolicyBypass,
+		}},
+	})
+	require.Error(t, escalateErr)
+	assert.Contains(t, escalateErr.Error(), "exceeds pinned instance")
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

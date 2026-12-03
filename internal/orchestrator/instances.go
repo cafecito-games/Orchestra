@@ -251,6 +251,13 @@ func (service *Service) SpawnInstance(
 		}
 
 		taskStyleRequirements := instanceRequirementsToExecutionRequirements(instanceRequirements)
+		mergedTaskRequirements := mergeProjectProfileRequirements(state, taskStyleRequirements)
+		if (instanceRequirements.ApprovalPolicy == nil || *instanceRequirements.ApprovalPolicy == "") &&
+			mergedTaskRequirements.ApprovalPolicy != "" {
+			profilePolicy := mergedTaskRequirements.ApprovalPolicy
+			instanceRequirements.ApprovalPolicy = &profilePolicy
+			taskStyleRequirements.ApprovalPolicy = profilePolicy
+		}
 		nowText := service.nowUTC()
 		expiresAt := extendLeaseTimestamp(nowText, timeoutSeconds)
 
@@ -1328,6 +1335,7 @@ func instanceRequirementsToExecutionRequirements(input protocol.InstanceExecutio
 			ws.Path = *input.Workspace.Path
 		}
 		ws.Writable = input.Workspace.Writable
+		ws.WritableSpecified = input.Workspace.WritableSpecified
 		converted.Workspace = &ws
 	}
 	if input.Preferences != nil {
@@ -1408,7 +1416,8 @@ func cloneInstanceExecutionRequirements(input protocol.InstanceExecutionRequirem
 	}
 	if input.Workspace != nil {
 		workspaceCopy := protocol.InstanceWorkspaceRequirements{
-			Writable: input.Workspace.Writable,
+			Writable:          input.Workspace.Writable,
+			WritableSpecified: input.Workspace.WritableSpecified,
 		}
 		if input.Workspace.Repository != nil {
 			value := *input.Workspace.Repository

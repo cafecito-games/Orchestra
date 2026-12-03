@@ -25,19 +25,14 @@ var ApprovalPolicyHarnessIDs = []string{
 
 var autoReadOnlyAllowedMCPToolNames = []string{
 	"get_task_context",
-	"read_room",
+	"get_thread_context",
+	"get_thread_events",
 	"get_mail_identity",
 	"list_mailboxes",
-	"read_mail",
-	"wait_for_mail",
-	"wait_for_activity",
-	"wait_for_task_events",
 	"list_schedules",
 	"get_execution_inventory",
 	"list_workspace_leases",
 	"get_instance",
-	"get_thread_context",
-	"get_thread_events",
 	"list_threads",
 	"list_approvals",
 }
@@ -239,8 +234,10 @@ func requestIndicatesEscalationOrWriteGrant(request acp.PermissionRequest) bool 
 		return true
 	}
 	return jsonIndicatesEscalation(request.RawInput) ||
+		jsonIndicatesEscalation(request.CorrelatedToolRawInput) ||
 		jsonIndicatesEscalation(request.Meta) ||
-		jsonIndicatesEscalation(request.ToolCallMeta)
+		jsonIndicatesEscalation(request.ToolCallMeta) ||
+		jsonIndicatesEscalation(request.CorrelatedToolMeta)
 }
 
 func valueIndicatesMCPElicitation(value any) bool {
@@ -294,21 +291,28 @@ func requestIndicatesMCPElicitation(request acp.PermissionRequest) bool {
 	if titleIndicatesMCPElicitation(request.Title) || titleIndicatesMCPElicitation(request.CorrelatedToolTitle) {
 		return true
 	}
-	if jsonIndicatesMCPElicitation(request.Meta) || jsonIndicatesMCPElicitation(request.ToolCallMeta) {
+	if jsonIndicatesMCPElicitation(request.Meta) ||
+		jsonIndicatesMCPElicitation(request.ToolCallMeta) ||
+		jsonIndicatesMCPElicitation(request.CorrelatedToolMeta) {
 		return true
 	}
-	trimmedInput := bytes.TrimSpace(request.RawInput)
-	if len(trimmedInput) == 0 || bytes.Equal(trimmedInput, []byte("null")) {
-		return false
+	for _, rawCandidate := range []json.RawMessage{request.RawInput, request.CorrelatedToolRawInput} {
+		trimmedInput := bytes.TrimSpace(rawCandidate)
+		if len(trimmedInput) == 0 || bytes.Equal(trimmedInput, []byte("null")) {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(trimmedInput, &payload); err != nil || payload == nil {
+			continue
+		}
+		if payloadHasShellCommandField(payload) {
+			continue
+		}
+		if valueIndicatesMCPElicitation(payload) {
+			return true
+		}
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(trimmedInput, &payload); err != nil || payload == nil {
-		return false
-	}
-	if payloadHasShellCommandField(payload) {
-		return false
-	}
-	return valueIndicatesMCPElicitation(payload)
+	return false
 }
 
 func payloadHasShellCommandField(payload map[string]any) bool {
@@ -335,30 +339,41 @@ func payloadIndicatesNetworkApproval(payload map[string]any) bool {
 	return false
 }
 
-func isFallbackPermissionTitle(title string) bool {
-	trimmed := strings.TrimSpace(title)
-	return trimmed == "" || strings.EqualFold(trimmed, fallbackPermissionTitle)
+func harnessEnforcesReadOnlyCommandSandbox(harnessID string) bool {
+	return harnessID == protocol.HarnessCodexCLI
+}
+
+func jsonPayloadIndicatesNetworkApproval(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(trimmed, &payload); err != nil || payload == nil {
+		return true
+	}
+	return payloadIndicatesNetworkApproval(payload)
 }
 
 func isSafeReadOnlyCommandExecution(request acp.PermissionRequest) bool {
 	if requestIndicatesMCPElicitation(request) {
 		return false
 	}
-	trimmedInput := bytes.TrimSpace(request.RawInput)
-	if len(trimmedInput) > 0 && !bytes.Equal(trimmedInput, []byte("null")) {
-		var payload map[string]any
-		if err := json.Unmarshal(trimmedInput, &payload); err != nil || payload == nil {
-			return false
-		}
-		if payloadIndicatesNetworkApproval(payload) {
-			return false
-		}
-		return payloadHasShellCommandField(payload)
-	}
-	if isFallbackPermissionTitle(request.Title) {
+	if jsonPayloadIndicatesNetworkApproval(request.RawInput) || jsonPayloadIndicatesNetworkApproval(request.CorrelatedToolRawInput) {
 		return false
 	}
-	return true
+	effectiveRawInput := bytes.TrimSpace(request.RawInput)
+	if len(effectiveRawInput) == 0 || bytes.Equal(effectiveRawInput, []byte("null")) {
+		effectiveRawInput = bytes.TrimSpace(request.CorrelatedToolRawInput)
+	}
+	if len(effectiveRawInput) == 0 || bytes.Equal(effectiveRawInput, []byte("null")) {
+		return false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(effectiveRawInput, &payload); err != nil || payload == nil {
+		return false
+	}
+	return payloadHasShellCommandField(payload)
 }
 
 func extractAllowedReadOnlyMCPToolName(raw string) string {
@@ -433,11 +448,13 @@ func matchesAllowedReadOnlyMCPTool(request acp.PermissionRequest) bool {
 		return true
 	}
 	return jsonPayloadMatchesAllowedReadOnlyMCPTool(request.RawInput) ||
+		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.CorrelatedToolRawInput) ||
 		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.Meta) ||
-		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.ToolCallMeta)
+		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.ToolCallMeta) ||
+		jsonPayloadMatchesAllowedReadOnlyMCPTool(request.CorrelatedToolMeta)
 }
 
-func autoApproveReadOnlyPermission(request acp.PermissionRequest, readOnlyWorkspace bool) bool {
+func autoApproveReadOnlyPermission(harnessID string, request acp.PermissionRequest, readOnlyWorkspace bool) bool {
 	if isMutatingPermissionKind(request.Kind) || isMutatingPermissionKind(request.CorrelatedToolKind) {
 		return false
 	}
@@ -454,7 +471,7 @@ func autoApproveReadOnlyPermission(request acp.PermissionRequest, readOnlyWorksp
 		return false
 	}
 	if request.Kind == "execute" {
-		if isSafeReadOnlyCommandExecution(request) {
+		if harnessEnforcesReadOnlyCommandSandbox(harnessID) && isSafeReadOnlyCommandExecution(request) {
 			return true
 		}
 		return matchesAllowedReadOnlyMCPTool(request)
@@ -476,17 +493,17 @@ func selectAutoApproveOption(options []protocol.ApprovalOption) (acp.PermissionD
 	return acp.PermissionDecision{}, false
 }
 
-func autoReadOnlyLocalPermissionHandler(readOnlyWorkspace bool) acp.LocalPermissionHandler {
+func autoReadOnlyLocalPermissionHandler(harnessID string, readOnlyWorkspace bool) acp.LocalPermissionHandler {
 	return func(request acp.PermissionRequest) (acp.PermissionDecision, bool) {
-		if !autoApproveReadOnlyPermission(request, readOnlyWorkspace) {
+		if !autoApproveReadOnlyPermission(harnessID, request, readOnlyWorkspace) {
 			return acp.PermissionDecision{}, false
 		}
 		return selectAutoApproveOption(request.Options)
 	}
 }
 
-func autoReadOnlyPermissionHandler(readOnlyWorkspace bool, fallback PermissionHandler) PermissionHandler {
-	localHandler := autoReadOnlyLocalPermissionHandler(readOnlyWorkspace)
+func autoReadOnlyPermissionHandler(harnessID string, readOnlyWorkspace bool, fallback PermissionHandler) PermissionHandler {
+	localHandler := autoReadOnlyLocalPermissionHandler(harnessID, readOnlyWorkspace)
 	return func(requestContext context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
 		if decision, handled := localHandler(request); handled {
 			return decision, nil

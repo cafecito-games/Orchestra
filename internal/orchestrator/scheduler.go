@@ -562,8 +562,14 @@ func (service *Service) findReusableResident(
 			if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requirements.ApprovalPolicy) {
 				continue
 			}
-		} else if instancePolicy != "" && !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, instancePolicy) {
-			continue
+			if !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, requirements.ApprovalPolicy) {
+				continue
+			}
+		} else if instancePolicy != "" {
+			if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, instancePolicy) ||
+				!protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, instancePolicy) {
+				continue
+			}
 		}
 
 		report := state.CapabilityReports[node.ID]
@@ -977,7 +983,9 @@ func (service *Service) selectOfferingForRequirements(
 				continue
 			}
 
-			if effectiveRequirements.ApprovalPolicy != "" && !protocol.HarnessProfilePermitsApprovalPolicy(harnessProfile, effectiveRequirements.ApprovalPolicy) {
+			if effectiveRequirements.ApprovalPolicy != "" &&
+				(!protocol.HarnessProfilePermitsApprovalPolicy(harnessProfile, effectiveRequirements.ApprovalPolicy) ||
+					!protocol.TransportSupportsApprovalPolicy(harnessProfile.ID, selectedTransport, effectiveRequirements.ApprovalPolicy)) {
 				approvalPolicyRejected = true
 				continue
 			}
@@ -1075,6 +1083,9 @@ func (service *Service) hasProvisioningCompatibleInstance(
 		if requirements.ApprovalPolicy != "" {
 			if instance.Requirements.ApprovalPolicy != nil && *instance.Requirements.ApprovalPolicy != "" &&
 				!protocol.ApprovalPolicyPermits(*instance.Requirements.ApprovalPolicy, requirements.ApprovalPolicy) {
+				continue
+			}
+			if !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, requirements.ApprovalPolicy) {
 				continue
 			}
 			if node, exists := state.Nodes[allocation.NodeID]; exists {
@@ -1682,10 +1693,10 @@ func isRunReadOnlyWorkspace(
 	if leaseGrant != nil && leaseGrant.ReadOnly {
 		return true
 	}
-	if requirements.Workspace != nil {
+	if requirements.Workspace != nil && requirements.Workspace.WritableSpecified {
 		return !requirements.Workspace.Writable
 	}
-	if instance.Requirements.Workspace != nil {
+	if instance.Requirements.Workspace != nil && instance.Requirements.Workspace.WritableSpecified {
 		return !instance.Requirements.Workspace.Writable
 	}
 	return false

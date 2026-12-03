@@ -546,6 +546,8 @@ func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
 							"title":         "orchestra_hub:post_room_message",
 							"kind":          "other",
 							"status":        "pending",
+							"rawInput":      map[string]any{"networkApprovalContext": map[string]any{"host": "example.com"}},
+							"_meta":         map[string]any{"toolSource": "codex-mcp"},
 						},
 					},
 				})
@@ -560,7 +562,6 @@ func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
 							"toolCallId": "tc-write",
 							"title":      "Grant write access",
 							"kind":       "other",
-							"rawInput":   map[string]any{"additionalPermissions": map[string]any{"fileSystem": map[string]any{"write": []string{"/repo"}}}},
 						},
 						"options": []map[string]any{
 							{"optionId": "allow-write", "name": "Allow once", "kind": "allow_once"},
@@ -595,7 +596,9 @@ func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
 	require.Len(t, localRequests, 2)
 	assert.True(t, localRequests[0].ExplicitTitle)
 	assert.Contains(t, string(localRequests[0].RawInput), `"path":"config.go"`)
-	assert.Contains(t, string(localRequests[1].RawInput), `"additionalPermissions"`)
+	assert.Contains(t, string(localRequests[1].RawInput), `"networkApprovalContext"`)
+	assert.Contains(t, string(localRequests[1].CorrelatedToolRawInput), `"networkApprovalContext"`)
+	assert.Contains(t, string(localRequests[1].CorrelatedToolMeta), `"toolSource":"codex-mcp"`)
 	assert.Contains(t, string(localRequests[1].Meta), `"elicitation":true`)
 	assert.Equal(t, "orchestra_hub:post_room_message", localRequests[1].CorrelatedToolTitle)
 	assert.Equal(t, "other", localRequests[1].CorrelatedToolKind)
@@ -618,4 +621,102 @@ func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
 	require.Len(t, responsePayloads, 2)
 	assert.Equal(t, "allow-read", responsePayloads[0]["result"].(map[string]any)["outcome"].(map[string]any)["optionId"])
 	assert.Equal(t, "reject-write", responsePayloads[1]["result"].(map[string]any)["outcome"].(map[string]any)["optionId"])
+}
+
+func TestClientLocalPermissionHonorsCancelRequest(t *testing.T) {
+	clientReader, adapterWriter := io.Pipe()
+	adapterReader, clientWriter := io.Pipe()
+
+	enteredLocalPermission := make(chan struct{})
+	releaseLocalPermission := make(chan struct{})
+
+	client := acp.NewClient(clientReader, clientWriter, acp.Options{
+		RunID: "run-local-cancel",
+		LocalPermission: func(_ acp.PermissionRequest) (acp.PermissionDecision, bool) {
+			close(enteredLocalPermission)
+			<-releaseLocalPermission
+			return acp.PermissionDecision{OptionID: "allow-read"}, true
+		},
+	})
+
+	var permissionResponse map[string]any
+	go func() {
+		defer adapterWriter.Close()
+		scanner := bufio.NewScanner(adapterReader)
+		send := func(message any) {
+			encoded, _ := json.Marshal(message)
+			_, _ = adapterWriter.Write(append(encoded, '\n'))
+		}
+		for scanner.Scan() {
+			var frame map[string]any
+			if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+				return
+			}
+			method, _ := frame["method"].(string)
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"protocolVersion": 1},
+				})
+			case "session/new":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"sessionId": "session-cancel-local"},
+				})
+			case "session/prompt":
+				promptID := frame["id"]
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      301,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "session-cancel-local",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-cancel-read",
+							"title":      "Read config.go",
+							"kind":       "read",
+						},
+						"options": []map[string]any{
+							{"optionId": "allow-read", "name": "Allow once", "kind": "allow_once"},
+						},
+					},
+				})
+				<-enteredLocalPermission
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "$/cancel_request",
+					"params":  map[string]any{"requestId": 301},
+				})
+				time.Sleep(25 * time.Millisecond)
+				close(releaseLocalPermission)
+
+				if !scanner.Scan() {
+					return
+				}
+				_ = json.Unmarshal(scanner.Bytes(), &permissionResponse)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      promptID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}
+		}
+	}()
+
+	_, err := client.Run(t.Context(), acp.SessionRequest{
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "inspect",
+	})
+	require.NoError(t, err)
+	client.Close()
+	client.Wait()
+
+	require.NotNil(t, permissionResponse)
+	outcome := permissionResponse["result"].(map[string]any)["outcome"].(map[string]any)
+	assert.Equal(t, "cancelled", outcome["outcome"])
+	_, hasOptionID := outcome["optionId"]
+	assert.False(t, hasOptionID)
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,19 +37,21 @@ var stopReasons = map[string]bool{
 }
 
 type PermissionRequest struct {
-	RunID               string
-	SessionID           string
-	ApprovalID          string
-	ToolCallID          string
-	Title               string
-	ExplicitTitle       bool
-	Kind                string
-	CorrelatedToolTitle string
-	CorrelatedToolKind  string
-	RawInput            json.RawMessage
-	Meta                json.RawMessage
-	ToolCallMeta        json.RawMessage
-	Options             []protocol.ApprovalOption
+	RunID                  string
+	SessionID              string
+	ApprovalID             string
+	ToolCallID             string
+	Title                  string
+	ExplicitTitle          bool
+	Kind                   string
+	CorrelatedToolTitle    string
+	CorrelatedToolKind     string
+	RawInput               json.RawMessage
+	CorrelatedToolRawInput json.RawMessage
+	Meta                   json.RawMessage
+	ToolCallMeta           json.RawMessage
+	CorrelatedToolMeta     json.RawMessage
+	Options                []protocol.ApprovalOption
 }
 
 type PermissionDecision struct {
@@ -575,9 +578,12 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 	client.stateMutex.Lock()
 	sessionID, completed, loading := client.sessionID, client.completed, client.loading
 	var correlatedToolTitle, correlatedToolKind string
+	var correlatedRawInput, correlatedToolMeta json.RawMessage
 	if tracked, found := client.normalization.toolCalls[request.ToolCall.ToolCallID]; found && tracked != nil {
 		correlatedToolTitle = tracked.title
 		correlatedToolKind = tracked.kind
+		correlatedRawInput = slices.Clone(tracked.rawInput)
+		correlatedToolMeta = slices.Clone(tracked.meta)
 	}
 	client.stateMutex.Unlock()
 	if sessionID == "" || request.SessionID != sessionID || completed || loading {
@@ -604,27 +610,42 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 			kind = mapped
 		}
 	}
+	effectiveRawInput := request.ToolCall.RawInput
+	if len(bytes.TrimSpace(effectiveRawInput)) == 0 || isNull(effectiveRawInput) {
+		effectiveRawInput = correlatedRawInput
+	}
 	permissionRequest := PermissionRequest{
-		RunID:               client.options.RunID,
-		SessionID:           sessionID,
-		ApprovalID:          approvalID,
-		ToolCallID:          toolCallID,
-		Title:               client.redaction.apply(title),
-		ExplicitTitle:       explicitTitle,
-		Kind:                kind,
-		CorrelatedToolTitle: client.redaction.apply(correlatedToolTitle),
-		CorrelatedToolKind:  correlatedToolKind,
-		RawInput:            request.ToolCall.RawInput,
-		Meta:                request.Meta,
-		ToolCallMeta:        request.ToolCall.Meta,
-		Options:             client.redactOptions(options),
+		RunID:                  client.options.RunID,
+		SessionID:              sessionID,
+		ApprovalID:             approvalID,
+		ToolCallID:             toolCallID,
+		Title:                  client.redaction.apply(title),
+		ExplicitTitle:          explicitTitle,
+		Kind:                   kind,
+		CorrelatedToolTitle:    client.redaction.apply(correlatedToolTitle),
+		CorrelatedToolKind:     correlatedToolKind,
+		RawInput:               effectiveRawInput,
+		CorrelatedToolRawInput: correlatedRawInput,
+		Meta:                   request.Meta,
+		ToolCallMeta:           request.ToolCall.Meta,
+		CorrelatedToolMeta:     correlatedToolMeta,
+		Options:                client.redactOptions(options),
+	}
+	if requestContext.Err() != nil || client.isCancelling() {
+		return cancelledPermission()
 	}
 	if client.options.LocalPermission != nil {
 		if decision, handled := client.options.LocalPermission(permissionRequest); handled {
+			if requestContext.Err() != nil || client.isCancelling() {
+				return cancelledPermission()
+			}
 			if _, known := offered[decision.OptionID]; known {
 				return requestPermissionResponse{Outcome: permissionOutcome{Outcome: "selected", OptionID: decision.OptionID}}
 			}
 		}
+	}
+	if requestContext.Err() != nil || client.isCancelling() {
+		return cancelledPermission()
 	}
 	client.emit(protocol.HarnessEvent{Type: "permission.requested", ApprovalID: approvalID, ToolCallID: toolCallID, Title: title, Options: options})
 
@@ -634,6 +655,15 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 		return fallbackPermission(options)
 	}
 	return requestPermissionResponse{Outcome: permissionOutcome{Outcome: "selected", OptionID: selected}}
+}
+
+func (client *Client) isCancelling() bool {
+	select {
+	case <-client.cancelling:
+		return true
+	default:
+		return false
+	}
 }
 
 func (client *Client) decidePermission(requestContext context.Context, request PermissionRequest, offered map[string]string) (string, string) {

@@ -115,6 +115,18 @@ func HarnessProfilePermitsApprovalPolicy(profile HarnessProfile, requestedPolicy
 	return true
 }
 
+// TransportSupportsApprovalPolicy reports whether harnessID running over transport
+// can enforce approvalPolicy.
+func TransportSupportsApprovalPolicy(harnessID, transport, approvalPolicy string) bool {
+	if approvalPolicy != ApprovalPolicyAutoReadOnly {
+		return true
+	}
+	if transport == TransportACP {
+		return true
+	}
+	return harnessID == HarnessCodexCLI || harnessID == HarnessClaudeCLI
+}
+
 // EffectiveApprovalPolicy resolves the approval policy for a run given the worker host ceiling
 // and an optional per-instance or per-task requested policy.
 func EffectiveApprovalPolicy(hostPolicy, requestedPolicy string) (string, error) {

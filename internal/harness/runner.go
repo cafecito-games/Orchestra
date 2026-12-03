@@ -133,10 +133,14 @@ func composePrompt(run protocol.Run, systemPrompt string) string {
 }
 
 func nativeClaudePermissionMode(approvalPolicy string) string {
-	if approvalPolicy == protocol.ApprovalPolicyBypass {
+	switch approvalPolicy {
+	case protocol.ApprovalPolicyBypass:
 		return "bypassPermissions"
+	case protocol.ApprovalPolicyAutoReadOnly:
+		return "plan"
+	default:
+		return "auto"
 	}
-	return "auto"
 }
 
 func nativeCodexSandboxArguments(approvalPolicy string) []string {
