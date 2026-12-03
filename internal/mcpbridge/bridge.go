@@ -1241,7 +1241,7 @@ func resolveHTTPURLFromEndpoint(endpoint string, relativeOrAbsolute string) (str
 	}
 	if parsedTarget.Scheme == "" && parsedTarget.Host == "" && strings.HasPrefix(parsedTarget.Path, "/") {
 		basePrefix := strings.TrimRight(parsedBase.Path, "/")
-		if basePrefix != "" && parsedTarget.Path != basePrefix && !strings.HasPrefix(parsedTarget.Path, basePrefix+"/") {
+		if basePrefix != "" {
 			targetCopy := *parsedTarget
 			targetCopy.Path = basePrefix + parsedTarget.Path
 			targetCopy.RawPath = ""

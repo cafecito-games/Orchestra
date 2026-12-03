@@ -311,6 +311,9 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	}
 
 	assert.Equal(t, "http://127.0.0.1", localstate.NormalizeEndpointURL("http://127.0.0.1:80/"))
+	assert.Equal(t, "http://master.example:8787", localstate.NormalizeEndpointURL("http://master.example:8787?"))
+	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("http://master.example:8787/control-agent?"))
+	assert.True(t, localstate.EndpointsMatch("http://master.example:8787?", "http://master.example:8787"))
 	assert.Equal(t, "https://example.com", localstate.NormalizeEndpointURL("https://Example.COM:443/"))
 	assert.Equal(t, "http://[::1]", localstate.NormalizeEndpointURL("http://[::1]:80"))
 	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
@@ -627,4 +630,32 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 	assert.Equal(t, legacyConnectionPath, activePath)
 	assert.Equal(t, legacyEndpoint, active.Endpoint)
 	assert.Equal(t, "legacy-master-token", active.Token)
+
+	// A single recycled-PID XDG slave pointing at a closed port yields to a reachable legacy slave.
+	require.NoError(t, os.Remove(xdgConnectionPath))
+	require.NoError(t, os.Remove(legacyConnectionPath))
+
+	_, err = localstate.WriteSlaveConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  xdgEndpoint, // already closed above
+		AuthMode:  "token",
+		Token:     "closed-xdg-slave-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+	legacySlavePath, err := localstate.WriteSlaveConnectionState(legacyConnectionPath, localstate.ConnectionState{
+		Endpoint:  legacyEndpoint, // still listening above
+		AuthMode:  "token",
+		Token:     "reachable-legacy-slave-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacySlavePath, activePath)
+	assert.Equal(t, legacyEndpoint, active.Endpoint)
+	assert.Equal(t, "reachable-legacy-slave-token", active.Token)
 }

@@ -919,10 +919,10 @@ func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
 			expected: "https://gateway.example/orchestra/api/artifacts/art-2/content",
 		},
 		{
-			name:     "does not double-prepend already prefixed path",
-			endpoint: "https://gateway.example/orchestra",
-			target:   "/orchestra/api/artifacts/art-3/content",
-			expected: "https://gateway.example/orchestra/api/artifacts/art-3/content",
+			name:     "unconditionally prepends /api reverse-proxy prefix before /api/artifacts path",
+			endpoint: "https://gateway.example/api",
+			target:   "/api/artifacts/art-3/content",
+			expected: "https://gateway.example/api/api/artifacts/art-3/content",
 		},
 		{
 			name:     "root endpoint without prefix",

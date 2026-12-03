@@ -263,8 +263,10 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 	parsed.Host = normalizeEndpointHost(parsed.Scheme, parsed.Host)
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	parsed.RawPath = ""
+	parsed.ForceQuery = false
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
+	parsed.RawFragment = ""
 	return strings.TrimRight(parsed.String(), "/")
 }
 
@@ -417,8 +419,13 @@ func ResolveActiveConnectionStateWithFallback(
 	if fallback.masterPIDAlive && (!anyLiveSlave || isEndpointTCPReachable(fallback.masterState.Endpoint, localMasterDialTimeout)) {
 		return fallback.masterState, fallback.masterPath, true, nil
 	}
-	// 3. Live slave in primary path.
+	// 3. Live slave in primary path (falling through to a reachable legacy slave if primary slave endpoint is closed).
 	if primary.hasLiveSlave {
+		if fallback.hasLiveSlave &&
+			!isEndpointTCPReachable(primary.bestLiveSlave.state.Endpoint, localMasterDialTimeout) &&
+			isEndpointTCPReachable(fallback.bestLiveSlave.state.Endpoint, localMasterDialTimeout) {
+			return fallback.bestLiveSlave.state, fallback.bestLiveSlave.path, true, nil
+		}
 		if primary.hasMaster && primary.masterState.ProcessID == 0 &&
 			parseStateTimestamp(primary.masterState.UpdatedAt).After(parseStateTimestamp(primary.bestLiveSlave.state.UpdatedAt)) {
 			return primary.masterState, primary.masterPath, true, nil
