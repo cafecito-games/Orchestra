@@ -203,6 +203,10 @@ func (client *Client) SetTarget(endpoint string, token string) {
 	client.token = token
 }
 
+func (client *Client) SetHTTPClient(httpClient *http.Client) {
+	client.httpClient = httpClient
+}
+
 func (client *Client) logf(format string, arguments ...any) {
 	client.loggerMutex.RLock()
 	logger := client.logger

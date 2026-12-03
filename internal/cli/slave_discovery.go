@@ -13,6 +13,7 @@ import (
 
 	"github.com/cafecito-games/Orchestra/internal/activitylog"
 	"github.com/cafecito-games/Orchestra/internal/localstate"
+	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/tailscaleauth"
 )
@@ -139,13 +140,26 @@ func tryResolveLocalMaster(
 		if err != nil || !found || discovered.Endpoint == "" {
 			continue
 		}
-		if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, configuration.HTTPClient, localMasterProbeTimeout); !ok {
+		probeClient := configuration.HTTPClient
+		if !configuration.TLSExplicit {
+			candidateClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0)
+			if tlsErr != nil {
+				continue
+			}
+			probeClient = candidateClient
+		}
+		if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, probeClient, localMasterProbeTimeout); !ok {
 			continue
 		}
 		configuration.ControlEndpoint = discovered.Endpoint
 		configuration.AuthMode = discovered.AuthMode
 		if !configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, tailscaleauth.AuthModeTailscale)) {
 			configuration.Token = discovered.Token
+		}
+		if !configuration.TLSExplicit {
+			configuration.TLSCACert = discovered.TLSCACert
+			configuration.TLSInsecure = discovered.TLSInsecure
+			configuration.HTTPClient = probeClient
 		}
 		logger.Info(
 			"discovery",

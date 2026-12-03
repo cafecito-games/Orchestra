@@ -263,8 +263,23 @@ func TestResolveConnectionFilePath_XDGAndDisabledPaths(t *testing.T) {
 	)
 	assert.Equal(
 		t,
-		filepath.Join(filepath.Dir(explicitFile), "my-connection.slave.json"),
+		filepath.Join(filepath.Dir(explicitFile), "my-connection.json.slave.json"),
 		localstate.SlaveConnectionFilePath(explicitFile),
+	)
+	clusterJSONPath := filepath.Join(t.TempDir(), "cluster.json")
+	clusterBackupPath := filepath.Join(filepath.Dir(clusterJSONPath), "cluster.backup")
+	assert.NotEqual(
+		t,
+		localstate.SlaveConnectionsDirectory(clusterJSONPath),
+		localstate.SlaveConnectionsDirectory(clusterBackupPath),
+		"filenames sharing a stem must have distinct slave directories",
+	)
+	assert.Equal(t, clusterJSONPath+".slaves", localstate.SlaveConnectionsDirectory(clusterJSONPath))
+	assert.Equal(t, clusterBackupPath+".slaves", localstate.SlaveConnectionsDirectory(clusterBackupPath))
+	assert.NotEqual(
+		t,
+		localstate.SlaveConnectionFilePath(clusterJSONPath),
+		localstate.SlaveConnectionFilePath(clusterBackupPath),
 	)
 }
 
@@ -277,15 +292,13 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	}{
 		{name: "http and ws with trailing slash", first: "http://100.77.10.50:8787", second: "ws://100.77.10.50:8787/", expected: true},
 		{name: "https and wss uppercase host", first: "https://Master.Tailnet.ts.net:8443/", second: "wss://master.tailnet.ts.net:8443", expected: true},
-		{name: "proxy prefix and control-agent suffix", first: "https://gateway.example.net/orchestra/", second: "wss://gateway.example.net/orchestra/control-agent", expected: true},
-		{name: "proxy prefix and orchestrator-client suffix", first: "https://gateway.example.net/orchestra", second: "wss://gateway.example.net/orchestra/orchestrator-client/", expected: true},
-		{name: "http proxy path named orchestrator-client matches ws control-agent leaf", first: "https://gateway.example.net/orchestrator-client", second: "wss://gateway.example.net/orchestrator-client/control-agent", expected: true},
+		{name: "control-agent path does not match base URL in generic EndpointsMatch", first: "https://gateway.example.net/orchestra/", second: "wss://gateway.example.net/orchestra/control-agent", expected: false},
 		{name: "http proxy path named orchestrator-client does not match root", first: "https://gateway.example.net/orchestrator-client", second: "https://gateway.example.net", expected: false},
 		{name: "different proxy prefixes", first: "https://gateway.example.net/orchestra", second: "https://gateway.example.net/other", expected: false},
 		{name: "implied http default port 80", first: "http://127.0.0.1", second: "http://127.0.0.1:80", expected: true},
 		{name: "implied https default port 443", first: "https://example.com", second: "https://example.com:443", expected: true},
 		{name: "implied ipv6 http default port 80", first: "http://[::1]", second: "http://[::1]:80", expected: true},
-		{name: "implied ipv6 https default port 443", first: "https://[::1]", second: "wss://[::1]:443/control-agent", expected: true},
+		{name: "implied ipv6 https default port 443", first: "https://[::1]", second: "wss://[::1]:443", expected: true},
 		{name: "non-default port 443 on http does not match 80", first: "http://127.0.0.1", second: "http://127.0.0.1:443", expected: false},
 		{name: "different hosts", first: "http://127.0.0.1:8787", second: "http://100.77.10.50:8787", expected: false},
 		{name: "different ports", first: "http://127.0.0.1:8787", second: "http://127.0.0.1:9999", expected: false},
@@ -301,15 +314,21 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "https://example.com", localstate.NormalizeEndpointURL("https://Example.COM:443/"))
 	assert.Equal(t, "http://[::1]", localstate.NormalizeEndpointURL("http://[::1]:80"))
 	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
-	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestrator-client"))
 	assert.Equal(t, "https://gateway.example.net/control-agent", localstate.NormalizeEndpointURL("https://gateway.example.net/control-agent/"))
-	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("wss://gateway.example.net/orchestra/control-agent"))
-	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("wss://gateway.example.net/orchestrator-client/control-agent"))
-	assert.Equal(t, "http://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("ws://gateway.example.net/orchestra/orchestrator-client/"))
-	assert.Equal(t, "http://100.77.10.50:8787", localstate.NormalizeEndpointURL("ws://100.77.10.50:8787/control-agent"))
-	assert.Equal(t, "https://100.77.10.50:8443", localstate.NormalizeEndpointURL("wss://100.77.10.50:8443/"))
+
+	// Control-agent base normalization strips /control-agent on both HTTP and WS schemes, never /orchestrator-client.
+	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("http://master.example:8787/control-agent"))
+	assert.Equal(t, "http://master.example:8787", localstate.NormalizeControlAgentBaseURL("ws://master.example:8787/control-agent/"))
+	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestra/control-agent"))
+	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestrator-client"))
+	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestrator-client/control-agent"))
+
+	// Orchestrator-client base normalization strips ONLY /orchestrator-client, never /control-agent.
+	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeOrchestratorClientBaseURL("wss://gateway.example.net/orchestra/orchestrator-client/"))
+	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeOrchestratorClientBaseURL("https://gateway.example.net/orchestra/orchestrator-client"))
+	assert.Equal(t, "https://gateway.example.net/orchestra/control-agent", localstate.NormalizeOrchestratorClientBaseURL("wss://gateway.example.net/orchestra/control-agent"))
 }
 
 func TestWriteConnectionState_ResolvesRelativeTLSCACertToAbsolutePath(t *testing.T) {
@@ -559,4 +578,15 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 	assert.Equal(t, xdgConnectionPath, activePath)
 	assert.Equal(t, xdgEndpoint, active.Endpoint)
 	assert.Equal(t, "xdg-master-token", active.Token)
+
+	// Even with NO slave running, a recycled PID on a closed primary XDG master falls through to a live legacy master.
+	require.NoError(t, localstate.RemoveSlaveConnectionState(xdgConnectionPath, os.Getpid()))
+	require.NoError(t, xdgListener.Close())
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacyConnectionPath, activePath)
+	assert.Equal(t, legacyEndpoint, active.Endpoint)
+	assert.Equal(t, "legacy-master-token", active.Token)
 }

@@ -126,17 +126,12 @@ func SlaveConnectionFilePath(connectionFilePath string) string {
 	if strings.EqualFold(baseName, "connection.json") {
 		return filepath.Join(directory, "slave-connection.json")
 	}
-	extension := filepath.Ext(baseName)
-	if extension == "" {
-		return filepath.Join(directory, baseName+".slave.json")
-	}
-	stem := strings.TrimSuffix(baseName, extension)
-	return filepath.Join(directory, stem+".slave"+extension)
+	return filepath.Join(directory, baseName+".slave.json")
 }
 
 // SlaveConnectionsDirectory returns the per-process slave discovery directory
-// derived from connectionFilePath so multiple standalone slaves under one
-// account never overwrite each other's advertisements.
+// derived from the full base name of connectionFilePath so filenames sharing a
+// stem (such as cluster.json and cluster.backup) never collide.
 func SlaveConnectionsDirectory(connectionFilePath string) string {
 	if IsDisabledConnectionFilePath(connectionFilePath) {
 		return ""
@@ -144,15 +139,7 @@ func SlaveConnectionsDirectory(connectionFilePath string) string {
 	trimmed := strings.TrimSpace(connectionFilePath)
 	directory := filepath.Dir(trimmed)
 	baseName := filepath.Base(trimmed)
-	if strings.EqualFold(baseName, "connection.json") {
-		return filepath.Join(directory, "slaves")
-	}
-	extension := filepath.Ext(baseName)
-	stem := strings.TrimSuffix(baseName, extension)
-	if stem == "" {
-		stem = baseName
-	}
-	return filepath.Join(directory, stem+".slaves")
+	return filepath.Join(directory, baseName+".slaves")
 }
 
 // SlaveProcessConnectionFilePath returns the per-process slave discovery record
@@ -249,9 +236,8 @@ func parseSlaveRecordProcessID(fileName string) (int, bool) {
 
 // NormalizeEndpointURL converts an HTTP or WebSocket Orchestra endpoint into a
 // canonical http(s)://host[:port][/prefix] URL, stripping implied default ports
-// (:80 / :443), preserving HTTP(S) reverse-proxy path prefixes, and stripping
-// control WebSocket leaf suffixes (/control-agent, /orchestrator-client) only
-// when the input scheme is ws:// or wss://.
+// (:80 / :443), preserving the full path prefix, and trimming trailing slashes,
+// query strings, and fragments.
 func NormalizeEndpointURL(rawEndpoint string) string {
 	trimmed := strings.TrimSpace(rawEndpoint)
 	if trimmed == "" {
@@ -265,37 +251,49 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 	if err != nil || parsed.Host == "" {
 		return strings.TrimRight(trimmed, "/")
 	}
-	originalScheme := strings.ToLower(parsed.Scheme)
-	isWebSocket := false
-	switch originalScheme {
-	case "ws":
+	switch strings.ToLower(parsed.Scheme) {
+	case "ws", "http":
 		parsed.Scheme = "http"
-		isWebSocket = true
-	case "http":
-		parsed.Scheme = "http"
-	case "wss":
-		parsed.Scheme = "https"
-		isWebSocket = true
-	case "https":
+	case "wss", "https":
 		parsed.Scheme = "https"
 	default:
-		parsed.Scheme = originalScheme
+		parsed.Scheme = strings.ToLower(parsed.Scheme)
 	}
 	parsed.Host = normalizeEndpointHost(parsed.Scheme, parsed.Host)
-	cleanPath := strings.TrimRight(parsed.Path, "/")
-	if isWebSocket {
-		for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
-			if prefix, found := strings.CutSuffix(cleanPath, leafSuffix); found {
-				cleanPath = strings.TrimRight(prefix, "/")
-				break
-			}
-		}
-	}
-	parsed.Path = cleanPath
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	parsed.RawPath = ""
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return strings.TrimRight(parsed.String(), "/")
+}
+
+// NormalizeControlAgentBaseURL normalizes a slave control-agent endpoint into
+// its Orchestra master HTTP(S) base URL by stripping a single trailing
+// /control-agent path segment on both HTTP(S) and WS(S) schemes.
+func NormalizeControlAgentBaseURL(rawEndpoint string) string {
+	return stripSingleTrailingPathSegment(NormalizeEndpointURL(rawEndpoint), "/control-agent")
+}
+
+// NormalizeOrchestratorClientBaseURL normalizes an MCP bridge endpoint into
+// its Orchestra master HTTP(S) base URL by stripping a single trailing
+// /orchestrator-client path segment (never /control-agent).
+func NormalizeOrchestratorClientBaseURL(rawEndpoint string) string {
+	return stripSingleTrailingPathSegment(NormalizeEndpointURL(rawEndpoint), "/orchestrator-client")
+}
+
+func stripSingleTrailingPathSegment(normalizedURL string, suffix string) string {
+	if normalizedURL == "" {
+		return ""
+	}
+	parsed, err := url.Parse(normalizedURL)
+	if err != nil || parsed.Host == "" {
+		return normalizedURL
+	}
+	if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
+		parsed.Path = strings.TrimRight(prefix, "/")
+		return strings.TrimRight(parsed.String(), "/")
+	}
+	return normalizedURL
 }
 
 func normalizeEndpointHost(scheme string, rawHost string) string {
@@ -412,9 +410,10 @@ func ResolveActiveConnectionStateWithFallback(
 	}
 
 	anyLiveSlave := primary.hasLiveSlave || fallback.hasLiveSlave
+	primaryHasFallback := anyLiveSlave || fallback.masterPIDAlive
 
 	// 1. Live local master in primary path.
-	if primary.masterPIDAlive && (!anyLiveSlave || isEndpointTCPReachable(primary.masterState.Endpoint, localMasterDialTimeout)) {
+	if primary.masterPIDAlive && (!primaryHasFallback || isEndpointTCPReachable(primary.masterState.Endpoint, localMasterDialTimeout)) {
 		return primary.masterState, primary.masterPath, true, nil
 	}
 	// 2. Live local master in legacy fallback path.

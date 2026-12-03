@@ -155,7 +155,10 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			configuration.ConnectionFilePath,
 			configuration.LegacyConnectionFilePath,
 		); readErr == nil && hasDiscoveredState {
-			sameEndpoint := !configuration.EndpointExplicit || localstate.EndpointsMatch(configuration.Endpoint, discoveredState.Endpoint)
+			sameEndpoint := !configuration.EndpointExplicit || localstate.EndpointsMatch(
+				localstate.NormalizeOrchestratorClientBaseURL(configuration.Endpoint),
+				discoveredState.Endpoint,
+			)
 			if !configuration.EndpointExplicit && discoveredState.Endpoint != "" {
 				configuration.Endpoint = discoveredState.Endpoint
 			}
@@ -195,7 +198,10 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	if tlsCACert != "" || tlsInsecure {
 		httpClient, tlsErr := protocol.BuildHTTPClient(tlsCACert, tlsInsecure, 0)
 		if tlsErr != nil {
-			return Configuration{}, tlsErr
+			if configuration.TLSExplicit {
+				return Configuration{}, tlsErr
+			}
+			httpClient = &http.Client{}
 		}
 		configuration.HTTPClient = httpClient
 	}
@@ -1152,7 +1158,10 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 			bridge.configuration.LegacyConnectionFilePath,
 		)
 		if err == nil && found {
-			sameEndpoint := !bridge.configuration.EndpointExplicit || localstate.EndpointsMatch(endpoint, discovered.Endpoint)
+			sameEndpoint := !bridge.configuration.EndpointExplicit || localstate.EndpointsMatch(
+				localstate.NormalizeOrchestratorClientBaseURL(endpoint),
+				discovered.Endpoint,
+			)
 			if !bridge.configuration.EndpointExplicit && discovered.Endpoint != "" {
 				endpoint = discovered.Endpoint
 			}

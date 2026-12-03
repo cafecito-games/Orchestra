@@ -431,6 +431,9 @@ func runSlave(
 			return 1
 		}
 		runtimeWorker.Client.SetTarget(configuration.ControlEndpoint, configuration.Token)
+		if configuration.HTTPClient != nil {
+			runtimeWorker.Client.SetHTTPClient(configuration.HTTPClient)
+		}
 		logger = logger.WithSecrets(configuration.Token)
 	}
 
@@ -461,7 +464,7 @@ func runSlave(
 		var advertiseMutex sync.Mutex
 		var lastAdvertisedEndpoint string
 		runtimeWorker.Client.SetOnAdmitted(func(admittedEndpoint string, admittedToken string) {
-			normalizedEndpoint := localstate.NormalizeEndpointURL(admittedEndpoint)
+			normalizedEndpoint := localstate.NormalizeControlAgentBaseURL(admittedEndpoint)
 			if normalizedEndpoint == "" {
 				return
 			}

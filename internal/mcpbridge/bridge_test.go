@@ -832,3 +832,62 @@ func TestBridgeReconnectDropsInsecureTLSClientWhenSwitchingToStrictRemoteMaster(
 	}
 	require.Error(t, dialErr, "strict remote target must reject untrusted TLS certificate rather than reusing InsecureSkipVerify")
 }
+
+func TestBridgeDoesNotLeakTokenForControlAgentEndpointAndSurvivesMissingDiscoveredCA(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	require.NotEmpty(t, connectionFilePath)
+
+	// 1. Discovered Master A is at https://gateway.example/orchestra with a bearer token.
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:  "https://gateway.example/orchestra",
+		AuthMode:  "token",
+		Token:     "master-a-secret-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	// Explicit --endpoint pointing at wss://gateway.example/orchestra/control-agent must NOT match Master A
+	// and must NOT inherit Master A's bearer token.
+	mismatchedConfig, err := ParseConfiguration(
+		[]string{"--endpoint", "wss://gateway.example/orchestra/control-agent"},
+		lookupEnvironment,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, mismatchedConfig.Token, "must not borrow Master A token for /control-agent endpoint")
+
+	// Matching /orchestrator-client endpoint DOES inherit Master A's token.
+	matchingConfig, err := ParseConfiguration(
+		[]string{"--endpoint", "wss://gateway.example/orchestra/orchestrator-client"},
+		lookupEnvironment,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "master-a-secret-token", matchingConfig.Token)
+
+	// 2. A stale discovered slave record referencing a deleted/nonexistent CA file must NOT crash ParseConfiguration.
+	require.NoError(t, os.Remove(connectionFilePath))
+	missingCAPath := filepath.Join(t.TempDir(), "deleted-ca.pem")
+	staleSlavePath := localstate.SlaveProcessConnectionFilePath(connectionFilePath, 99999997)
+	require.NoError(t, localstate.WriteConnectionState(staleSlavePath, localstate.ConnectionState{
+		Endpoint:  "https://100.77.10.50:8787",
+		AuthMode:  "token",
+		Token:     "stale-slave-token",
+		TLSCACert: missingCAPath,
+		ProcessID: 99999997,
+		Source:    localstate.ConnectionSourceSlave,
+	}))
+
+	startupConfig, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err, "stale discovered CA file must not fail orchestra mcp startup")
+	assert.False(t, startupConfig.TLSExplicit)
+
+	// Explicit --tls-ca pointing to a missing file MUST still fail fast.
+	_, explicitErr := ParseConfiguration([]string{"--tls-ca", missingCAPath}, lookupEnvironment)
+	require.Error(t, explicitErr)
+}

@@ -323,7 +323,10 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			discovered, found, readErr = localstate.ReadConnectionState(configuration.LegacyConnectionFilePath)
 		}
 		if readErr == nil && found {
-			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(configuration.ControlEndpoint, discovered.Endpoint)
+			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(
+				localstate.NormalizeControlAgentBaseURL(configuration.ControlEndpoint),
+				discovered.Endpoint,
+			)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				configuration.ControlEndpoint = strings.TrimSpace(discovered.Endpoint)
 			}

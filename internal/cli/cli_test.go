@@ -5,10 +5,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2262,4 +2269,181 @@ func TestCLISlaveDisconnectRemovesDiscoveryRecordWhileOtherSlaveRemains(t *testi
 
 	cancelSlave()
 	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
+}
+
+func TestCLISlaveControlAgentEndpointPublishesBaseURLAndLegacyTLSDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	installFakeClaudeOnPath(t)
+
+	// 1. Passing --endpoint http://<host>/control-agent publishes http://<host> (not /control-agent)
+	// so zero-flag `orchestra status` reaches /api/status cleanly.
+	remoteMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "control-agent-strip-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "remote-control-agent"),
+		ConnectionFilePath: "none",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = remoteMaster.Shutdown(t.Context())
+	})
+
+	hostHome := t.TempDir()
+	hostXDGData := filepath.Join(t.TempDir(), "xdg-data")
+	hostEnvironment := map[string]string{
+		"HOME":          hostHome,
+		"XDG_DATA_HOME": hostXDGData,
+		"NO_COLOR":      "1",
+	}
+	hostLookup := func(name string) (string, bool) {
+		value, found := hostEnvironment[name]
+		return value, found
+	}
+
+	slaveContext, cancelSlave := context.WithCancel(t.Context())
+	defer cancelSlave()
+	var slaveStdout, slaveStderr synchronizedBuffer
+	slaveDone := make(chan int, 1)
+	go func() {
+		slaveDone <- cli.Run(
+			slaveContext,
+			[]string{
+				"slave",
+				"--endpoint", remoteMaster.BaseURL + "/control-agent",
+				"--token", remoteMaster.Token,
+				"--id", "control-agent-worker",
+				"--workspace-root", t.TempDir(),
+				"--data-root", filepath.Join(t.TempDir(), "slave-data"),
+			},
+			nil,
+			&slaveStdout,
+			&slaveStderr,
+			hostLookup,
+		)
+	}()
+
+	connectionPath := localstate.ResolveConnectionFilePath(hostLookup)
+	perPIDSlavePath := localstate.SlaveProcessConnectionFilePath(connectionPath, os.Getpid())
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(perPIDSlavePath)
+		return readErr == nil && found && state.Endpoint == remoteMaster.BaseURL
+	}, 10*time.Second, 25*time.Millisecond, "slave stderr:\n%s", slaveStderr.String())
+
+	var statusStdout, statusStderr bytes.Buffer
+	statusCode := cli.Run(t.Context(), []string{"status"}, nil, &statusStdout, &statusStderr, hostLookup)
+	require.Equal(t, 0, statusCode, statusStderr.String())
+	assert.Contains(t, statusStdout.String(), "control-agent-worker")
+
+	cancelSlave()
+	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
+
+	// 2. Primary XDG connection.json points to a dead HTTP master, while legacy ~/.local/share/orchestra/connection.json
+	// points to a live self-signed HTTPS master (TLSInsecure=true). `orchestra slave` with zero flags must probe
+	// the legacy HTTPS master using the legacy record's TLSInsecure client and connect cleanly.
+	certPath, keyPath := generateSelfSignedLoopbackTLSCertificate(t)
+	legacyHome := t.TempDir()
+	legacyXDGData := filepath.Join(t.TempDir(), "legacy-xdg-data")
+	legacyMasterPath := filepath.Join(legacyHome, ".local", "share", "orchestra", "connection.json")
+	primaryXDGMasterPath := filepath.Join(legacyXDGData, "orchestra", "connection.json")
+
+	legacyTLSMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "legacy-tls-master-token",
+		TokenExplicit:      true,
+		TLSCertPath:        certPath,
+		TLSKeyPath:         keyPath,
+		DataDirectory:      filepath.Join(t.TempDir(), "legacy-tls-master"),
+		ConnectionFilePath: legacyMasterPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = legacyTLSMaster.Shutdown(t.Context())
+	})
+
+	// Seed primary XDG connection.json with a closed HTTP endpoint.
+	var listenConfig net.ListenConfig
+	closedListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadEndpoint := "http://" + closedListener.Addr().String()
+	require.NoError(t, closedListener.Close())
+	require.NoError(t, localstate.WriteConnectionState(primaryXDGMasterPath, localstate.ConnectionState{
+		Endpoint:    deadEndpoint,
+		AuthMode:    "token",
+		Token:       "dead-http-token",
+		TLSInsecure: false,
+		ProcessID:   99999996,
+		Source:      localstate.ConnectionSourceMaster,
+	}))
+
+	legacyEnv := map[string]string{
+		"HOME":          legacyHome,
+		"XDG_DATA_HOME": legacyXDGData,
+		"NO_COLOR":      "1",
+	}
+	legacyLookup := func(name string) (string, bool) {
+		value, found := legacyEnv[name]
+		return value, found
+	}
+
+	tlsSlaveContext, cancelTLSSlave := context.WithCancel(t.Context())
+	defer cancelTLSSlave()
+	var tlsSlaveStdout, tlsSlaveStderr synchronizedBuffer
+	tlsSlaveDone := make(chan int, 1)
+	go func() {
+		tlsSlaveDone <- cli.Run(
+			tlsSlaveContext,
+			[]string{
+				"slave",
+				"--id", "legacy-tls-worker",
+				"--workspace-root", t.TempDir(),
+				"--data-root", filepath.Join(t.TempDir(), "legacy-tls-slave-data"),
+			},
+			nil,
+			&tlsSlaveStdout,
+			&tlsSlaveStderr,
+			legacyLookup,
+		)
+	}()
+
+	require.Eventually(t, func() bool {
+		var nodesOut, nodesErr bytes.Buffer
+		code := cli.Run(t.Context(), []string{"nodes", "--json"}, nil, &nodesOut, &nodesErr, legacyLookup)
+		return code == 0 && strings.Contains(nodesOut.String(), `"id": "legacy-tls-worker"`) && strings.Contains(nodesOut.String(), `"status": "online"`)
+	}, 10*time.Second, 50*time.Millisecond, "tls slave stderr:\n%s", tlsSlaveStderr.String())
+
+	cancelTLSSlave()
+	require.Equal(t, 0, <-tlsSlaveDone, tlsSlaveStderr.String())
+}
+
+func generateSelfSignedLoopbackTLSCertificate(t *testing.T) (string, string) {
+	t.Helper()
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-1 * time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	require.NoError(t, err)
+	keyDERBytes, err := x509.MarshalECPrivateKey(privateKey)
+	require.NoError(t, err)
+
+	directory := t.TempDir()
+	certPath := filepath.Join(directory, "cert.pem")
+	keyPath := filepath.Join(directory, "key.pem")
+	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes}), 0o600))
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDERBytes}), 0o600))
+	return certPath, keyPath
 }
