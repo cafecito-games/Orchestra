@@ -211,6 +211,17 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectedOptionID:   "allow-once-1",
 		},
 		{
+			name:              "read kind with path containing elicitation auto-approved in writable workspace",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "read",
+			title:             "Read file",
+			rawInput:          json.RawMessage(`{"path":"docs/elicitation.md"}`),
+			readOnlyWorkspace: false,
+			options:           standardOptions,
+			expectAutoApprove: true,
+			expectedOptionID:  "allow-once-1",
+		},
+		{
 			name:              "search kind auto-approved in writable workspace",
 			harnessID:         protocol.HarnessClaudeCLI,
 			kind:              "search",
@@ -500,6 +511,25 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectedOptionID:  "allow-once-1",
 		},
 		{
+			name:              "unqualified rawInput tool without orchestra_hub server escalates in read-only workspace",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "MCP tool call",
+			rawInput:          json.RawMessage(`{"tool":"get_task_context"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "unqualified title without orchestra_hub server escalates in read-only workspace",
+			harnessID:         protocol.HarnessCodexCLI,
+			kind:              "other",
+			title:             "Call MCP tool get_task_context",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
 			name:              "non-orchestra server with matching tool name escalates in read-only workspace",
 			harnessID:         protocol.HarnessCodexCLI,
 			kind:              "other",
@@ -670,6 +700,24 @@ func TestRunner_ApprovalPolicyCeilingEnforcement(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds worker ceiling")
+
+	claudeRunner := NewRunner([]protocol.HarnessProfile{{
+		ID:         protocol.HarnessClaudeCLI,
+		Available:  true,
+		Transports: []string{protocol.TransportACP, protocol.TransportNativeCLI},
+	}}).WithApprovalPolicies(ApprovalPolicies{
+		protocol.HarnessClaudeCLI: protocol.ApprovalPolicyAuto,
+	})
+	_, err = claudeRunner.Execute(t.Context(), Invocation{
+		Run: protocol.Run{
+			ID:             "run-claude-native-manual",
+			HarnessID:      protocol.HarnessClaudeCLI,
+			Transport:      protocol.TransportNativeCLI,
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `native transport cannot enforce approvalPolicy "manual"`)
 }
 
 func TestAutoReadOnlyLocalPermission_CorrelatedReadOmittingKindAutoApproves(t *testing.T) {

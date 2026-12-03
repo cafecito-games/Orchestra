@@ -27,6 +27,7 @@ type SubmittedTaskSpec struct {
 	Requirements      protocol.ExecutionRequirements `json:"requirements"`
 	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
+	Pin               *protocol.PlacementOverride    `json:"pin,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
 }
 
@@ -39,7 +40,7 @@ func (specification *SubmittedTaskSpec) UnmarshalJSON(data []byte) error {
 	if decoded.Requirements.Workspace != nil {
 		if decoded.Requirements.Workspace.Writable {
 			decoded.Requirements.Workspace.ExplicitReadOnly = false
-		} else if rawRequirementsWorkspaceHasWritableKey(data) {
+		} else if rawRequirementsWorkspaceHasExplicitWritableFalse(data) {
 			decoded.Requirements.Workspace.ExplicitReadOnly = true
 		}
 	}
@@ -70,6 +71,7 @@ type DelegateTaskInput struct {
 	Requirements      protocol.ExecutionRequirements `json:"requirements"`
 	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
+	Pin               *protocol.PlacementOverride    `json:"pin,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
 }
 
@@ -82,7 +84,7 @@ func (input *DelegateTaskInput) UnmarshalJSON(data []byte) error {
 	if decoded.Requirements.Workspace != nil {
 		if decoded.Requirements.Workspace.Writable {
 			decoded.Requirements.Workspace.ExplicitReadOnly = false
-		} else if rawRequirementsWorkspaceHasWritableKey(data) {
+		} else if rawRequirementsWorkspaceHasExplicitWritableFalse(data) {
 			decoded.Requirements.Workspace.ExplicitReadOnly = true
 		}
 	}
@@ -90,7 +92,7 @@ func (input *DelegateTaskInput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func rawRequirementsWorkspaceHasWritableKey(rawPayload []byte) bool {
+func rawRequirementsWorkspaceHasExplicitWritableFalse(rawPayload []byte) bool {
 	var envelope struct {
 		Requirements struct {
 			Workspace map[string]json.RawMessage `json:"workspace"`
@@ -99,8 +101,15 @@ func rawRequirementsWorkspaceHasWritableKey(rawPayload []byte) bool {
 	if err := json.Unmarshal(rawPayload, &envelope); err != nil {
 		return false
 	}
-	_, hasWritable := envelope.Requirements.Workspace["writable"]
-	return hasWritable
+	rawWritable, hasWritable := envelope.Requirements.Workspace["writable"]
+	if !hasWritable {
+		return false
+	}
+	var parsed *bool
+	if err := json.Unmarshal(rawWritable, &parsed); err != nil {
+		return false
+	}
+	return parsed != nil && !*parsed
 }
 
 type TaskCompletionInput struct {
@@ -389,16 +398,46 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				if executionMode != protocol.TaskExecutionModeClaimable {
 					return invalidRequest(fmt.Sprintf("task[%d] relay mode only supports executionMode %q", index, protocol.TaskExecutionModeClaimable))
 				}
-				if taskSpecification.InstanceID != "" || taskSpecification.PlacementOverride != nil || taskSpecification.Requirements.Workspace != nil {
+				if taskSpecification.InstanceID != "" || taskSpecification.PlacementOverride != nil || taskSpecification.Pin != nil || taskSpecification.Requirements.Workspace != nil {
 					return forbiddenError(fmt.Sprintf("task[%d] remote execution placement and workspace mutations are unavailable in relay mode", index))
 				}
 			}
 
-			placementInstanceID := taskSpecification.InstanceID
-			if placementInstanceID == "" && taskSpecification.PlacementOverride != nil && taskSpecification.PlacementOverride.InstanceID != "" {
-				placementInstanceID = taskSpecification.PlacementOverride.InstanceID
+			var effectivePlacementOverride *protocol.PlacementOverride
+			if taskSpecification.PlacementOverride != nil {
+				overrideCopy := *taskSpecification.PlacementOverride
+				effectivePlacementOverride = &overrideCopy
 			}
-			if executionMode == protocol.TaskExecutionModeClaimable && (placementInstanceID != "" || taskSpecification.PlacementOverride != nil) {
+			if taskSpecification.Pin != nil {
+				if effectivePlacementOverride == nil {
+					pinCopy := *taskSpecification.Pin
+					effectivePlacementOverride = &pinCopy
+				} else {
+					if taskSpecification.Pin.InstanceID != "" {
+						if effectivePlacementOverride.InstanceID != "" && effectivePlacementOverride.InstanceID != taskSpecification.Pin.InstanceID {
+							return invalidRequest(fmt.Sprintf("task[%d] pin.instanceId conflicts with placementOverride.instanceId", index))
+						}
+						effectivePlacementOverride.InstanceID = taskSpecification.Pin.InstanceID
+					}
+					if taskSpecification.Pin.NodeID != "" {
+						if effectivePlacementOverride.NodeID != "" && effectivePlacementOverride.NodeID != taskSpecification.Pin.NodeID {
+							return invalidRequest(fmt.Sprintf("task[%d] pin.nodeId conflicts with placementOverride.nodeId", index))
+						}
+						effectivePlacementOverride.NodeID = taskSpecification.Pin.NodeID
+					}
+				}
+			}
+
+			placementInstanceID := taskSpecification.InstanceID
+			if effectivePlacementOverride != nil && effectivePlacementOverride.InstanceID != "" {
+				if placementInstanceID != "" && placementInstanceID != effectivePlacementOverride.InstanceID {
+					return invalidRequest(fmt.Sprintf("task[%d] instanceId conflicts with pin/placementOverride instanceId", index))
+				}
+				if placementInstanceID == "" {
+					placementInstanceID = effectivePlacementOverride.InstanceID
+				}
+			}
+			if executionMode == protocol.TaskExecutionModeClaimable && (placementInstanceID != "" || effectivePlacementOverride != nil) {
 				return invalidRequest(fmt.Sprintf("task[%d] claimable tasks cannot specify instanceId or placementOverride", index))
 			}
 			taskApprovalPolicy, approvalPolicyErr := resolveRequestedApprovalPolicy(
@@ -455,7 +494,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 									hostPolicy,
 								))
 							}
-							if !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectiveTaskPolicy) {
+							if !protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, effectiveTaskPolicy) {
 								return invalidRequest(fmt.Sprintf(
 									"task[%d] requested approvalPolicy %q is not supported by harness %s over transport %s",
 									index,
@@ -484,7 +523,9 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				}
 			}
 
-			if workspaceErr := validateSubmittedTaskWorkspaceInState(state, threadID, index, taskSpecification, placementInstanceID); workspaceErr != nil {
+			validatedSpecification := taskSpecification
+			validatedSpecification.PlacementOverride = effectivePlacementOverride
+			if workspaceErr := validateSubmittedTaskWorkspaceInState(state, threadID, index, validatedSpecification, placementInstanceID); workspaceErr != nil {
 				return workspaceErr
 			}
 
@@ -503,7 +544,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				MaxAttempts:         maxAttempts,
 				Dependencies:        dependencies,
 				Requirements:        taskRequirements,
-				PlacementOverride:   taskSpecification.PlacementOverride,
+				PlacementOverride:   effectivePlacementOverride,
 				PlacementInstanceID: placementInstanceID,
 				CreatedAt:           nowText,
 				UpdatedAt:           nowText,
@@ -599,6 +640,7 @@ func (service *Service) DelegateTask(caller CallerIdentity, input DelegateTaskIn
 			Requirements:      input.Requirements,
 			ApprovalPolicy:    input.ApprovalPolicy,
 			PlacementOverride: input.PlacementOverride,
+			Pin:               input.Pin,
 			InstanceID:        input.InstanceID,
 		}},
 	})

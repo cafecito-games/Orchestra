@@ -255,7 +255,8 @@ func (runner *Runner) Execute(operationContext context.Context, invocation Invoc
 		if err := runner.nativeTransportAdmitted(invocation.Run.HarnessID); err != nil {
 			return "", err
 		}
-		if !protocol.TransportSupportsApprovalPolicy(invocation.Run.HarnessID, TransportNative, invocation.approvalPolicy) {
+		if !protocol.TransportSupportsApprovalPolicy(invocation.Run.HarnessID, TransportNative, invocation.approvalPolicy) ||
+			!protocol.TransportSupportsRequestedApprovalPolicy(invocation.Run.HarnessID, TransportNative, invocation.Run.ApprovalPolicy) {
 			return "", fmt.Errorf("%w: harness %s native transport cannot enforce approvalPolicy %q", ErrDriverUnavailable, invocation.Run.HarnessID, invocation.approvalPolicy)
 		}
 		return runner.native.Execute(operationContext, runner.beginning(invocation, protocol.RunTransportSelection{RequestedTransport: TransportNative, SelectedTransport: TransportNative}, nil))
@@ -270,7 +271,8 @@ func (runner *Runner) executeACP(operationContext context.Context, invocation In
 	harnessID := invocation.Run.HarnessID
 	permitted := invocation.Resume == nil &&
 		runner.fallbackPermitted(harnessID, invocation.FallbackTransport) &&
-		protocol.TransportSupportsApprovalPolicy(harnessID, TransportNative, invocation.approvalPolicy)
+		protocol.TransportSupportsApprovalPolicy(harnessID, TransportNative, invocation.approvalPolicy) &&
+		protocol.TransportSupportsRequestedApprovalPolicy(harnessID, TransportNative, invocation.Run.ApprovalPolicy)
 	if err := runner.acpAvailable(harnessID); err != nil {
 		if permitted {
 			return runner.fallBack(operationContext, invocation, protocol.FallbackACPAdapterUnavailable)

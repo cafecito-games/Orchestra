@@ -124,6 +124,23 @@ func TransportSupportsApprovalPolicy(harnessID, transport, approvalPolicy string
 	return transport == TransportACP && harnessID != HarnessAntigravityCLI
 }
 
+// TransportSupportsRequestedApprovalPolicy reports whether harnessID running over transport
+// can enforce an explicitly requested approvalPolicy override. In addition to the base
+// transport checks, native Claude CLI (--print --permission-prompts none) runs in auto
+// permission mode and cannot enforce explicit interactive manual approvals.
+func TransportSupportsRequestedApprovalPolicy(harnessID, transport, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return true
+	}
+	if !TransportSupportsApprovalPolicy(harnessID, transport, requestedPolicy) {
+		return false
+	}
+	if requestedPolicy == ApprovalPolicyManual && harnessID == HarnessClaudeCLI && transport == TransportNativeCLI {
+		return false
+	}
+	return true
+}
+
 // EffectiveApprovalPolicy resolves the approval policy for a run given the worker host ceiling
 // and an optional per-instance or per-task requested policy.
 func EffectiveApprovalPolicy(hostPolicy, requestedPolicy string) (string, error) {

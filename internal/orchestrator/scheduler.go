@@ -564,7 +564,9 @@ func (service *Service) findReusableResident(
 			continue
 		}
 		effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(nodeHarnessApprovalPolicy(node, allocation.HarnessID), requestedRunPolicy)
-		if policyErr != nil || !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) {
+		if policyErr != nil ||
+			!protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) ||
+			!protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
 			continue
 		}
 
@@ -975,7 +977,7 @@ func (service *Service) selectOfferingForRequirements(
 				continue
 			}
 
-			if chooseTransport(harnessProfile, effectiveRequirements, "") == "" {
+			if chooseTransport(harnessProfile, effectiveRequirements, "", "") == "" {
 				continue
 			}
 
@@ -991,7 +993,7 @@ func (service *Service) selectOfferingForRequirements(
 				continue
 			}
 
-			selectedTransport := chooseTransport(harnessProfile, effectiveRequirements, effectivePolicy)
+			selectedTransport := chooseTransport(harnessProfile, effectiveRequirements, effectivePolicy, effectiveRequirements.ApprovalPolicy)
 			if selectedTransport == "" {
 				approvalPolicyRejected = true
 				if rejectedApprovalPolicy == "" {
@@ -1104,10 +1106,12 @@ func (service *Service) hasProvisioningCompatibleInstance(
 				continue
 			}
 			effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(nodeHarnessApprovalPolicy(node, allocation.HarnessID), requestedRunPolicy)
-			if policyErr != nil || !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) {
+			if policyErr != nil ||
+				!protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) ||
+				!protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
 				continue
 			}
-		} else if requestedRunPolicy != "" && !protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
+		} else if requestedRunPolicy != "" && !protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
 			continue
 		}
 		requiresResolvedWorkspace := (requirements.Workspace != nil && (requirements.Workspace.Path != "" || requirements.Workspace.Repository != "" || requirements.Workspace.SourceLeaseID != "")) || instance.AutoManaged
@@ -1450,13 +1454,19 @@ func chooseModelForOffering(
 	return "default", false
 }
 
-func chooseTransport(profile protocol.HarnessProfile, requirements protocol.ExecutionRequirements, effectivePolicy string) string {
+func chooseTransport(profile protocol.HarnessProfile, requirements protocol.ExecutionRequirements, effectivePolicy, requestedPolicy string) string {
 	offered := profile.Transports
 	if len(offered) == 0 {
 		offered = []string{protocol.TransportNativeCLI}
 	}
 	supportsPolicy := func(transport string) bool {
-		return effectivePolicy == "" || protocol.TransportSupportsApprovalPolicy(profile.ID, transport, effectivePolicy)
+		if effectivePolicy != "" && !protocol.TransportSupportsApprovalPolicy(profile.ID, transport, effectivePolicy) {
+			return false
+		}
+		if requestedPolicy != "" && !protocol.TransportSupportsRequestedApprovalPolicy(profile.ID, transport, requestedPolicy) {
+			return false
+		}
+		return true
 	}
 	if len(requirements.Transports) > 0 {
 		for _, requested := range requirements.Transports {

@@ -526,6 +526,61 @@ func TestApprovalPolicy_ProjectProfilePersistsOnInstanceAndPathOnlyWorkspaceIsNo
 	require.Error(t, escalateErr)
 	assert.Contains(t, escalateErr.Error(), "exceeds pinned instance")
 
+	// Submitting via hub MCP "pin": {"instanceId": ...} must enforce the pinned instance ceiling
+	// and reject conflicting instanceId vs pin.instanceId.
+	var pinnedViaPinInput SubmitTasksInput
+	rawPinPayload, err := json.Marshal(map[string]any{
+		"threadId":       thread.ID,
+		"idempotencyKey": "submit-via-pin-escalate",
+		"tasks": []map[string]any{{
+			"title":          "Escalate via pin",
+			"instructions":   "Should fail against pinned instance manual policy",
+			"approvalPolicy": protocol.ApprovalPolicyBypass,
+			"pin": map[string]any{
+				"instanceId": spawned.Instance.ID,
+			},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawPinPayload, &pinnedViaPinInput))
+	_, pinEscalateErr := service.SubmitTasks(caller, pinnedViaPinInput)
+	require.Error(t, pinEscalateErr)
+	assert.Contains(t, pinEscalateErr.Error(), "exceeds pinned instance")
+
+	_, pinConflictErr := service.SubmitTasks(caller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "submit-via-pin-conflict",
+		Tasks: []SubmittedTaskSpec{{
+			Title:        "Conflicting pin",
+			Instructions: "Should fail",
+			InstanceID:   spawned.Instance.ID,
+			Pin:          &protocol.PlacementOverride{InstanceID: "inst-other"},
+		}},
+	})
+	require.Error(t, pinConflictErr)
+	assert.Contains(t, pinConflictErr.Error(), "conflicts")
+
+	// Null writable ("writable": null) must NOT be treated as explicit writable:false.
+	var nullWritableSpawn SpawnInstanceInput
+	require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+		`{"threadId":%q,"idempotencyKey":"null-writable-spawn","requirements":{"workspace":{"path":%q,"writable":null}}}`,
+		thread.ID,
+		workspaceRoot,
+	), &nullWritableSpawn))
+	require.NotNil(t, nullWritableSpawn.Requirements)
+	require.NotNil(t, nullWritableSpawn.Requirements.Workspace)
+	assert.False(t, nullWritableSpawn.Requirements.Workspace.ExplicitReadOnly)
+	assert.False(t, nullWritableSpawn.Requirements.Workspace.IsExplicitlyReadOnly())
+
+	var nullWritableTask SubmittedTaskSpec
+	require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+		`{"title":"Null writable","instructions":"Check","requirements":{"workspace":{"path":%q,"writable":null}}}`,
+		workspaceRoot,
+	), &nullWritableTask))
+	require.NotNil(t, nullWritableTask.Requirements.Workspace)
+	assert.False(t, nullWritableTask.Requirements.Workspace.ExplicitReadOnly)
+	assert.False(t, nullWritableTask.Requirements.Workspace.IsExplicitlyReadOnly())
+
 	// Spawning an instance with a path-only workspace (omitting writable) must remain non-read-only
 	// even after State.Clone() persistence round-trips.
 	var pathOnlySpawnInput SpawnInstanceInput
@@ -1084,6 +1139,63 @@ func TestApprovalPolicy_ChooseTransportFiltersByEffectivePolicy(t *testing.T) {
 	})
 	require.Error(t, antigravityROErr)
 	assert.Contains(t, antigravityROErr.Error(), "cannot enforce approvalPolicy")
+
+	// Explicit approvalPolicy: "manual" on a Claude auto worker must reject native-cli and select acp-v1 when offered.
+	t.Run("claude auto worker rejects native-cli for manual override and selects acp-v1", func(t *testing.T) {
+		claudeStore, storeErr := store.Open(t.TempDir())
+		require.NoError(t, storeErr)
+		defer claudeStore.Close()
+
+		claudeService, serviceErr := NewService(ServiceOptions{
+			Store: claudeStore,
+			Token: "master-secret-token",
+		})
+		require.NoError(t, serviceErr)
+		defer claudeService.Close()
+
+		claudeHTTPServer := httptest.NewServer(claudeService.Handler())
+		defer claudeHTTPServer.Close()
+
+		claudeWorkspaceRoot := t.TempDir()
+		registerTestLiveNode(t, claudeHTTPServer, claudeService, "node-claude-auto-both", claudeWorkspaceRoot, []protocol.HarnessProfile{{
+			ID:                             protocol.HarnessClaudeCLI,
+			Label:                          "Claude",
+			Available:                      true,
+			AuthMode:                       "local-account",
+			Models:                         []string{"claude-sonnet-4-6"},
+			Transports:                     []string{protocol.TransportNativeCLI, protocol.TransportACP},
+			ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+			SupportsApprovalPolicyOverride: true,
+		}})
+
+		claudeThread, _, threadErr := claudeService.CreateThread(caller, CreateThreadInput{Title: "Claude Manual Override"})
+		require.NoError(t, threadErr)
+
+		_, claudeNativeManualErr := claudeService.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       claudeThread.ID,
+			IdempotencyKey: "spawn-claude-native-manual-denied",
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				HarnessIDs: &[]string{protocol.HarnessClaudeCLI},
+				Transports: &[]string{protocol.TransportNativeCLI},
+			},
+		})
+		require.Error(t, claudeNativeManualErr)
+		assert.Contains(t, claudeNativeManualErr.Error(), "cannot enforce approvalPolicy")
+
+		spawnedClaudeManualACP, spawnErr := claudeService.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       claudeThread.ID,
+			IdempotencyKey: "spawn-claude-manual-selects-acp",
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				HarnessIDs: &[]string{protocol.HarnessClaudeCLI},
+				Transports: &[]string{protocol.TransportNativeCLI, protocol.TransportACP},
+			},
+		})
+		require.NoError(t, spawnErr)
+		require.NotNil(t, spawnedClaudeManualACP.Allocation)
+		assert.Equal(t, protocol.TransportACP, spawnedClaudeManualACP.Allocation.Transport)
+	})
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

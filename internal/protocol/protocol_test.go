@@ -1840,6 +1840,11 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
 	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
 
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, ""))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+
 	// Pre-upgrade SQLite rows persisted {"path":"/repo","writable":false} without explicitReadOnly;
 	// loading them directly into protocol domain types must NOT infer ExplicitReadOnly.
 	var preUpgradeWorkspace protocol.WorkspaceRequirements

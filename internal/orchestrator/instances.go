@@ -43,7 +43,7 @@ func (input *SpawnInstanceInput) UnmarshalJSON(data []byte) error {
 	if decoded.Requirements != nil && decoded.Requirements.Workspace != nil {
 		if decoded.Requirements.Workspace.Writable {
 			decoded.Requirements.Workspace.ExplicitReadOnly = false
-		} else if rawRequirementsWorkspaceHasWritableKey(data) {
+		} else if rawRequirementsWorkspaceHasExplicitWritableFalse(data) {
 			decoded.Requirements.Workspace.ExplicitReadOnly = true
 		}
 	}
