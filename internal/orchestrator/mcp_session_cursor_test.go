@@ -1978,10 +1978,11 @@ func TestWrapMCPHTTPHandler_CancelledInitializeClosesOrphanedSession(t *testing.
 	initRecorder := httptest.NewRecorder()
 	wrappedHandler.ServeHTTP(initRecorder, initRequest)
 
-	stateMutex.Lock()
-	assert.True(t, closedSessions["sess-cancelled-init"], "interrupted initialize must close orphaned session immediately")
-	assert.Empty(t, liveSessions)
-	stateMutex.Unlock()
+	require.Eventually(t, func() bool {
+		stateMutex.Lock()
+		defer stateMutex.Unlock()
+		return closedSessions["sess-cancelled-init"] && len(liveSessions) == 0
+	}, 2*time.Second, 5*time.Millisecond, "interrupted initialize must close orphaned session")
 
 	followUpRequest := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{}`))
 	followUpRequest.Header.Set("Mcp-Session-Id", "sess-cancelled-init")
@@ -1991,6 +1992,116 @@ func TestWrapMCPHTTPHandler_CancelledInitializeClosesOrphanedSession(t *testing.
 	var followUpError testMCPErrorEnvelope
 	require.NoError(t, json.Unmarshal(followUpRecorder.Body.Bytes(), &followUpError))
 	assert.Equal(t, "session_expired", followUpError.Error.Code)
+
+	t.Run("real protocolServer middleware abort after HTTP cancellation does not self-deadlock", func(t *testing.T) {
+		protocolServer := mcp.NewServer(
+			&mcp.Implementation{Name: "deadlock-regression", Version: "1.0.0"},
+			&mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}},
+		)
+
+		middlewareEntered := make(chan struct{})
+		releaseMiddleware := make(chan struct{})
+		var recordedSessionID string
+		var recordedMutex sync.Mutex
+		var registerHook func(sessionID string, binding mcpSessionBinding)
+		var abortHook func(sessionID string)
+
+		protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
+				result, err := next(operationContext, method, request)
+				if method == "initialize" && err == nil && request != nil {
+					close(middlewareEntered)
+					<-releaseMiddleware
+					if session := request.GetSession(); session != nil && session.ID() != "" {
+						sessionID := session.ID()
+						recordedMutex.Lock()
+						recordedSessionID = sessionID
+						recordedMutex.Unlock()
+						if recorder := mcpInitSessionRecorderFromContext(operationContext); recorder != nil && recorder.record(sessionID) {
+							abortHook(sessionID)
+							return result, err
+						}
+						registerHook(sessionID, mcpSessionBindingFromContext(operationContext))
+					}
+				}
+				return result, err
+			}
+		})
+
+		streamableHandler := mcp.NewStreamableHTTPHandler(
+			func(*http.Request) *mcp.Server { return protocolServer },
+			&mcp.StreamableHTTPOptions{
+				JSONResponse:        true,
+				MaxRequestBodyBytes: 4 << 20,
+				SessionTimeout:      0,
+			},
+		)
+		liveSet := func() map[string]struct{} {
+			live := map[string]struct{}{}
+			for session := range protocolServer.Sessions() {
+				if id := session.ID(); id != "" {
+					live[id] = struct{}{}
+				}
+			}
+			return live
+		}
+		closeTarget := func(targetID string) {
+			for session := range protocolServer.Sessions() {
+				if session.ID() == targetID {
+					_ = session.Close()
+					return
+				}
+			}
+		}
+
+		realWrapped, regFn, abortFn, clearFn := wrapMCPHTTPHandler(streamableHandler, 50*time.Millisecond, liveSet, closeTarget)
+		registerHook = regFn
+		abortHook = abortFn
+		defer func() {
+			clearFn()
+			for session := range protocolServer.Sessions() {
+				_ = session.Close()
+			}
+		}()
+
+		initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"deadlock-client","version":"1.0.0"}}}`
+		reqContext, cancelReq := context.WithCancel(withAuthContext(t.Context(), auth))
+		req := httptest.NewRequestWithContext(reqContext, http.MethodPost, "/mcp", strings.NewReader(initBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		rec := httptest.NewRecorder()
+
+		serveDone := make(chan struct{})
+		go func() {
+			realWrapped.ServeHTTP(rec, req)
+			close(serveDone)
+		}()
+
+		<-middlewareEntered
+		cancelReq()
+		// Wait for ServeHTTP defer to run recorder.markCancelled() BEFORE releasing middleware.
+		<-serveDone
+		close(releaseMiddleware)
+
+		// The session must be closed cleanly without deadlocking middleware or protocolServer.
+		require.Eventually(t, func() bool {
+			return len(liveSet()) == 0
+		}, 2*time.Second, 10*time.Millisecond, "orphaned real MCP session must close asynchronously without deadlocking")
+
+		recordedMutex.Lock()
+		sessionID := recordedSessionID
+		recordedMutex.Unlock()
+		require.NotEmpty(t, sessionID)
+
+		afterReq := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`))
+		afterReq.Header.Set("Content-Type", "application/json")
+		afterReq.Header.Set("Accept", "application/json, text/event-stream")
+		afterReq.Header.Set("Mcp-Session-Id", sessionID)
+		afterReq.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		afterRec := httptest.NewRecorder()
+		realWrapped.ServeHTTP(afterRec, afterReq)
+		require.Equal(t, http.StatusNotFound, afterRec.Code, afterRec.Body.String())
+	})
 }
 
 func TestEventCursorPersistsAcrossServiceRestart(t *testing.T) {

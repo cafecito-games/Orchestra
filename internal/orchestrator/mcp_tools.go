@@ -890,10 +890,14 @@ func wrapMCPHTTPHandler(
 				entry.idleTimer = nil
 			}
 			entry.timerGeneration++
+		} else {
+			sessionBindings[sessionID] = &mcpSessionBindingEntry{
+				expired: true,
+			}
 		}
 		bindingsMutex.Unlock()
 		if closeSession != nil {
-			closeSession(sessionID)
+			go closeSession(sessionID)
 		}
 	}
 
