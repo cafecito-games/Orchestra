@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -112,7 +113,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "get_thread_context",
-			Description: "Retrieve full thread snapshot including task DAG, resident instances, runs, pending approvals (returned in pendingApprovals and mirrored in approvals for consistency with list_approvals), artifacts, and recent messages.",
+			Description: "Retrieve full thread snapshot including task DAG, resident instances, runs, pending approvals (returned in pendingApprovals and mirrored in approvals for consistency with list_approvals), artifacts, recent messages, and a fresh eventCursor for coordinator recovery.",
 			InputSchema: objectSchema(map[string]any{
 				"threadId": map[string]any{"type": "string"},
 			}, []string{"threadId"}),
@@ -129,6 +130,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				"room":             map[string]any{"type": "object"},
 				"stall":            map[string]any{"type": "object"},
 				"eventStream":      map[string]any{"type": "object"},
+				"eventCursor":      map[string]any{"type": "string", "description": "Fresh opaque event cursor for coordinator recovery."},
 			}, []string{"thread", "tasks", "instances", "runs", "pendingApprovals", "artifacts", "recentMessages", "room", "eventStream"}),
 		},
 		{
@@ -155,7 +157,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "post_room_message",
-			Description: "Post an append-only blackboard entry to a thread's room, optionally attaching labels, guarding with expectedHeadSequence/expectedChannelSequence, mentioning @handles/@#channels/@all, or nudging active tasks.",
+			Description: "Post an append-only blackboard entry to a thread's room, optionally attaching labels, guarding with expectedHeadSequence/expectedChannelSequence, mentioning @handles/@#channels/@all (set wake=false for passive cross-references that should not wake idle instances or nudge active tasks), propagating a read-only sourceLeaseId to woken verifiers, or nudging active tasks.",
 			InputSchema: objectSchema(map[string]any{
 				"threadId":                map[string]any{"type": "string"},
 				"idempotencyKey":          map[string]any{"type": "string"},
@@ -168,7 +170,8 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				"expectedHeadSequence":    map[string]any{"type": "integer", "minimum": 0},
 				"expectedChannelSequence": map[string]any{"type": "integer", "minimum": 0},
 				"mentions":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"wake":                    map[string]any{"type": "boolean"},
+				"sourceLeaseId":           map[string]any{"type": "string", "description": "Optional writable git-worktree lease ID in this thread to mount read-only when waking mentioned read-only verifier instances."},
+				"wake":                    map[string]any{"type": "boolean", "description": "Whether @mentions wake resident instances (defaults to true; set false for passive cross-references that must not wake or nudge)."},
 				"replyToSequence":         map[string]any{"type": "integer", "minimum": 1},
 				"supersedesSequence":      map[string]any{"type": "integer", "minimum": 1},
 				"artifactIds":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -345,7 +348,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 						"approvalPolicy": map[string]any{"type": "string", "enum": protocol.ApprovalPolicies},
 					},
 				},
-				"idleTimeoutSeconds": map[string]any{"type": "integer"},
+				"idleTimeoutSeconds": map[string]any{"type": "integer", "minimum": protocol.MinimumInstanceIdleTimeoutSeconds, "maximum": protocol.MaximumInstanceIdleTimeoutSeconds},
 				"initialTask":        map[string]any{"type": "object"},
 				"coordinator":        map[string]any{"type": "boolean"},
 			}, []string{"threadId", "idempotencyKey"}),
@@ -372,7 +375,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 			InputSchema: objectSchema(map[string]any{
 				"instanceId":         map[string]any{"type": "string"},
 				"idempotencyKey":     map[string]any{"type": "string"},
-				"idleTimeoutSeconds": map[string]any{"type": "integer"},
+				"idleTimeoutSeconds": map[string]any{"type": "integer", "minimum": protocol.MinimumInstanceIdleTimeoutSeconds, "maximum": protocol.MaximumInstanceIdleTimeoutSeconds},
 			}, []string{"instanceId", "idempotencyKey"}),
 		},
 		{
@@ -559,6 +562,166 @@ func (service *Service) toolNames() []string {
 	return slices.Clone(protocol.OrchestratorToolNames)
 }
 
+const defaultMCPSessionTimeout = 4 * time.Hour
+
+type mcpSessionBinding struct {
+	principalKind string
+	principalID   string
+	grantID       string
+}
+
+type mcpSessionBindingEntry struct {
+	identity        mcpSessionBinding
+	activeRequests  int
+	expired         bool
+	closing         bool
+	timerGeneration uint64
+	idleTimer       *time.Timer
+}
+
+type mcpInitSessionRecorderKeyType struct{}
+
+var mcpInitSessionRecorderKey = mcpInitSessionRecorderKeyType{}
+
+type mcpInitSessionRecorder struct {
+	mutex     sync.Mutex
+	sessionID string
+	cancelled bool
+}
+
+func (recorder *mcpInitSessionRecorder) record(sessionID string) bool {
+	if recorder == nil || sessionID == "" {
+		return false
+	}
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	recorder.sessionID = sessionID
+	return recorder.cancelled
+}
+
+func (recorder *mcpInitSessionRecorder) markCancelled() string {
+	if recorder == nil {
+		return ""
+	}
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	recorder.cancelled = true
+	return recorder.sessionID
+}
+
+func (recorder *mcpInitSessionRecorder) get() string {
+	if recorder == nil {
+		return ""
+	}
+	recorder.mutex.Lock()
+	defer recorder.mutex.Unlock()
+	return recorder.sessionID
+}
+
+func mcpInitSessionRecorderFromContext(operationContext context.Context) *mcpInitSessionRecorder {
+	if operationContext == nil {
+		return nil
+	}
+	recorder, _ := operationContext.Value(mcpInitSessionRecorderKey).(*mcpInitSessionRecorder)
+	return recorder
+}
+
+func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
+	auth, ok := authContextFromContext(operationContext)
+	if !ok {
+		return mcpSessionBinding{}
+	}
+	return mcpSessionBinding{
+		principalKind: auth.PrincipalKind,
+		principalID:   auth.PrincipalID,
+		grantID:       auth.GrantID,
+	}
+}
+
+func effectiveMCPAuthContext(auth AuthContext, header http.Header) (AuthContext, error) {
+	effective := auth
+	if auth.hasBaseScope {
+		effective.Scope = cloneAccessGrantScope(auth.baseScope)
+		effective.FullAuthority = auth.baseFullAuthority
+	} else {
+		effective.Scope = cloneAccessGrantScope(auth.Scope)
+	}
+	if header == nil {
+		return effective, nil
+	}
+	requested, hasHeaders := parseNarrowingScopeHeaders(header)
+	if !hasHeaders {
+		return effective, nil
+	}
+	narrowed, err := protocol.NarrowAccessGrantScope(effective.Scope, *requested)
+	if err != nil {
+		return AuthContext{}, forbiddenError("scope narrowing rejected: " + err.Error())
+	}
+	effective.Scope = &narrowed
+	effective.FullAuthority = false
+	return effective, nil
+}
+
+type mcpSessionErrorWriter struct {
+	writer            http.ResponseWriter
+	interceptNotFound bool
+	onSessionCreated  func(sessionID string)
+	wroteHeader       bool
+	writeFailed       bool
+	statusCode        int
+	intercepted       bool
+}
+
+func (responseWriter *mcpSessionErrorWriter) Header() http.Header {
+	return responseWriter.writer.Header()
+}
+
+func (responseWriter *mcpSessionErrorWriter) WriteHeader(statusCode int) {
+	if responseWriter.wroteHeader {
+		return
+	}
+	responseWriter.wroteHeader = true
+	responseWriter.statusCode = statusCode
+	contentType := strings.ToLower(strings.TrimSpace(responseWriter.writer.Header().Get("Content-Type")))
+	if responseWriter.interceptNotFound && statusCode == http.StatusNotFound && !strings.HasPrefix(contentType, "application/json") {
+		responseWriter.intercepted = true
+		return
+	}
+	if responseWriter.onSessionCreated != nil && statusCode >= 200 && statusCode < 300 {
+		if createdSessionID := responseWriter.writer.Header().Get("Mcp-Session-Id"); createdSessionID != "" {
+			responseWriter.onSessionCreated(createdSessionID)
+		}
+	}
+	responseWriter.writer.WriteHeader(statusCode)
+}
+
+func (responseWriter *mcpSessionErrorWriter) Write(data []byte) (int, error) {
+	if !responseWriter.wroteHeader {
+		responseWriter.WriteHeader(http.StatusOK)
+	}
+	if responseWriter.intercepted {
+		return len(data), nil
+	}
+	written, err := responseWriter.writer.Write(data)
+	if err != nil {
+		responseWriter.writeFailed = true
+	}
+	return written, err
+}
+
+func (responseWriter *mcpSessionErrorWriter) Flush() {
+	if responseWriter.intercepted {
+		return
+	}
+	if flusher, ok := responseWriter.writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (responseWriter *mcpSessionErrorWriter) Unwrap() http.ResponseWriter {
+	return responseWriter.writer
+}
+
 func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	protocolServer := mcp.NewServer(
 		&mcp.Implementation{Name: "orchestra", Version: protocol.EffectiveBuildVersion()},
@@ -566,13 +729,34 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 		},
 	)
+	var registerInitializedSession func(sessionID string, binding mcpSessionBinding)
+	var abortInitializedSession func(sessionID string)
 	protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			result, err := next(operationContext, method, request)
 			if method == "initialize" && err == nil && request != nil {
+				rawSessionID := ""
 				sessionID := "http-session"
-				if session := request.GetSession(); session != nil && protocol.IsIdentifier(session.ID()) {
-					sessionID = session.ID()
+				if session := request.GetSession(); session != nil {
+					rawSessionID = session.ID()
+					if protocol.IsIdentifier(rawSessionID) {
+						sessionID = rawSessionID
+					}
+				}
+				if rawSessionID != "" {
+					wasCancelled := false
+					if recorder := mcpInitSessionRecorderFromContext(operationContext); recorder != nil {
+						wasCancelled = recorder.record(rawSessionID)
+					}
+					if wasCancelled {
+						if abortInitializedSession != nil {
+							abortInitializedSession(rawSessionID)
+						}
+						return result, err
+					}
+					if registerInitializedSession != nil {
+						registerInitializedSession(rawSessionID, mcpSessionBindingFromContext(operationContext))
+					}
 				}
 				clientID := sessionID
 				requestedName := ""
@@ -607,7 +791,10 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			tool.OutputSchema = definition.OutputSchema
 		}
 		protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			caller := callerFromMCPRequest(operationContext, request)
+			caller, callerErr := callerFromMCPRequest(operationContext, request)
+			if callerErr != nil {
+				return orchestratorMCPResult(nil, callerErr), nil
+			}
 			resultBytes, err := service.ExecuteOrchestratorTool(
 				operationContext,
 				caller,
@@ -617,15 +804,41 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			return orchestratorMCPResult(resultBytes, err), nil
 		})
 	}
-	handler := mcp.NewStreamableHTTPHandler(
+	sessionTimeout := service.mcpSessionTimeout
+	if sessionTimeout <= 0 {
+		sessionTimeout = defaultMCPSessionTimeout
+	}
+	streamableHandler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return protocolServer },
 		&mcp.StreamableHTTPOptions{
 			JSONResponse:        true,
 			MaxRequestBodyBytes: 4 << 20,
-			SessionTimeout:      30 * time.Minute,
+			SessionTimeout:      0,
 		},
 	)
+	liveSessionSet := func() map[string]struct{} {
+		live := map[string]struct{}{}
+		for session := range protocolServer.Sessions() {
+			if sessionID := session.ID(); sessionID != "" {
+				live[sessionID] = struct{}{}
+			}
+		}
+		return live
+	}
+	closeSession := func(targetSessionID string) {
+		for session := range protocolServer.Sessions() {
+			if session.ID() == targetSessionID {
+				_ = session.Close()
+				return
+			}
+		}
+	}
+
+	handler, registerSession, abortSession, clearBindings := wrapMCPHTTPHandler(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
+	registerInitializedSession = registerSession
+	abortInitializedSession = abortSession
 	closeSessions := func() {
+		clearBindings()
 		for session := range protocolServer.Sessions() {
 			_ = session.Close()
 		}
@@ -633,23 +846,303 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	return handler, closeSessions
 }
 
-func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) CallerIdentity {
+func wrapMCPHTTPHandler(
+	streamableHandler http.Handler,
+	sessionTimeout time.Duration,
+	liveSessionSet func() map[string]struct{},
+	closeSession func(sessionID string),
+) (http.Handler, func(sessionID string, binding mcpSessionBinding), func(sessionID string), func()) {
+	var bindingsMutex sync.Mutex
+	sessionBindings := map[string]*mcpSessionBindingEntry{}
+
+	startIdleTimerLocked := func(sessionID string, entry *mcpSessionBindingEntry) {
+		if sessionTimeout <= 0 || entry.expired || entry.activeRequests > 0 {
+			return
+		}
+		if entry.idleTimer != nil {
+			entry.idleTimer.Stop()
+		}
+		entry.timerGeneration++
+		expectedGeneration := entry.timerGeneration
+		entry.idleTimer = time.AfterFunc(sessionTimeout, func() {
+			bindingsMutex.Lock()
+			current, exists := sessionBindings[sessionID]
+			if !exists || current != entry || current.expired || current.activeRequests > 0 || current.timerGeneration != expectedGeneration {
+				bindingsMutex.Unlock()
+				return
+			}
+			current.expired = true
+			current.idleTimer = nil
+			current.timerGeneration++
+			if closeSession != nil {
+				current.closing = true
+			}
+			bindingsMutex.Unlock()
+			if closeSession != nil {
+				closeSession(sessionID)
+				bindingsMutex.Lock()
+				if existing, ok := sessionBindings[sessionID]; ok && existing == current {
+					existing.closing = false
+				}
+				bindingsMutex.Unlock()
+			}
+		})
+	}
+
+	registerSession := func(createdSessionID string, binding mcpSessionBinding) {
+		if createdSessionID == "" {
+			return
+		}
+		bindingsMutex.Lock()
+		defer bindingsMutex.Unlock()
+		if _, alreadyRegistered := sessionBindings[createdSessionID]; alreadyRegistered {
+			return
+		}
+		live := liveSessionSet()
+		for existingSessionID, existingEntry := range sessionBindings {
+			if existingSessionID == createdSessionID || existingEntry.activeRequests > 0 {
+				continue
+			}
+			if existingEntry.closing {
+				continue
+			}
+			if _, active := live[existingSessionID]; !active {
+				if existingEntry.idleTimer != nil {
+					existingEntry.idleTimer.Stop()
+					existingEntry.idleTimer = nil
+				}
+				delete(sessionBindings, existingSessionID)
+			}
+		}
+		sessionBindings[createdSessionID] = &mcpSessionBindingEntry{
+			identity:       binding,
+			activeRequests: 1,
+		}
+	}
+
+	markSessionExpired := func(sessionID string) {
+		bindingsMutex.Lock()
+		if existing, exists := sessionBindings[sessionID]; exists {
+			existing.expired = true
+			if existing.idleTimer != nil {
+				existing.idleTimer.Stop()
+				existing.idleTimer = nil
+			}
+			existing.timerGeneration++
+		}
+		bindingsMutex.Unlock()
+	}
+
+	abortSession := func(sessionID string) {
+		if sessionID == "" {
+			return
+		}
+		var targetEntry *mcpSessionBindingEntry
+		bindingsMutex.Lock()
+		if entry, exists := sessionBindings[sessionID]; exists {
+			if entry.activeRequests > 0 {
+				entry.activeRequests--
+			}
+			entry.expired = true
+			if entry.idleTimer != nil {
+				entry.idleTimer.Stop()
+				entry.idleTimer = nil
+			}
+			entry.timerGeneration++
+			targetEntry = entry
+		} else {
+			targetEntry = &mcpSessionBindingEntry{
+				expired: true,
+			}
+			sessionBindings[sessionID] = targetEntry
+		}
+		if closeSession != nil {
+			targetEntry.closing = true
+		}
+		bindingsMutex.Unlock()
+		if closeSession != nil {
+			go func() {
+				closeSession(sessionID)
+				bindingsMutex.Lock()
+				if existing, exists := sessionBindings[sessionID]; exists && existing == targetEntry {
+					existing.closing = false
+				}
+				bindingsMutex.Unlock()
+			}()
+		}
+	}
+
+	writeSessionExpired := func(writer http.ResponseWriter, sessionID string) {
+		markSessionExpired(sessionID)
+		writer.Header().Del("Cache-Control")
+		writer.Header().Del("Content-Type")
+		writer.Header().Del("Content-Length")
+		writer.Header().Del("X-Content-Type-Options")
+		writeJSONError(
+			writer,
+			http.StatusNotFound,
+			"session_expired",
+			"MCP session expired or not found; re-initialize without Mcp-Session-Id",
+		)
+	}
+
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		currentBinding := mcpSessionBindingFromContext(request.Context())
+		sessionID := request.Header.Get("Mcp-Session-Id")
+		if sessionID == "" {
+			recorder := &mcpInitSessionRecorder{}
+			request = request.WithContext(context.WithValue(request.Context(), mcpInitSessionRecorderKey, recorder))
+			var createdID string
+			wrapped := &mcpSessionErrorWriter{
+				writer: writer,
+				onSessionCreated: func(createdSessionID string) {
+					createdID = createdSessionID
+					registerSession(createdSessionID, currentBinding)
+				},
+			}
+			defer func() {
+				if request.Context().Err() != nil || wrapped.writeFailed || !wrapped.wroteHeader {
+					finalSessionID := createdID
+					if recorded := recorder.markCancelled(); finalSessionID == "" {
+						finalSessionID = recorded
+					}
+					abortSession(finalSessionID)
+					return
+				}
+				finalSessionID := createdID
+				if finalSessionID == "" {
+					finalSessionID = recorder.get()
+				}
+				if finalSessionID == "" {
+					return
+				}
+				bindingsMutex.Lock()
+				if entry, exists := sessionBindings[finalSessionID]; exists {
+					if entry.activeRequests > 0 {
+						entry.activeRequests--
+					}
+					if entry.activeRequests == 0 && !entry.expired {
+						startIdleTimerLocked(finalSessionID, entry)
+					}
+				}
+				bindingsMutex.Unlock()
+			}()
+			streamableHandler.ServeHTTP(wrapped, request)
+			return
+		}
+
+		var trackedEntry *mcpSessionBindingEntry
+		bindingsMutex.Lock()
+		boundEntry, hasBinding := sessionBindings[sessionID]
+		if hasBinding && boundEntry.expired {
+			bindingsMutex.Unlock()
+			writeSessionExpired(writer, sessionID)
+			return
+		}
+		if !hasBinding || boundEntry.identity != currentBinding {
+			live := liveSessionSet()
+			if _, active := live[sessionID]; active {
+				bindingsMutex.Unlock()
+				writeJSONError(
+					writer,
+					http.StatusForbidden,
+					"forbidden",
+					"MCP session belongs to another principal or grant",
+				)
+				return
+			}
+			if hasBinding {
+				boundEntry.expired = true
+				if boundEntry.idleTimer != nil {
+					boundEntry.idleTimer.Stop()
+					boundEntry.idleTimer = nil
+				}
+				boundEntry.timerGeneration++
+			}
+			bindingsMutex.Unlock()
+			writeSessionExpired(writer, sessionID)
+			return
+		}
+		if request.Method == http.MethodPost {
+			boundEntry.activeRequests++
+			if boundEntry.idleTimer != nil {
+				boundEntry.idleTimer.Stop()
+				boundEntry.idleTimer = nil
+			}
+			boundEntry.timerGeneration++
+			trackedEntry = boundEntry
+		}
+		bindingsMutex.Unlock()
+
+		if trackedEntry != nil {
+			defer func() {
+				bindingsMutex.Lock()
+				trackedEntry.activeRequests--
+				if trackedEntry.activeRequests == 0 && !trackedEntry.expired {
+					startIdleTimerLocked(sessionID, trackedEntry)
+				}
+				bindingsMutex.Unlock()
+			}()
+		}
+
+		wrapped := &mcpSessionErrorWriter{
+			writer:            writer,
+			interceptNotFound: true,
+		}
+		streamableHandler.ServeHTTP(wrapped, request)
+		if wrapped.intercepted {
+			writeSessionExpired(writer, sessionID)
+			return
+		}
+		if !wrapped.wroteHeader && request.Method == http.MethodPost && request.Context().Err() == nil {
+			writeSessionExpired(writer, sessionID)
+			return
+		}
+		if request.Method == http.MethodDelete && wrapped.statusCode >= 200 && wrapped.statusCode < 300 {
+			markSessionExpired(sessionID)
+		}
+	})
+	clearBindings := func() {
+		bindingsMutex.Lock()
+		for _, entry := range sessionBindings {
+			entry.expired = true
+			if entry.idleTimer != nil {
+				entry.idleTimer.Stop()
+				entry.idleTimer = nil
+			}
+			entry.timerGeneration++
+		}
+		clear(sessionBindings)
+		bindingsMutex.Unlock()
+	}
+	return handler, registerSession, abortSession, clearBindings
+}
+
+func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) (CallerIdentity, error) {
 	sessionID := "http-session"
 	if request.Session != nil && protocol.IsIdentifier(request.Session.ID()) {
 		sessionID = request.Session.ID()
 	}
+	var requestHeader http.Header
 	clientID := ""
 	if request.Extra != nil {
-		clientID = strings.TrimSpace(request.Extra.Header.Get("X-Orchestra-Client-Id"))
+		requestHeader = request.Extra.Header
+		if requestHeader != nil {
+			clientID = strings.TrimSpace(requestHeader.Get("X-Orchestra-Client-Id"))
+		}
 	}
 	if !protocol.IsIdentifier(clientID) {
 		clientID = sessionID
 	}
 	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: clientID, SessionID: sessionID}
 	if auth, ok := authContextFromContext(operationContext); ok {
-		caller = callerWithAuthContext(caller, auth)
+		effectiveAuth, err := effectiveMCPAuthContext(auth, requestHeader)
+		if err != nil {
+			return CallerIdentity{}, err
+		}
+		caller = callerWithAuthContext(caller, effectiveAuth)
 	}
-	return caller
+	return caller, nil
 }
 
 func orchestratorMCPResult(resultBytes json.RawMessage, callErr error) *mcp.CallToolResult {
@@ -816,8 +1309,9 @@ func (service *Service) ExecuteOrchestratorTool(
 			return nil, attachErr
 		}
 		responseValue = map[string]any{
-			"attachment": attachment,
-			"cursor":     cursor,
+			"attachment":  attachment,
+			"cursor":      cursor,
+			"eventCursor": cursor,
 		}
 	case "detach_thread":
 		input, decodeErr := decodeToolArguments[DetachThreadInput](rawArguments)
@@ -849,7 +1343,7 @@ func (service *Service) ExecuteOrchestratorTool(
 		if err = requireScopeThread(caller, input.ThreadID); err != nil {
 			return nil, err
 		}
-		responseValue, err = service.GetThreadContext(input.ThreadID)
+		responseValue, err = service.GetThreadContextForCaller(caller, input.ThreadID)
 	case "get_thread_events":
 		input, decodeErr := decodeToolArguments[GetThreadEventsInput](rawArguments)
 		if decodeErr != nil {

@@ -37,7 +37,11 @@ func codexACPProvider() ACPProvider {
 }
 
 func codexSessionConfiguration(run protocol.Run, approvalPolicy string) []acp.ConfigurationSelection {
-	selections := []acp.ConfigurationSelection{{ID: codexModeOption, Value: codexAgentModeFor(approvalPolicy), Requirement: acp.ConfigurationPolicy}}
+	mode := codexAgentModeFor(approvalPolicy)
+	if run.WorkspaceReadOnly {
+		mode = codexWorkspaceWriteMode
+	}
+	selections := []acp.ConfigurationSelection{{ID: codexModeOption, Value: mode, Requirement: acp.ConfigurationPolicy}}
 	if run.Model != "" && run.Model != "default" {
 		selections = append(selections, acp.ConfigurationSelection{ID: codexModelOption, Value: run.Model, Requirement: acp.ConfigurationRequested})
 	}

@@ -14,10 +14,11 @@ const (
 	AllRoomChannels         = "*"
 	RoomChannelMaximumBytes = 64
 
-	StallKindUnreadByCoordinator = "unread_by_coordinator"
-	StallKindUnaddressedResult   = "unaddressed_result"
-	StallKindUnansweredMention   = "unanswered_mention"
-	StallKindBlockedTasks        = "blocked_tasks"
+	StallKindUnreadByCoordinator   = "unread_by_coordinator"
+	StallKindUnaddressedResult     = "unaddressed_result"
+	StallKindUnansweredMention     = "unanswered_mention"
+	StallKindMentionTargetReleased = "mention_target_released"
+	StallKindBlockedTasks          = "blocked_tasks"
 )
 
 var (
@@ -29,6 +30,7 @@ var (
 		StallKindUnreadByCoordinator,
 		StallKindUnaddressedResult,
 		StallKindUnansweredMention,
+		StallKindMentionTargetReleased,
 		StallKindBlockedTasks,
 	}
 )

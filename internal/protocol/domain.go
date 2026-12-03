@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -22,21 +23,22 @@ const (
 	DefaultRoomReadLimit      = 100
 	MaximumRoomReadLimit      = 200
 
-	MinimumInstanceIdleTimeoutSeconds = 60
-	DefaultInstanceIdleTimeoutSeconds = 1800
-	MaximumInstanceIdleTimeoutSeconds = 86400
-	InstanceNameMaximumBytes          = 256
-	InstanceSummaryMaximumBytes       = 2000
-	InstanceInstructionsMaximumBytes  = 65536
-	InstanceIdempotencyKeyBytes       = 128
-	InstanceWorkspaceMaximumBytes     = 4096
-	InstanceCollectionEntries         = 1024
-	InstanceRequirementEntries        = 64
-	InstanceCountMaximum              = 65535
-	TaskBlockerKindNeedsInput         = "needs_input"
-	TaskBlockerKindAwaitingDecision   = "awaiting_decision"
-	TaskBlockerKindExternalDependency = "external_dependency"
-	TaskBlockerKindDependency         = "dependency"
+	MinimumInstanceIdleTimeoutSeconds        = 60
+	DefaultInstanceIdleTimeoutSeconds        = 1800
+	MaximumInstanceIdleTimeoutSeconds        = 86400
+	InstanceNameMaximumBytes                 = 256
+	InstanceSummaryMaximumBytes              = 2000
+	InstanceInstructionsMaximumBytes         = 65536
+	InstanceIdempotencyKeyBytes              = 128
+	InstanceWorkspaceMaximumBytes            = 4096
+	InstanceCollectionEntries                = 1024
+	InstanceRequirementEntries               = 64
+	InstanceCountMaximum                     = 65535
+	TaskBlockerKindNeedsInput                = "needs_input"
+	TaskBlockerKindAwaitingDecision          = "awaiting_decision"
+	TaskBlockerKindExternalDependency        = "external_dependency"
+	TaskBlockerKindDependency                = "dependency"
+	TaskBlockerKindWorkspaceLeaseUnavailable = "workspace_lease_unavailable"
 
 	TaskExecutionModeDispatched = "dispatched"
 	TaskExecutionModeClaimable  = "claimable"
@@ -47,11 +49,17 @@ const (
 )
 
 var (
-	ThreadStatuses              = []string{"open", "resolved"}
-	TaskStatuses                = []string{"pending", "ready", "running", "blocked", "completed", "failed", "cancelled"}
-	TerminalTaskStatuses        = []string{"completed", "failed", "cancelled"}
-	TaskExecutionModes          = []string{TaskExecutionModeDispatched, TaskExecutionModeClaimable}
-	TaskBlockerKinds            = []string{TaskBlockerKindNeedsInput, TaskBlockerKindAwaitingDecision, TaskBlockerKindExternalDependency, TaskBlockerKindDependency}
+	ThreadStatuses       = []string{"open", "resolved"}
+	TaskStatuses         = []string{"pending", "ready", "running", "blocked", "completed", "failed", "cancelled"}
+	TerminalTaskStatuses = []string{"completed", "failed", "cancelled"}
+	TaskExecutionModes   = []string{TaskExecutionModeDispatched, TaskExecutionModeClaimable}
+	TaskBlockerKinds     = []string{
+		TaskBlockerKindNeedsInput,
+		TaskBlockerKindAwaitingDecision,
+		TaskBlockerKindExternalDependency,
+		TaskBlockerKindDependency,
+		TaskBlockerKindWorkspaceLeaseUnavailable,
+	}
 	DependencyPolicies          = []string{"require-success", "allow-failure"}
 	RunStatuses                 = []string{"queued", "running", "completed", "failed", "cancelled"}
 	InstanceStatuses            = []string{"requested", "provisioning", "ready", "busy", "idle", "draining", "released", "failed"}
@@ -169,6 +177,9 @@ type ThreadAttachment struct {
 	ThreadID             string `json:"threadId"`
 	ClientID             string `json:"clientId"`
 	SessionID            string `json:"sessionId"`
+	PrincipalKind        string `json:"principalKind,omitempty"`
+	PrincipalID          string `json:"principalId,omitempty"`
+	GrantID              string `json:"grantId,omitempty"`
 	Status               string `json:"status"`
 	LastHeartbeatAt      string `json:"lastHeartbeatAt"`
 	AcknowledgedSeq      int64  `json:"acknowledgedSequence"`
@@ -254,15 +265,16 @@ type TaskAssignment struct {
 }
 
 type TaskOrigin struct {
-	Kind          string `json:"kind"`
-	SubmissionID  string `json:"submissionId,omitempty"`
-	ClientID      string `json:"clientId,omitempty"`
-	RunID         string `json:"runId,omitempty"`
-	TaskID        string `json:"taskId,omitempty"`
-	InstanceID    string `json:"instanceId,omitempty"`
-	PrincipalKind string `json:"principalKind,omitempty"`
-	PrincipalID   string `json:"principalId,omitempty"`
-	VerifiedNode  string `json:"verifiedNode,omitempty"`
+	Kind          string  `json:"kind"`
+	SubmissionID  string  `json:"submissionId,omitempty"`
+	RoomSequences []int64 `json:"roomSequences,omitempty"`
+	ClientID      string  `json:"clientId,omitempty"`
+	RunID         string  `json:"runId,omitempty"`
+	TaskID        string  `json:"taskId,omitempty"`
+	InstanceID    string  `json:"instanceId,omitempty"`
+	PrincipalKind string  `json:"principalKind,omitempty"`
+	PrincipalID   string  `json:"principalId,omitempty"`
+	VerifiedNode  string  `json:"verifiedNode,omitempty"`
 }
 
 type TaskClaim struct {
@@ -309,6 +321,7 @@ type Task struct {
 	LastReadRoomSequence int64                 `json:"lastReadRoomSequence"`
 	RequiredRoomSequence int64                 `json:"requiredRoomSequence"`
 	NudgedAtRoomSequence int64                 `json:"nudgedAtRoomSequence"`
+	NudgedRoomSequences  []int64               `json:"nudgedRoomSequences,omitempty"`
 	CreatedAt            string                `json:"createdAt"`
 	UpdatedAt            string                `json:"updatedAt"`
 	FinishedAt           string                `json:"finishedAt,omitempty"`
@@ -511,35 +524,37 @@ type InstanceReleaseIntent struct {
 }
 
 type Run struct {
-	ID                 string                 `json:"id"`
-	ThreadID           string                 `json:"threadId"`
-	InstanceID         string                 `json:"instanceId"`
-	AllocationID       string                 `json:"allocationId"`
-	NodeID             string                 `json:"nodeId"`
-	HarnessID          string                 `json:"harnessId"`
-	Model              string                 `json:"model"`
-	Workspace          string                 `json:"workspace"`
-	Prompt             string                 `json:"prompt"`
-	Status             string                 `json:"status"`
-	Output             string                 `json:"output"`
-	Error              *string                `json:"error,omitempty"`
-	ErrorKind          string                 `json:"errorKind,omitempty"`
-	Depth              int                    `json:"depth"`
-	ParentRunID        *string                `json:"parentRunId,omitempty"`
-	DispatchedAt       *string                `json:"dispatchedAt,omitempty"`
-	StartedAt          *string                `json:"startedAt,omitempty"`
-	FinishedAt         *string                `json:"finishedAt,omitempty"`
-	CreatedAt          string                 `json:"createdAt"`
-	TaskID             *string                `json:"taskId,omitempty"`
-	Attempt            *int                   `json:"attempt,omitempty"`
-	Transport          string                 `json:"transport"`
-	FallbackTransport  *string                `json:"fallbackTransport,omitempty"`
-	TransportSelection *RunTransportSelection `json:"transportSelection,omitempty"`
-	ApprovalPolicy     string                 `json:"approvalPolicy,omitempty"`
-	ReadOnlyWorkspace  bool                   `json:"readOnlyWorkspace,omitempty"`
-	SessionBindingID   *string                `json:"sessionBindingId,omitempty"`
-	WorkspaceLeaseID   *string                `json:"workspaceLeaseId,omitempty"`
-	ProviderSessionID  *string                `json:"providerSessionId,omitempty"`
+	ID                     string                 `json:"id"`
+	ThreadID               string                 `json:"threadId"`
+	InstanceID             string                 `json:"instanceId"`
+	AllocationID           string                 `json:"allocationId"`
+	NodeID                 string                 `json:"nodeId"`
+	HarnessID              string                 `json:"harnessId"`
+	Model                  string                 `json:"model"`
+	Workspace              string                 `json:"workspace"`
+	Prompt                 string                 `json:"prompt"`
+	Status                 string                 `json:"status"`
+	Output                 string                 `json:"output"`
+	Error                  *string                `json:"error,omitempty"`
+	ErrorKind              string                 `json:"errorKind,omitempty"`
+	Depth                  int                    `json:"depth"`
+	ParentRunID            *string                `json:"parentRunId,omitempty"`
+	DispatchedAt           *string                `json:"dispatchedAt,omitempty"`
+	StartedAt              *string                `json:"startedAt,omitempty"`
+	FinishedAt             *string                `json:"finishedAt,omitempty"`
+	CreatedAt              string                 `json:"createdAt"`
+	TaskID                 *string                `json:"taskId,omitempty"`
+	Attempt                *int                   `json:"attempt,omitempty"`
+	Transport              string                 `json:"transport"`
+	FallbackTransport      *string                `json:"fallbackTransport,omitempty"`
+	TransportSelection     *RunTransportSelection `json:"transportSelection,omitempty"`
+	ApprovalPolicy         string                 `json:"approvalPolicy,omitempty"`
+	ReadOnlyWorkspace      bool                   `json:"readOnlyWorkspace,omitempty"`
+	SessionBindingID       *string                `json:"sessionBindingId,omitempty"`
+	WorkspaceLeaseID       *string                `json:"workspaceLeaseId,omitempty"`
+	WorkspaceReadOnly      bool                   `json:"workspaceReadOnly,omitempty"`
+	DeliveredRoomSequences []int64                `json:"deliveredRoomSequences,omitempty"`
+	ProviderSessionID      *string                `json:"providerSessionId,omitempty"`
 }
 
 type Artifact struct {
@@ -620,21 +635,24 @@ type RoomAuthor struct {
 }
 
 type RoomMessage struct {
-	Sequence           int64             `json:"seq"`
-	ID                 string            `json:"id"`
-	ThreadID           string            `json:"threadId"`
-	CreatedAt          string            `json:"createdAt"`
-	Author             RoomAuthor        `json:"author"`
-	Kind               string            `json:"kind"`
-	Channel            string            `json:"channel,omitempty"`
-	Topic              string            `json:"topic,omitempty"`
-	Body               string            `json:"body"`
-	Blocks             []StructuredBlock `json:"blocks,omitempty"`
-	Labels             map[string]string `json:"labels,omitempty"`
-	Mentions           []string          `json:"mentions,omitempty"`
-	ReplyToSequence    *int64            `json:"replyToSequence,omitempty"`
-	SupersedesSequence *int64            `json:"supersedesSequence,omitempty"`
-	ArtifactIDs        []string          `json:"artifactIds,omitempty"`
+	Sequence               int64             `json:"seq"`
+	ID                     string            `json:"id"`
+	ThreadID               string            `json:"threadId"`
+	CreatedAt              string            `json:"createdAt"`
+	Author                 RoomAuthor        `json:"author"`
+	Kind                   string            `json:"kind"`
+	Channel                string            `json:"channel,omitempty"`
+	Topic                  string            `json:"topic,omitempty"`
+	Body                   string            `json:"body"`
+	Blocks                 []StructuredBlock `json:"blocks,omitempty"`
+	Labels                 map[string]string `json:"labels,omitempty"`
+	Mentions               []string          `json:"mentions,omitempty"`
+	ReleasedMentionHandles []string          `json:"releasedMentionHandles,omitempty"`
+	SourceLeaseID          string            `json:"sourceLeaseId,omitempty"`
+	Wake                   *bool             `json:"wake,omitempty"`
+	ReplyToSequence        *int64            `json:"replyToSequence,omitempty"`
+	SupersedesSequence     *int64            `json:"supersedesSequence,omitempty"`
+	ArtifactIDs            []string          `json:"artifactIds,omitempty"`
 }
 
 type ThreadRoomHead struct {
@@ -740,24 +758,48 @@ type ProjectProfile struct {
 	Requirements    ExecutionRequirements  `json:"requirements"`
 }
 
-type EventCursorPayload struct {
-	Version   int    `json:"v"`
-	ThreadID  string `json:"threadId"`
-	ReaderKey string `json:"readerKey"`
-	Sequence  int64  `json:"sequence"`
+type EventCursorAuthority struct {
+	PrincipalKind string `json:"principalKind,omitempty"`
+	PrincipalID   string `json:"principalId,omitempty"`
+	GrantID       string `json:"grantId,omitempty"`
 }
 
-const cursorPrefix = "tev1."
+type EventCursorPayload struct {
+	Version       int    `json:"v"`
+	ThreadID      string `json:"threadId"`
+	ReaderKey     string `json:"readerKey"`
+	PrincipalKind string `json:"principalKind,omitempty"`
+	PrincipalID   string `json:"principalId,omitempty"`
+	GrantID       string `json:"grantId,omitempty"`
+	Sequence      int64  `json:"sequence"`
+}
+
+const (
+	cursorPrefix              = "tev1."
+	authenticatedCursorPrefix = "tev2."
+)
 
 func EncodeEventCursor(threadID, readerKey string, sequence int64) (string, error) {
+	return EncodeScopedEventCursor(threadID, readerKey, EventCursorAuthority{}, sequence)
+}
+
+func EncodeScopedEventCursor(
+	threadID string,
+	readerKey string,
+	authority EventCursorAuthority,
+	sequence int64,
+) (string, error) {
 	if !IsIdentifier(threadID) || readerKey == "" || sequence < 0 {
 		return "", errors.New("cursor parameters are malformed")
 	}
 	payload := EventCursorPayload{
-		Version:   1,
-		ThreadID:  threadID,
-		ReaderKey: readerKey,
-		Sequence:  sequence,
+		Version:       1,
+		ThreadID:      threadID,
+		ReaderKey:     readerKey,
+		PrincipalKind: authority.PrincipalKind,
+		PrincipalID:   authority.PrincipalID,
+		GrantID:       authority.GrantID,
+		Sequence:      sequence,
 	}
 	encodedBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -768,32 +810,119 @@ func EncodeEventCursor(threadID, readerKey string, sequence int64) (string, erro
 	return fmt.Sprintf("%s%s.%s", cursorPrefix, encodedPayload, hex.EncodeToString(checksum[:8])), nil
 }
 
-func DecodeEventCursor(cursor string, expectedThreadID, expectedReaderKey string) (int64, error) {
+func EncodeAuthenticatedEventCursor(
+	threadID string,
+	readerKey string,
+	authority EventCursorAuthority,
+	sequence int64,
+	signingKey []byte,
+) (string, error) {
+	if !IsIdentifier(threadID) || readerKey == "" || sequence < 0 || len(signingKey) == 0 {
+		return "", errors.New("cursor parameters are malformed")
+	}
+	payload := EventCursorPayload{
+		Version:       2,
+		ThreadID:      threadID,
+		ReaderKey:     readerKey,
+		PrincipalKind: authority.PrincipalKind,
+		PrincipalID:   authority.PrincipalID,
+		GrantID:       authority.GrantID,
+		Sequence:      sequence,
+	}
+	encodedBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	encodedPayload := base64.RawURLEncoding.EncodeToString(encodedBytes)
+	mac := hmac.New(sha256.New, signingKey)
+	mac.Write([]byte(authenticatedCursorPrefix))
+	mac.Write([]byte(encodedPayload))
+	signature := hex.EncodeToString(mac.Sum(nil)[:16])
+	return fmt.Sprintf("%s%s.%s", authenticatedCursorPrefix, encodedPayload, signature), nil
+}
+
+func DecodeAuthenticatedEventCursorPayload(
+	cursor string,
+	expectedThreadID string,
+	signingKey []byte,
+) (EventCursorPayload, bool, error) {
+	if remainder, isAuthenticated := strings.CutPrefix(cursor, authenticatedCursorPrefix); isAuthenticated {
+		if len(signingKey) == 0 {
+			return EventCursorPayload{}, false, errors.New("event cursor checksum mismatch")
+		}
+		encodedPayload, providedSignature, found := strings.Cut(remainder, ".")
+		if !found || encodedPayload == "" || providedSignature == "" {
+			return EventCursorPayload{}, false, errors.New("event cursor is malformed")
+		}
+		providedBytes, hexErr := hex.DecodeString(providedSignature)
+		if hexErr != nil || len(providedBytes) != 16 {
+			return EventCursorPayload{}, false, errors.New("event cursor checksum mismatch")
+		}
+		mac := hmac.New(sha256.New, signingKey)
+		mac.Write([]byte(authenticatedCursorPrefix))
+		mac.Write([]byte(encodedPayload))
+		expectedTag := mac.Sum(nil)[:16]
+		if !hmac.Equal(providedBytes, expectedTag) {
+			return EventCursorPayload{}, false, errors.New("event cursor checksum mismatch")
+		}
+		decodedBytes, err := base64.RawURLEncoding.DecodeString(encodedPayload)
+		if err != nil {
+			return EventCursorPayload{}, false, errors.New("event cursor base64 payload is malformed")
+		}
+		var payload EventCursorPayload
+		if err := json.Unmarshal(decodedBytes, &payload); err != nil {
+			return EventCursorPayload{}, false, errors.New("event cursor JSON payload is malformed")
+		}
+		if payload.Version != 2 || payload.Sequence < 0 {
+			return EventCursorPayload{}, false, errors.New("event cursor version or sequence is invalid")
+		}
+		if expectedThreadID != "" && payload.ThreadID != expectedThreadID {
+			return EventCursorPayload{}, false, errors.New("event cursor belongs to another thread")
+		}
+		return payload, true, nil
+	}
+
+	payload, err := DecodeEventCursorPayload(cursor, expectedThreadID)
+	if err != nil {
+		return EventCursorPayload{}, false, err
+	}
+	return payload, false, nil
+}
+
+func DecodeEventCursorPayload(cursor string, expectedThreadID string) (EventCursorPayload, error) {
 	remainder, ok := strings.CutPrefix(cursor, cursorPrefix)
 	if !ok {
-		return 0, errors.New("event cursor has an invalid prefix")
+		return EventCursorPayload{}, errors.New("event cursor has an invalid prefix")
 	}
 	encodedPayload, providedChecksum, found := strings.Cut(remainder, ".")
 	if !found || encodedPayload == "" || providedChecksum == "" {
-		return 0, errors.New("event cursor is malformed")
+		return EventCursorPayload{}, errors.New("event cursor is malformed")
 	}
 	expectedSum := sha256.Sum256([]byte(encodedPayload))
 	if providedChecksum != hex.EncodeToString(expectedSum[:8]) {
-		return 0, errors.New("event cursor checksum mismatch")
+		return EventCursorPayload{}, errors.New("event cursor checksum mismatch")
 	}
 	decodedBytes, err := base64.RawURLEncoding.DecodeString(encodedPayload)
 	if err != nil {
-		return 0, errors.New("event cursor base64 payload is malformed")
+		return EventCursorPayload{}, errors.New("event cursor base64 payload is malformed")
 	}
 	var payload EventCursorPayload
 	if err := json.Unmarshal(decodedBytes, &payload); err != nil {
-		return 0, errors.New("event cursor JSON payload is malformed")
+		return EventCursorPayload{}, errors.New("event cursor JSON payload is malformed")
 	}
 	if payload.Version != 1 || payload.Sequence < 0 {
-		return 0, errors.New("event cursor version or sequence is invalid")
+		return EventCursorPayload{}, errors.New("event cursor version or sequence is invalid")
 	}
 	if expectedThreadID != "" && payload.ThreadID != expectedThreadID {
-		return 0, errors.New("event cursor belongs to another thread")
+		return EventCursorPayload{}, errors.New("event cursor belongs to another thread")
+	}
+	return payload, nil
+}
+
+func DecodeEventCursor(cursor string, expectedThreadID, expectedReaderKey string) (int64, error) {
+	payload, err := DecodeEventCursorPayload(cursor, expectedThreadID)
+	if err != nil {
+		return 0, err
 	}
 	if expectedReaderKey != "" && payload.ReaderKey != expectedReaderKey {
 		return 0, errors.New("event cursor belongs to another caller")

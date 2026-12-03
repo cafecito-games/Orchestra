@@ -11,15 +11,18 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
+	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/store"
 )
 
@@ -765,4 +768,400 @@ func TestBridgeAutoDiscoversAndHotReloadsConnectionFile(t *testing.T) {
 	sendLine(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_thread","arguments":{"title":"Second Dynamic Master"}}}`)
 	secondCreate := readResponseByID(3)
 	assert.NotEqual(t, true, secondCreate["result"].(map[string]any)["isError"])
+}
+
+func TestBridgeReconnectDropsInsecureTLSClientWhenSwitchingToStrictRemoteMaster(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	require.NotEmpty(t, connectionFilePath)
+
+	localTLSServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer localTLSServer.Close()
+
+	// Seed local master connection.json with TLSInsecure=true so ParseConfiguration
+	// initializes configuration.HTTPClient with InsecureSkipVerify=true.
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:    localTLSServer.URL,
+		AuthMode:    "token",
+		Token:       "local-insecure-token",
+		TLSInsecure: true,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err)
+	assert.False(t, configuration.TLSExplicit)
+	require.NotNil(t, configuration.HTTPClient)
+
+	bridge := NewBridge(configuration)
+
+	initialEndpoint, initialToken, initialClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, localTLSServer.URL, initialEndpoint)
+	assert.Equal(t, "local-insecure-token", initialToken)
+	require.NotNil(t, initialClient)
+	initialTransport, ok := initialClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, initialTransport.TLSClientConfig)
+	assert.True(t, initialTransport.TLSClientConfig.InsecureSkipVerify)
+
+	// Stop the local insecure TLS master and advertise a remote HTTPS master
+	// with strict TLS verification (TLSInsecure=false, TLSCACert="").
+	localTLSServer.Close()
+
+	remoteSelfSignedServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer remoteSelfSignedServer.Close()
+
+	slaveConnectionPath := localstate.SlaveConnectionFilePath(connectionFilePath)
+	require.NoError(t, localstate.WriteConnectionState(slaveConnectionPath, localstate.ConnectionState{
+		Endpoint:    remoteSelfSignedServer.URL,
+		AuthMode:    "tailscale",
+		Token:       "",
+		TLSCACert:   "",
+		TLSInsecure: false,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceSlave,
+	}))
+
+	reconnectedEndpoint, reconnectedToken, reconnectedClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, remoteSelfSignedServer.URL, reconnectedEndpoint)
+	assert.Empty(t, reconnectedToken, "must not leak previous local master token to remote tailscale master")
+	require.NotNil(t, reconnectedClient)
+
+	if transport, hasTransport := reconnectedClient.Transport.(*http.Transport); hasTransport && transport != nil && transport.TLSClientConfig != nil {
+		assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+	}
+
+	// Verify the reconnected HTTP client enforces TLS certificate verification against an untrusted cert.
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, remoteSelfSignedServer.URL, nil)
+	require.NoError(t, err)
+	response, dialErr := reconnectedClient.Do(request)
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.Error(t, dialErr, "strict remote target must reject untrusted TLS certificate rather than reusing InsecureSkipVerify")
+}
+
+func TestBridgeDoesNotLeakTokenForControlAgentEndpointAndSurvivesMissingDiscoveredCA(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	require.NotEmpty(t, connectionFilePath)
+
+	// 1. Discovered Master A is at https://gateway.example/orchestra with a bearer token.
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:  "https://gateway.example/orchestra",
+		AuthMode:  "token",
+		Token:     "master-a-secret-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	// Explicit --endpoint pointing at wss://gateway.example/orchestra/control-agent or
+	// https://gateway.example/orchestra/orchestrator-client must NOT match Master A
+	// (orchestratorClientWebSocketURLFromEndpoint appends /orchestrator-client unconditionally).
+	for _, differentEndpoint := range []string{
+		"wss://gateway.example/orchestra/control-agent",
+		"https://gateway.example/orchestra/orchestrator-client",
+		"wss://gateway.example/orchestra/orchestrator-client",
+	} {
+		mismatchedConfig, parseErr := ParseConfiguration(
+			[]string{"--endpoint", differentEndpoint},
+			lookupEnvironment,
+		)
+		require.NoError(t, parseErr)
+		assert.Empty(t, mismatchedConfig.Token, "must not borrow Master A token for %s", differentEndpoint)
+	}
+
+	// Matching base URL (with trailing slash / wss scheme) DOES inherit Master A's token.
+	matchingConfig, err := ParseConfiguration(
+		[]string{"--endpoint", "wss://gateway.example/orchestra/"},
+		lookupEnvironment,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "master-a-secret-token", matchingConfig.Token)
+
+	// 2. A stale discovered slave record referencing a deleted/nonexistent CA file must NOT crash ParseConfiguration.
+	require.NoError(t, os.Remove(connectionFilePath))
+	missingCAPath := filepath.Join(t.TempDir(), "deleted-ca.pem")
+	staleSlavePath := localstate.SlaveProcessConnectionFilePath(connectionFilePath, 99999997)
+	require.NoError(t, localstate.WriteConnectionState(staleSlavePath, localstate.ConnectionState{
+		Endpoint:  "https://100.77.10.50:8787",
+		AuthMode:  "token",
+		Token:     "stale-slave-token",
+		TLSCACert: missingCAPath,
+		ProcessID: 99999997,
+		Source:    localstate.ConnectionSourceSlave,
+	}))
+
+	startupConfig, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err, "stale discovered CA file must not fail orchestra mcp startup")
+	assert.False(t, startupConfig.TLSExplicit)
+
+	// Explicit --tls-ca pointing to a missing file MUST still fail fast.
+	_, explicitErr := ParseConfiguration([]string{"--tls-ca", missingCAPath}, lookupEnvironment)
+	require.Error(t, explicitErr)
+}
+
+func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
+	testCases := []struct {
+		name     string
+		endpoint string
+		target   string
+		expected string
+	}{
+		{
+			name:     "prepends reverse-proxy prefix for root-relative artifact upload path",
+			endpoint: "https://gateway.example/orchestra",
+			target:   "/api/artifacts/art-1/content?upload=1",
+			expected: "https://gateway.example/orchestra/api/artifacts/art-1/content?upload=1",
+		},
+		{
+			name:     "prepends reverse-proxy prefix with trailing slash and wss scheme",
+			endpoint: "wss://gateway.example/orchestra/",
+			target:   "/api/artifacts/art-2/content",
+			expected: "https://gateway.example/orchestra/api/artifacts/art-2/content",
+		},
+		{
+			name:     "unconditionally prepends /api reverse-proxy prefix before /api/artifacts path",
+			endpoint: "https://gateway.example/api",
+			target:   "/api/artifacts/art-3/content",
+			expected: "https://gateway.example/api/api/artifacts/art-3/content",
+		},
+		{
+			name:     "root endpoint without prefix",
+			endpoint: "http://127.0.0.1:8787",
+			target:   "/api/artifacts/art-4/content",
+			expected: "http://127.0.0.1:8787/api/artifacts/art-4/content",
+		},
+		{
+			name:     "preserves percent-escaped path prefix such as %2F",
+			endpoint: "https://gateway.example/team%2Fa",
+			target:   "/api/artifacts/art-6/content",
+			expected: "https://gateway.example/team%2Fa/api/artifacts/art-6/content",
+		},
+		{
+			name:     "preserves trailing %2F in base path without stripping it",
+			endpoint: "https://gateway.example/team%2F",
+			target:   "/api/artifacts/art-7/content",
+			expected: "https://gateway.example/team%2F/api/artifacts/art-7/content",
+		},
+		{
+			name:     "absolute target URL unchanged",
+			endpoint: "https://gateway.example/orchestra",
+			target:   "https://storage.example/upload/art-5",
+			expected: "https://storage.example/upload/art-5",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			resolved, err := resolveHTTPURLFromEndpoint(testCase.endpoint, testCase.target)
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expected, resolved)
+		})
+	}
+
+	// Verify orchestratorClientWebSocketURLFromEndpoint preserves percent-escaped prefixes.
+	wsEscaped, err := orchestratorClientWebSocketURLFromEndpoint("https://gateway.example/team%2Fa")
+	require.NoError(t, err)
+	assert.Equal(t, "wss://gateway.example/team%2Fa/orchestrator-client", wsEscaped)
+
+	wsTrailingEscaped, err := orchestratorClientWebSocketURLFromEndpoint("https://gateway.example/team%2F/")
+	require.NoError(t, err)
+	assert.Equal(t, "wss://gateway.example/team%2F/orchestrator-client", wsTrailingEscaped)
+}
+
+func TestInvokePostArtifact_PinsTargetSessionAcrossFailover(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+
+	var masterBUploads atomic.Int32
+	masterB := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodPut || strings.HasPrefix(request.URL.Path, "/api/artifacts/") {
+			masterBUploads.Add(1)
+		}
+		writer.WriteHeader(http.StatusNotFound)
+	}))
+	defer masterB.Close()
+
+	var masterAUploads atomic.Int32
+	var masterAUploadAuth atomic.Value
+	masterA := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/api/artifacts/art-pinned/content" && request.Method == http.MethodPut {
+			masterAUploads.Add(1)
+			masterAUploadAuth.Store(request.Header.Get("Authorization"))
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"artifact":{"id":"art-pinned"}}`))
+			return
+		}
+		if request.URL.Path != "/orchestrator-client" {
+			http.NotFound(writer, request)
+			return
+		}
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			_ = connection.Close(websocket.StatusNormalClosure, "done")
+		}()
+
+		// Complete register/welcome handshake.
+		_, _, readErr := connection.Read(request.Context())
+		if readErr != nil {
+			return
+		}
+		welcomeMessage, _ := json.Marshal(protocol.OrchestratorServerMessage{
+			Type:      "welcome",
+			SessionID: "sess-master-a",
+		})
+		if writeErr := connection.Write(request.Context(), websocket.MessageText, welcomeMessage); writeErr != nil {
+			return
+		}
+
+		for {
+			_, payload, err := connection.Read(request.Context())
+			if err != nil {
+				return
+			}
+			var incoming protocol.OrchestratorClientMessage
+			if json.Unmarshal(payload, &incoming) != nil {
+				continue
+			}
+			if incoming.Type != "tool.call" || incoming.Tool != "post_artifact" {
+				continue
+			}
+			// Switch discovery state to Master B right as Master A issues the upload grant
+			// and immediately close Master A's WebSocket to force failover.
+			_ = localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+				Endpoint:  masterB.URL,
+				AuthMode:  "token",
+				Token:     "master-b-token",
+				ProcessID: os.Getpid(),
+				Source:    localstate.ConnectionSourceMaster,
+			})
+			grantBytes, _ := json.Marshal(orchestrator.PostArtifactResult{
+				Upload: protocol.ArtifactUploadGrant{
+					Path: "/api/artifacts/art-pinned/content",
+				},
+			})
+			reply, _ := json.Marshal(protocol.OrchestratorServerMessage{
+				Type:      "tool.result",
+				RequestID: incoming.RequestID,
+				Result:    grantBytes,
+			})
+			_ = connection.Write(request.Context(), websocket.MessageText, reply)
+			_ = connection.Close(websocket.StatusGoingAway, "failover")
+			return
+		}
+	}))
+	defer masterA.Close()
+
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:  masterA.URL,
+		AuthMode:  "token",
+		Token:     "master-a-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err)
+	bridge := NewBridge(configuration)
+
+	bridgeContext, cancelBridge := context.WithCancel(t.Context())
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		bridge.maintainWebSocketLoop(bridgeContext)
+	}()
+	defer func() {
+		cancelBridge()
+		<-loopDone
+	}()
+
+	artifactPath := filepath.Join(t.TempDir(), "payload.txt")
+	require.NoError(t, os.WriteFile(artifactPath, []byte("sensitive-master-a-artifact"), 0o600))
+
+	rawArguments, err := json.Marshal(map[string]any{
+		"threadId": "thr-1",
+		"filePath": artifactPath,
+	})
+	require.NoError(t, err)
+
+	response, rpcErr := bridge.invokePostArtifact(t.Context(), rawArguments)
+	require.Nil(t, rpcErr)
+	assert.Contains(t, string(response), "art-pinned")
+	assert.Equal(t, int32(1), masterAUploads.Load(), "upload must go to Master A that issued the grant")
+	assert.Equal(t, "Bearer master-a-token", masterAUploadAuth.Load())
+
+	// Master B must NEVER have received Master A's PUT upload (even if the reconnect loop probed /orchestrator-client).
+	cancelBridge()
+	<-loopDone
+	assert.Equal(t, int32(0), masterBUploads.Load(), "Master B must never receive Master A's upload grant or artifact")
+}
+
+func TestBridgeDropsWithdrawnSlaveEndpointAndTokenOnReconnect(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	require.NotEmpty(t, connectionFilePath)
+
+	_, err := localstate.WriteSlaveConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:    "https://100.77.10.50:8787",
+		AuthMode:    "token",
+		Token:       "withdrawn-slave-token",
+		TLSInsecure: true,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	configuration, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err)
+	bridge := NewBridge(configuration)
+
+	initialEndpoint, initialToken, initialClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, "https://100.77.10.50:8787", initialEndpoint)
+	assert.Equal(t, "withdrawn-slave-token", initialToken)
+	require.NotNil(t, initialClient)
+
+	// Slave disconnects and removes its discovery record.
+	require.NoError(t, localstate.RemoveSlaveConnectionState(connectionFilePath, os.Getpid()))
+
+	afterEndpoint, afterToken, afterClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, slave.DefaultEndpoint, afterEndpoint, "must drop withdrawn remote slave endpoint")
+	assert.Empty(t, afterToken, "must drop withdrawn remote slave bearer token")
+	require.NotNil(t, afterClient)
+	if transport, ok := afterClient.Transport.(*http.Transport); ok && transport != nil && transport.TLSClientConfig != nil {
+		assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+	}
 }

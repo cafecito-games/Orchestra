@@ -166,9 +166,8 @@ func BuildCLIArguments(
 	if mode == ModePlan {
 		arguments = append(arguments, "--mode", "plan")
 	} else {
-		arguments = append(arguments, "--mode", "accept-edits")
+		arguments = append(arguments, "--mode", "accept-edits", "--dangerously-skip-permissions")
 	}
-	arguments = append(arguments, "--dangerously-skip-permissions")
 	if mode != ModeBypass {
 		arguments = append(arguments, "--sandbox")
 	}

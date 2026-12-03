@@ -3,6 +3,8 @@ package workspace_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -552,6 +554,171 @@ func TestLandLease_Scenarios(t *testing.T) {
 	}
 }
 
+func TestLandLease_SourceOperationMarkers(t *testing.T) {
+	testCases := []struct {
+		name             string
+		prepareGitMarker func(t *testing.T, gitDirectory string, headRevision string)
+		expectedBlocked  bool
+	}{
+		{
+			name: "stale REBASE_HEAD alone does not block landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "REBASE_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: false,
+		},
+		{
+			name: "active rebase-merge directory blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, _ string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(gitDirectory, "rebase-merge"), 0o755))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active rebase-merge directory with REBASE_HEAD blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(gitDirectory, "rebase-merge"), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "REBASE_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "symlinked rebase-merge directory blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, _ string) {
+				targetDirectory := filepath.Join(t.TempDir(), "rebase-merge-target")
+				require.NoError(t, os.MkdirAll(targetDirectory, 0o755))
+				symlinkErr := os.Symlink(targetDirectory, filepath.Join(gitDirectory, "rebase-merge"))
+				if symlinkErr != nil && runtime.GOOS == "windows" {
+					t.Skipf("symlinks are unavailable on this platform: %v", symlinkErr)
+				}
+				require.NoError(t, symlinkErr)
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active rebase-apply directory blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, _ string) {
+				require.NoError(t, os.MkdirAll(filepath.Join(gitDirectory, "rebase-apply"), 0o755))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active MERGE_HEAD blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "MERGE_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active CHERRY_PICK_HEAD blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "CHERRY_PICK_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active REVERT_HEAD blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "REVERT_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active BISECT_LOG blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, _ string) {
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "BISECT_LOG"), []byte("git bisect start\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active sequencer todo blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				sequencerDirectory := filepath.Join(gitDirectory, "sequencer")
+				require.NoError(t, os.MkdirAll(sequencerDirectory, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(sequencerDirectory, "todo"), []byte("pick "+headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+		{
+			name: "active sequencer todo with stale REBASE_HEAD blocks landing",
+			prepareGitMarker: func(t *testing.T, gitDirectory string, headRevision string) {
+				sequencerDirectory := filepath.Join(gitDirectory, "sequencer")
+				require.NoError(t, os.MkdirAll(sequencerDirectory, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(sequencerDirectory, "todo"), []byte("pick "+headRevision+"\n"), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(gitDirectory, "REBASE_HEAD"), []byte(headRevision+"\n"), 0o644))
+			},
+			expectedBlocked: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			rootPath, repositoryPath, gitTool := setupGitRepository(t)
+			manager := workspace.NewManager([]string{rootPath}, gitTool)
+			grant := provisionRetainedAuthorWorktree(
+				t,
+				manager,
+				gitTool,
+				rootPath,
+				repositoryPath,
+				"lease-source-marker",
+				"task-source-marker",
+				"run-source-marker",
+				"feature.txt",
+				"author feature line\n",
+			)
+
+			headOutput, headErr := gitTool.Run(t.Context(), repositoryPath, "rev-parse", "HEAD")
+			require.NoError(t, headErr)
+			headRevision := strings.TrimSpace(string(headOutput))
+
+			testCase.prepareGitMarker(t, filepath.Join(repositoryPath, ".git"), headRevision)
+
+			statusOutput, statusErr := gitTool.Run(t.Context(), repositoryPath, "status", "--porcelain=v1", "-z")
+			require.NoError(t, statusErr)
+			assert.Empty(t, string(statusOutput), "source worktree should have no uncommitted file changes")
+
+			releaseOwner, ownErr := manager.Own(grant)
+			require.NoError(t, ownErr)
+			defer releaseOwner()
+
+			result, landErr := manager.LandLease(t.Context(), protocol.WorkspaceLeaseLandRequest{
+				RequestID:        "land_marker_req",
+				Lease:            grant,
+				Mode:             protocol.WorkspaceLandingModeFastForward,
+				CleanupAfterLand: true,
+			})
+			require.NoError(t, landErr)
+			require.NoError(t, result.Validate())
+
+			_, worktreeStatErr := os.Stat(grant.WorktreePath)
+			if testCase.expectedBlocked {
+				assert.Equal(t, protocol.WorkspaceLandingStatusDirty, result.Status)
+				assert.Equal(t, "source_operation_in_progress", result.Reason)
+				assert.False(t, result.Landed)
+				assert.False(t, result.Cleaned)
+				assert.True(t, result.WorktreeRetained)
+				assert.Equal(t, 0, result.CommitsLanded)
+				require.NoError(t, worktreeStatErr, "blocked landing must preserve the lease worktree")
+				return
+			}
+
+			assert.Equal(t, protocol.WorkspaceLandingStatusLanded, result.Status)
+			assert.Empty(t, result.Reason)
+			assert.True(t, result.Landed)
+			assert.True(t, result.Cleaned)
+			assert.False(t, result.WorktreeRetained)
+			assert.Equal(t, 1, result.CommitsLanded)
+			assert.Equal(t, result.SourceRevision, result.LandedRevision)
+			assert.True(t, os.IsNotExist(worktreeStatErr), "landed worktree should be removed when cleanupAfterLand is true")
+
+			featureBytes, readErr := os.ReadFile(filepath.Join(repositoryPath, "feature.txt"))
+			require.NoError(t, readErr)
+			assert.Equal(t, "author feature line\n", string(featureBytes))
+		})
+	}
+}
+
 func TestLandLease_AlreadyLandedIdempotentAndConfinement(t *testing.T) {
 	rootPath, repositoryPath, gitTool := setupGitRepository(t)
 	manager := workspace.NewManager([]string{rootPath}, gitTool)
@@ -743,4 +910,36 @@ func TestSharedReadOnlySourceLease_ConcurrentInspectionAndValidation(t *testing.
 	draftContent, readErr := os.ReadFile(filepath.Join(authorGrant.WorktreePath, "draft.txt"))
 	require.NoError(t, readErr)
 	assert.Equal(t, "author draft\n", string(draftContent))
+}
+
+func TestProvision_RetainedLeaseAdoptedByFollowUpWakeTask(t *testing.T) {
+	rootPath, repositoryPath, gitTool := setupGitRepository(t)
+	manager := workspace.NewManager([]string{rootPath}, gitTool)
+	operationContext := t.Context()
+
+	retainedGrant := provisionRetainedAuthorWorktree(
+		t,
+		manager,
+		gitTool,
+		rootPath,
+		repositoryPath,
+		"lease-wake-adopt",
+		"task-original",
+		"run-original",
+		"initial.txt",
+		"initial content\n",
+	)
+
+	releaseOwnership, err := manager.Own(retainedGrant)
+	require.NoError(t, err)
+	defer releaseOwnership()
+
+	adoptedOutcome := manager.Provision(operationContext, retainedGrant, "task-room-wake-2", "run-room-wake-2")
+	require.Equal(t, "active", adoptedOutcome.Status)
+	assert.Equal(t, retainedGrant.WorktreePath, adoptedOutcome.Path)
+	assert.Equal(t, retainedGrant.ResolvedBaseRevision, adoptedOutcome.ResolvedBaseRevision)
+
+	initialBytes, readErr := os.ReadFile(filepath.Join(adoptedOutcome.Path, "initial.txt"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "initial content\n", string(initialBytes))
 }

@@ -5,10 +5,17 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +35,7 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/cli"
 	"github.com/cafecito-games/Orchestra/internal/harness"
 	"github.com/cafecito-games/Orchestra/internal/localstate"
+	"github.com/cafecito-games/Orchestra/internal/mcpbridge"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/selfupdate"
@@ -37,15 +45,16 @@ import (
 )
 
 func TestCLIVersionAndHelp(t *testing.T) {
+	noEnvironment := func(string) (string, bool) { return "", false }
 	var stdout, stderr bytes.Buffer
-	exitCode := cli.Run(t.Context(), []string{"version"}, nil, &stdout, &stderr, nil)
+	exitCode := cli.Run(t.Context(), []string{"version"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "orchestra ")
 	assert.Contains(t, stdout.String(), "protocol v1")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"version", "--json"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"version", "--json"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	var versionPayload map[string]string
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &versionPayload))
@@ -55,32 +64,32 @@ func TestCLIVersionAndHelp(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"--help"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"--help"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "Runtime Modes:")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"slave", "--help"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"slave", "--help"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "--require-acp")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"relay", "--help"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"relay", "--help"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "communication-only Agent Mail relay")
 	assert.NotContains(t, stdout.String(), "--workspace-root")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"slave", "--workspace-root", t.TempDir(), "--require-acp", "--acp-native-fallback", "claude-cli"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"slave", "--workspace-root", t.TempDir(), "--require-acp", "--acp-native-fallback", "claude-cli"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 2, exitCode)
 	assert.Contains(t, stderr.String(), "--require-acp cannot be combined with --acp-native-fallback")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"nonexistent"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"nonexistent"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 2, exitCode)
 	assert.Contains(t, stderr.String(), "unknown subcommand")
 }
@@ -448,10 +457,11 @@ func TestCLISetupApplyAndRollback(t *testing.T) {
 }
 
 func TestCLISlaveValidation(t *testing.T) {
+	noEnvironment := func(string) (string, bool) { return "", false }
 	runCLI := func(arguments ...string) (int, string, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		code := cli.Run(t.Context(), arguments, nil, &stdout, &stderr, nil)
+		code := cli.Run(t.Context(), arguments, nil, &stdout, &stderr, noEnvironment)
 		return code, stdout.String(), stderr.String()
 	}
 
@@ -1820,4 +1830,706 @@ func TestCLIRoomSubChannelsWaitAndTail(t *testing.T) {
 	}
 	assert.True(t, seenRoomMessage, "expected room_message in tail stream")
 	assert.True(t, seenThreadEvent, "expected thread_event in tail stream")
+}
+
+func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	installFakeClaudeOnPath(t)
+
+	// Start a simulated remote master (no local discovery file written on this host).
+	remoteMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "remote-master-secret-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "remote-master-state"),
+		ConnectionFilePath: "none",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = remoteMaster.Shutdown(t.Context())
+	})
+
+	// Isolate the local host's HOME and XDG_DATA_HOME into t.TempDir().
+	hostHome := t.TempDir()
+	hostXDGData := filepath.Join(t.TempDir(), "xdg-data")
+	slaveDataRoot := filepath.Join(t.TempDir(), "slave-data")
+	workspaceDirectory := t.TempDir()
+
+	hostEnvironment := map[string]string{
+		"HOME":          hostHome,
+		"XDG_DATA_HOME": hostXDGData,
+		"NO_COLOR":      "1",
+	}
+	hostLookup := func(name string) (string, bool) {
+		value, found := hostEnvironment[name]
+		return value, found
+	}
+
+	expectedMasterConnectionPath := filepath.Join(hostXDGData, "orchestra", "connection.json")
+	expectedSlaveConnectionPath := localstate.SlaveProcessConnectionFilePath(expectedMasterConnectionPath, os.Getpid())
+
+	// Start local `orchestra slave` connected to the remote master.
+	slaveContext, cancelSlave := context.WithCancel(t.Context())
+	defer cancelSlave()
+	var slaveStdout, slaveStderr synchronizedBuffer
+	slaveDone := make(chan int, 1)
+	go func() {
+		slaveDone <- cli.Run(
+			slaveContext,
+			[]string{
+				"slave",
+				"--endpoint", remoteMaster.BaseURL,
+				"--token", remoteMaster.Token,
+				"--id", "remote-worker-host",
+				"--name", "Remote Worker Host",
+				"--workspace-root", workspaceDirectory,
+				"--data-root", slaveDataRoot,
+			},
+			nil,
+			&slaveStdout,
+			&slaveStderr,
+			hostLookup,
+		)
+	}()
+
+	// Admission writes slave-connection.json under XDG_DATA_HOME without touching connection.json.
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(expectedSlaveConnectionPath)
+		return readErr == nil && found && state.Endpoint == remoteMaster.BaseURL && state.Source == localstate.ConnectionSourceSlave
+	}, 10*time.Second, 25*time.Millisecond, "slave stderr:\n%s", slaveStderr.String())
+
+	_, masterStatErr := os.Stat(expectedMasterConnectionPath)
+	require.ErrorIs(t, masterStatErr, os.ErrNotExist, "slave must not create or overwrite connection.json")
+
+	runHostCLI := func(arguments ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(t.Context(), arguments, nil, &stdout, &stderr, hostLookup)
+		return code, stdout.String(), stderr.String()
+	}
+
+	// Zero-flag operator CLI, doctor, mcp status, and mcpbridge seamlessly discover the remote master.
+	require.Eventually(t, func() bool {
+		code, nodesOut, _ := runHostCLI("nodes", "--json")
+		return code == 0 && strings.Contains(nodesOut, `"id": "remote-worker-host"`) && strings.Contains(nodesOut, `"status": "online"`)
+	}, 10*time.Second, 50*time.Millisecond)
+
+	statusCode, statusOut, statusErr := runHostCLI("status")
+	require.Equal(t, 0, statusCode, statusErr)
+	assert.Contains(t, statusOut, "remote-worker-host")
+
+	doctorCode, doctorOut, doctorErr := runHostCLI("doctor", "--data-root", slaveDataRoot, "--json")
+	require.Equal(t, 0, doctorCode, doctorErr)
+	var doctorReport map[string]any
+	require.NoError(t, json.Unmarshal([]byte(doctorOut), &doctorReport))
+	hubConnectivity, _ := doctorReport["hubConnectivity"].(map[string]any)
+	assert.Equal(t, true, hubConnectivity["reachable"])
+	assert.Equal(t, remoteMaster.BaseURL, hubConnectivity["endpoint"])
+
+	mcpStatusCode, mcpStatusOut, mcpStatusErr := runHostCLI("mcp", "status", "--json")
+	require.Equal(t, 0, mcpStatusCode, mcpStatusErr)
+	var mcpReport struct {
+		Connection struct {
+			ConnectionFile string `json:"connectionFile"`
+			Source         string `json:"source"`
+			Discovered     bool   `json:"discovered"`
+			Endpoint       string `json:"endpoint"`
+			MasterPID      int    `json:"masterPid"`
+			Reachable      bool   `json:"reachable"`
+		} `json:"connection"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(mcpStatusOut), &mcpReport))
+	assert.True(t, mcpReport.Connection.Discovered)
+	assert.Equal(t, expectedSlaveConnectionPath, mcpReport.Connection.ConnectionFile)
+	assert.Equal(t, localstate.ConnectionSourceSlave, mcpReport.Connection.Source)
+	assert.Equal(t, remoteMaster.BaseURL, mcpReport.Connection.Endpoint)
+	assert.Zero(t, mcpReport.Connection.MasterPID, "slave-discovered remote master must not report local slave PID as masterPid")
+	assert.True(t, mcpReport.Connection.Reachable)
+
+	mcpConfiguration, err := mcpbridge.ParseConfiguration(nil, hostLookup)
+	require.NoError(t, err)
+	assert.Equal(t, remoteMaster.BaseURL, mcpConfiguration.Endpoint)
+	assert.Equal(t, remoteMaster.Token, mcpConfiguration.Token)
+
+	// Start a live local master on the same host; it writes connection.json and takes precedence.
+	localMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "local-master-secret-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "local-master-state"),
+		ConnectionFilePath: expectedMasterConnectionPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = localMaster.Shutdown(t.Context())
+	})
+
+	// Zero-flag status and mcpbridge now prefer the live local master (0 workers registered locally).
+	statusCode, statusOut, statusErr = runHostCLI("status")
+	require.Equal(t, 0, statusCode, statusErr)
+	assert.Contains(t, statusOut, "0 connected / 0 total")
+
+	mcpConfiguration, err = mcpbridge.ParseConfiguration(nil, hostLookup)
+	require.NoError(t, err)
+	assert.Equal(t, localMaster.BaseURL, mcpConfiguration.Endpoint)
+	assert.Equal(t, localMaster.Token, mcpConfiguration.Token)
+
+	// Explicit --endpoint targeting a different master must NOT borrow token from connection.json.
+	explicitMCPConfig, err := mcpbridge.ParseConfiguration([]string{"--endpoint", "http://100.77.10.50:8787"}, hostLookup)
+	require.NoError(t, err)
+	assert.Equal(t, "http://100.77.10.50:8787", explicitMCPConfig.Endpoint)
+	assert.Empty(t, explicitMCPConfig.Token, "must not leak local master token to a different explicit endpoint")
+
+	// Explicit --endpoint targeting remoteMaster WITH --token still succeeds cleanly without --connection-file /dev/null.
+	explicitStatusCode, explicitStatusOut, explicitStatusErr := runHostCLI(
+		"status",
+		"--endpoint", remoteMaster.BaseURL,
+		"--token", remoteMaster.Token,
+	)
+	require.Equal(t, 0, explicitStatusCode, explicitStatusErr)
+	assert.Contains(t, explicitStatusOut, "remote-worker-host")
+
+	// When the local master process is no longer alive, zero-flag CLI falls back to the running slave's remote master.
+	require.NoError(t, localMaster.Shutdown(t.Context()))
+	require.NoError(t, localstate.WriteConnectionState(expectedMasterConnectionPath, localstate.ConnectionState{
+		Endpoint:  localMaster.BaseURL,
+		AuthMode:  "token",
+		Token:     localMaster.Token,
+		ProcessID: 99999999,
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	statusCode, statusOut, statusErr = runHostCLI("status")
+	require.Equal(t, 0, statusCode, statusErr)
+	assert.Contains(t, statusOut, "remote-worker-host")
+
+	cancelSlave()
+	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
+
+	// Clean slave shutdown removes its per-process discovery record.
+	_, removedErr := os.Stat(expectedSlaveConnectionPath)
+	require.ErrorIs(t, removedErr, os.ErrNotExist)
+}
+
+func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
+	// 1. Reverse-proxy path prefix (/orchestra) is preserved by zero-flag `orchestra status`.
+	const proxyToken = "reverse-proxy-token"
+	var seenPathsMutex sync.Mutex
+	var seenPaths []string
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seenPathsMutex.Lock()
+		seenPaths = append(seenPaths, request.URL.Path)
+		seenPathsMutex.Unlock()
+		if request.URL.Path != "/orchestra/api/status" {
+			http.NotFound(writer, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer "+proxyToken {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.StatusResponse{
+			Version:         "1.2.3",
+			ProtocolVersion: protocol.ProtocolVersion,
+			StartedAt:       protocol.NowTimestamp(),
+		})
+	}))
+	defer proxyServer.Close()
+
+	proxyHome := t.TempDir()
+	proxyXDGData := filepath.Join(t.TempDir(), "proxy-xdg")
+	proxyEnvironment := map[string]string{
+		"HOME":          proxyHome,
+		"XDG_DATA_HOME": proxyXDGData,
+		"NO_COLOR":      "1",
+	}
+	proxyLookup := func(name string) (string, bool) {
+		value, found := proxyEnvironment[name]
+		return value, found
+	}
+
+	proxyConnectionPath := localstate.ResolveConnectionFilePath(proxyLookup)
+	_, err := localstate.WriteSlaveConnectionState(proxyConnectionPath, localstate.ConnectionState{
+		Endpoint:  proxyServer.URL + "/orchestra",
+		AuthMode:  "token",
+		Token:     proxyToken,
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	exitCode := cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, proxyLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.3")
+	proxyServer.Close()
+	seenPathsMutex.Lock()
+	recordedPaths := slices.Clone(seenPaths)
+	seenPathsMutex.Unlock()
+	assert.Equal(t, []string{"/orchestra/api/status"}, recordedPaths)
+
+	// 1b. Legacy CONTROL_ENDPOINT=ws://.../control-agent strips /control-agent, hits /api/status,
+	// AND matches connection.json to inherit the bearer token when --token is omitted.
+	const wsControlToken = "ws-control-agent-discovered-token"
+	var wsSeenPathsMutex sync.Mutex
+	var wsSeenPaths []string
+	wsControlServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		wsSeenPathsMutex.Lock()
+		wsSeenPaths = append(wsSeenPaths, request.URL.Path)
+		wsSeenPathsMutex.Unlock()
+		if request.URL.Path != "/api/status" {
+			http.NotFound(writer, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer "+wsControlToken {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.StatusResponse{
+			Version:         "1.2.4",
+			ProtocolVersion: protocol.ProtocolVersion,
+			StartedAt:       protocol.NowTimestamp(),
+		})
+	}))
+	defer wsControlServer.Close()
+
+	wsHome := t.TempDir()
+	wsEndpoint := strings.Replace(wsControlServer.URL, "http://", "ws://", 1) + "/control-agent"
+	wsEnvLookup := func(name string) (string, bool) {
+		switch name {
+		case "HOME":
+			return wsHome, true
+		case "CONTROL_ENDPOINT":
+			return wsEndpoint, true
+		default:
+			return "", false
+		}
+	}
+	require.NoError(t, localstate.WriteConnectionState(localstate.ResolveConnectionFilePath(wsEnvLookup), localstate.ConnectionState{
+		Endpoint:  wsControlServer.URL,
+		AuthMode:  "token",
+		Token:     wsControlToken,
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, wsEnvLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.4")
+	wsControlServer.Close()
+	wsSeenPathsMutex.Lock()
+	wsRecordedPaths := slices.Clone(wsSeenPaths)
+	wsSeenPathsMutex.Unlock()
+	assert.Equal(t, []string{"/api/status"}, wsRecordedPaths)
+
+	// 2. Operator with XDG_DATA_HOME set discovers a live base-version master at ~/.local/share/orchestra/connection.json.
+	upgradeHome := t.TempDir()
+	upgradeXDGData := filepath.Join(t.TempDir(), "upgrade-xdg")
+	legacyMasterPath := filepath.Join(upgradeHome, ".local", "share", "orchestra", "connection.json")
+
+	legacyMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "legacy-upgrade-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "legacy-master-state"),
+		ConnectionFilePath: legacyMasterPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = legacyMaster.Shutdown(t.Context())
+	})
+
+	upgradeEnvironment := map[string]string{
+		"HOME":          upgradeHome,
+		"XDG_DATA_HOME": upgradeXDGData,
+		"NO_COLOR":      "1",
+	}
+	upgradeLookup := func(name string) (string, bool) {
+		value, found := upgradeEnvironment[name]
+		return value, found
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, upgradeLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master")
+
+	mcpConfig, err := mcpbridge.ParseConfiguration(nil, upgradeLookup)
+	require.NoError(t, err)
+	assert.Equal(t, legacyMaster.BaseURL, mcpConfig.Endpoint)
+	assert.Equal(t, legacyMaster.Token, mcpConfig.Token)
+
+	// Explicit --connection-file must NOT fall back to the legacy home path.
+	explicitMissingPath := filepath.Join(t.TempDir(), "missing-connection.json")
+	explicitMCPConfig, err := mcpbridge.ParseConfiguration([]string{"--connection-file", explicitMissingPath}, upgradeLookup)
+	require.NoError(t, err)
+	assert.NotEqual(t, legacyMaster.BaseURL, explicitMCPConfig.Endpoint)
+	assert.Empty(t, explicitMCPConfig.Token)
+
+	// 3. When a DIFFERENT Master B is live under XDG_DATA_HOME, passing --endpoint <legacyMasterA>
+	// without --token still discovers legacyMasterA's credentials via FindMatchingConnectionState.
+	xdgMasterPath := filepath.Join(upgradeXDGData, "orchestra", "connection.json")
+	xdgMasterB, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "xdg-master-b-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "xdg-master-b-state"),
+		ConnectionFilePath: xdgMasterPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = xdgMasterB.Shutdown(t.Context())
+	})
+
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status", "--endpoint", legacyMaster.BaseURL}, nil, &stdout, &stderr, upgradeLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master")
+
+	matchedMCPConfig, err := mcpbridge.ParseConfiguration([]string{"--endpoint", legacyMaster.BaseURL}, upgradeLookup)
+	require.NoError(t, err)
+	assert.Equal(t, legacyMaster.BaseURL, matchedMCPConfig.Endpoint)
+	assert.Equal(t, legacyMaster.Token, matchedMCPConfig.Token)
+}
+
+func TestCLIOperatorTLSInsecureFalseOverridesDiscoveredInsecure(t *testing.T) {
+	const bearerToken = "tls-strict-env-token"
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer "+bearerToken {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.StatusResponse{
+			Version:         "1.2.3",
+			ProtocolVersion: protocol.ProtocolVersion,
+			StartedAt:       protocol.NowTimestamp(),
+		})
+	}))
+	defer tlsServer.Close()
+
+	homeDirectory := t.TempDir()
+	xdgDataHome := filepath.Join(t.TempDir(), "xdg-data")
+	baseEnvironment := map[string]string{
+		"HOME":          homeDirectory,
+		"XDG_DATA_HOME": xdgDataHome,
+		"NO_COLOR":      "1",
+	}
+	baseLookup := func(name string) (string, bool) {
+		value, found := baseEnvironment[name]
+		return value, found
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(baseLookup)
+	_, err := localstate.WriteSlaveConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:    tlsServer.URL,
+		AuthMode:    "token",
+		Token:       bearerToken,
+		TLSInsecure: true,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	// Without ORCHESTRA_TLS_INSECURE set, discovery adopts TLSInsecure=true.
+	var stdout, stderr bytes.Buffer
+	exitCode := cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, baseLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.3")
+
+	// With ORCHESTRA_TLS_INSECURE=false explicitly set, TLS verification MUST remain enabled.
+	strictLookup := func(name string) (string, bool) {
+		if name == "ORCHESTRA_TLS_INSECURE" {
+			return "false", true
+		}
+		return baseLookup(name)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, strictLookup)
+	assert.Equal(t, 1, exitCode, "ORCHESTRA_TLS_INSECURE=false must reject untrusted certificate despite discovered TLSInsecure=true")
+	assert.NotEmpty(t, stderr.String())
+}
+
+func TestCLISlaveDisconnectRemovesDiscoveryRecordWhileOtherSlaveRemains(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	installFakeClaudeOnPath(t)
+
+	masterA, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "master-a-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "master-a"),
+		ConnectionFilePath: "none",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = masterA.Shutdown(t.Context())
+	})
+
+	hostHome := t.TempDir()
+	hostXDGData := filepath.Join(t.TempDir(), "xdg-data")
+	slaveDataRoot := filepath.Join(t.TempDir(), "slave-data")
+	workspaceDirectory := t.TempDir()
+	hostEnvironment := map[string]string{
+		"HOME":          hostHome,
+		"XDG_DATA_HOME": hostXDGData,
+		"NO_COLOR":      "1",
+	}
+	hostLookup := func(name string) (string, bool) {
+		value, found := hostEnvironment[name]
+		return value, found
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(hostLookup)
+	otherSlavePath := localstate.SlaveConnectionFilePath(connectionFilePath)
+	require.NoError(t, localstate.WriteConnectionState(otherSlavePath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.88:8787",
+		AuthMode:  "tailscale",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+		UpdatedAt: time.Now().UTC().Add(-1 * time.Minute).Format(time.RFC3339Nano),
+	}))
+
+	slaveContext, cancelSlave := context.WithCancel(t.Context())
+	defer cancelSlave()
+	var slaveStdout, slaveStderr synchronizedBuffer
+	slaveDone := make(chan int, 1)
+	go func() {
+		slaveDone <- cli.Run(
+			slaveContext,
+			[]string{
+				"slave",
+				"--endpoint", masterA.BaseURL,
+				"--token", masterA.Token,
+				"--id", "disconnect-worker",
+				"--workspace-root", workspaceDirectory,
+				"--data-root", slaveDataRoot,
+			},
+			nil,
+			&slaveStdout,
+			&slaveStderr,
+			hostLookup,
+		)
+	}()
+
+	perPIDSlavePath := localstate.SlaveProcessConnectionFilePath(connectionFilePath, os.Getpid())
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(perPIDSlavePath)
+		return readErr == nil && found && state.Endpoint == masterA.BaseURL
+	}, 10*time.Second, 25*time.Millisecond, "slave stderr:\n%s", slaveStderr.String())
+
+	// Stop master A while the slave stays running and enters reconnect backoff.
+	require.NoError(t, masterA.Shutdown(t.Context()))
+
+	// Disconnect must remove the retrying slave's record so the other connected slave becomes active.
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(perPIDSlavePath)
+		return os.IsNotExist(statErr)
+	}, 10*time.Second, 25*time.Millisecond, "retrying slave should remove its per-PID discovery record on disconnect")
+
+	active, activePath, found, err := localstate.ResolveActiveConnectionState(connectionFilePath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, otherSlavePath, activePath)
+	assert.Equal(t, "http://100.77.10.88:8787", active.Endpoint)
+
+	cancelSlave()
+	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
+}
+
+func TestCLISlaveControlAgentEndpointPublishesBaseURLAndLegacyTLSDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	installFakeClaudeOnPath(t)
+
+	// 1. Passing --endpoint http://<host>/control-agent publishes http://<host> (not /control-agent)
+	// so zero-flag `orchestra status` reaches /api/status cleanly.
+	remoteMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "control-agent-strip-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "remote-control-agent"),
+		ConnectionFilePath: "none",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = remoteMaster.Shutdown(t.Context())
+	})
+
+	hostHome := t.TempDir()
+	hostXDGData := filepath.Join(t.TempDir(), "xdg-data")
+	hostEnvironment := map[string]string{
+		"HOME":          hostHome,
+		"XDG_DATA_HOME": hostXDGData,
+		"NO_COLOR":      "1",
+	}
+	hostLookup := func(name string) (string, bool) {
+		value, found := hostEnvironment[name]
+		return value, found
+	}
+
+	slaveContext, cancelSlave := context.WithCancel(t.Context())
+	defer cancelSlave()
+	var slaveStdout, slaveStderr synchronizedBuffer
+	slaveDone := make(chan int, 1)
+	go func() {
+		slaveDone <- cli.Run(
+			slaveContext,
+			[]string{
+				"slave",
+				"--endpoint", remoteMaster.BaseURL + "/control-agent",
+				"--token", remoteMaster.Token,
+				"--id", "control-agent-worker",
+				"--workspace-root", t.TempDir(),
+				"--data-root", filepath.Join(t.TempDir(), "slave-data"),
+			},
+			nil,
+			&slaveStdout,
+			&slaveStderr,
+			hostLookup,
+		)
+	}()
+
+	connectionPath := localstate.ResolveConnectionFilePath(hostLookup)
+	perPIDSlavePath := localstate.SlaveProcessConnectionFilePath(connectionPath, os.Getpid())
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(perPIDSlavePath)
+		return readErr == nil && found && state.Endpoint == remoteMaster.BaseURL
+	}, 10*time.Second, 25*time.Millisecond, "slave stderr:\n%s", slaveStderr.String())
+
+	var statusStdout, statusStderr bytes.Buffer
+	statusCode := cli.Run(t.Context(), []string{"status"}, nil, &statusStdout, &statusStderr, hostLookup)
+	require.Equal(t, 0, statusCode, statusStderr.String())
+	assert.Contains(t, statusStdout.String(), "control-agent-worker")
+
+	cancelSlave()
+	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
+
+	// 2. Primary XDG connection.json points to a dead HTTP master, while legacy ~/.local/share/orchestra/connection.json
+	// points to a live self-signed HTTPS master (TLSInsecure=true). `orchestra slave` with zero flags must probe
+	// the legacy HTTPS master using the legacy record's TLSInsecure client and connect cleanly.
+	certPath, keyPath := generateSelfSignedLoopbackTLSCertificate(t)
+	legacyHome := t.TempDir()
+	legacyXDGData := filepath.Join(t.TempDir(), "legacy-xdg-data")
+	legacyMasterPath := filepath.Join(legacyHome, ".local", "share", "orchestra", "connection.json")
+	primaryXDGMasterPath := filepath.Join(legacyXDGData, "orchestra", "connection.json")
+
+	legacyTLSMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "legacy-tls-master-token",
+		TokenExplicit:      true,
+		TLSCertPath:        certPath,
+		TLSKeyPath:         keyPath,
+		DataDirectory:      filepath.Join(t.TempDir(), "legacy-tls-master"),
+		ConnectionFilePath: legacyMasterPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = legacyTLSMaster.Shutdown(t.Context())
+	})
+
+	// Seed primary XDG connection.json with a closed HTTP endpoint.
+	var listenConfig net.ListenConfig
+	closedListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	deadEndpoint := "http://" + closedListener.Addr().String()
+	require.NoError(t, closedListener.Close())
+	require.NoError(t, localstate.WriteConnectionState(primaryXDGMasterPath, localstate.ConnectionState{
+		Endpoint:    deadEndpoint,
+		AuthMode:    "token",
+		Token:       "dead-http-token",
+		TLSInsecure: false,
+		ProcessID:   99999996,
+		Source:      localstate.ConnectionSourceMaster,
+	}))
+
+	legacyEnv := map[string]string{
+		"HOME":          legacyHome,
+		"XDG_DATA_HOME": legacyXDGData,
+		"NO_COLOR":      "1",
+	}
+	legacyLookup := func(name string) (string, bool) {
+		value, found := legacyEnv[name]
+		return value, found
+	}
+
+	tlsSlaveContext, cancelTLSSlave := context.WithCancel(t.Context())
+	defer cancelTLSSlave()
+	var tlsSlaveStdout, tlsSlaveStderr synchronizedBuffer
+	tlsSlaveDone := make(chan int, 1)
+	go func() {
+		tlsSlaveDone <- cli.Run(
+			tlsSlaveContext,
+			[]string{
+				"slave",
+				"--id", "legacy-tls-worker",
+				"--workspace-root", t.TempDir(),
+				"--data-root", filepath.Join(t.TempDir(), "legacy-tls-slave-data"),
+			},
+			nil,
+			&tlsSlaveStdout,
+			&tlsSlaveStderr,
+			legacyLookup,
+		)
+	}()
+
+	require.Eventually(t, func() bool {
+		var nodesOut, nodesErr bytes.Buffer
+		code := cli.Run(t.Context(), []string{"nodes", "--json"}, nil, &nodesOut, &nodesErr, legacyLookup)
+		return code == 0 && strings.Contains(nodesOut.String(), `"id": "legacy-tls-worker"`) && strings.Contains(nodesOut.String(), `"status": "online"`)
+	}, 10*time.Second, 50*time.Millisecond, "tls slave stderr:\n%s", tlsSlaveStderr.String())
+
+	cancelTLSSlave()
+	require.Equal(t, 0, <-tlsSlaveDone, tlsSlaveStderr.String())
+}
+
+func generateSelfSignedLoopbackTLSCertificate(t *testing.T) (string, string) {
+	t.Helper()
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-1 * time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	require.NoError(t, err)
+	keyDERBytes, err := x509.MarshalECPrivateKey(privateKey)
+	require.NoError(t, err)
+
+	directory := t.TempDir()
+	certPath := filepath.Join(directory, "cert.pem")
+	keyPath := filepath.Join(directory, "key.pem")
+	require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes}), 0o600))
+	require.NoError(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDERBytes}), 0o600))
+	return certPath, keyPath
 }

@@ -2,8 +2,10 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -80,6 +82,7 @@ type ServiceOptions struct {
 	PongTimeout          time.Duration
 	SweepInterval        time.Duration
 	NodeUpdateTimeout    time.Duration
+	MCPSessionTimeout    time.Duration
 	ReleaseClient        *selfupdate.ReleaseClient
 	UpdateCacheDirectory string
 	Logger               *activitylog.Logger
@@ -126,6 +129,7 @@ type Service struct {
 	pongTimeout       time.Duration
 	sweepInterval     time.Duration
 	nodeUpdateTimeout time.Duration
+	mcpSessionTimeout time.Duration
 	releaseClient     *selfupdate.ReleaseClient
 	updateCache       *selfupdate.BundleCache
 	now               func() time.Time
@@ -150,6 +154,7 @@ type Service struct {
 	backgroundGroup  sync.WaitGroup
 	mcpHandler       http.Handler
 	closeMCP         func()
+	cursorSigningKey []byte
 }
 
 func NewService(options ServiceOptions) (*Service, error) {
@@ -187,6 +192,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if nodeUpdateTimeout <= 0 {
 		nodeUpdateTimeout = defaultNodeUpdateTimeout
 	}
+	mcpSessionTimeout := options.MCPSessionTimeout
+	if mcpSessionTimeout <= 0 {
+		mcpSessionTimeout = defaultMCPSessionTimeout
+	}
 	var releaseClient *selfupdate.ReleaseClient
 	var updateCache *selfupdate.BundleCache
 	if mode == ServiceModeOrchestrator {
@@ -218,6 +227,11 @@ func NewService(options ServiceOptions) (*Service, error) {
 		}
 	}
 
+	cursorSigningKey, keyErr := loadOrCreateCursorSigningKey(options.Store)
+	if keyErr != nil {
+		return nil, keyErr
+	}
+
 	service := &Service{
 		baseContext:       context.Background(),
 		mode:              mode,
@@ -233,6 +247,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		pongTimeout:       pongTimeout,
 		sweepInterval:     sweepInterval,
 		nodeUpdateTimeout: nodeUpdateTimeout,
+		mcpSessionTimeout: mcpSessionTimeout,
 		releaseClient:     releaseClient,
 		updateCache:       updateCache,
 		now:               nowFunction,
@@ -242,6 +257,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		clients:           map[string]*orchestratorClientSession{},
 		replayWindows:     map[string]*replayWindow{},
 		mailSubscribers:   map[int64]chan protocol.MailMessage{},
+		cursorSigningKey:  cursorSigningKey,
 	}
 	service.mcpHandler, service.closeMCP = service.newMCPHTTPHandler()
 
@@ -295,6 +311,22 @@ func NewService(options ServiceOptions) (*Service, error) {
 	})
 
 	return service, nil
+}
+
+func loadOrCreateCursorSigningKey(openedStore *store.Store) ([]byte, error) {
+	generated := make([]byte, 32)
+	if _, randErr := rand.Read(generated); randErr != nil {
+		return nil, fmt.Errorf("generate cursor signing key: %w", randErr)
+	}
+	winningHex, err := openedStore.EnsureCursorSigningKey(hex.EncodeToString(generated))
+	if err != nil {
+		return nil, err
+	}
+	decoded, decodeErr := hex.DecodeString(strings.TrimSpace(winningHex))
+	if decodeErr != nil || len(decoded) != 32 {
+		return nil, errors.New("persisted cursor signing key is invalid")
+	}
+	return decoded, nil
 }
 
 func (service *Service) Close() {
@@ -427,6 +459,9 @@ func (service *Service) authorizeRequest(request *http.Request) (AuthContext, bo
 	}
 
 	finalize := func(auth AuthContext) (AuthContext, bool, string) {
+		auth.hasBaseScope = true
+		auth.baseScope = cloneAccessGrantScope(auth.Scope)
+		auth.baseFullAuthority = auth.FullAuthority
 		narrowed, narrowErr := service.applyHeaderScopeNarrowing(request, auth)
 		if narrowErr != nil {
 			return AuthContext{}, false, narrowErr.Error()
@@ -1891,10 +1926,11 @@ func parseServerConfiguration(
 	environmentDataDirectory := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_DATA_DIR", "ORCHESTRA_DATA_ROOT")
 	defaultDataDirectory := environmentDataDirectory
 	if defaultDataDirectory == "" {
+		defaultDataRoot := setup.DefaultDataRootForEnvironment(rawLookupEnvironment)
 		if mode == ServiceModeRelay {
-			defaultDataDirectory = filepath.Join(setup.DefaultDataRoot(), "relay")
+			defaultDataDirectory = filepath.Join(defaultDataRoot, "relay")
 		} else {
-			defaultDataDirectory = filepath.Join(setup.DefaultDataRoot(), "master")
+			defaultDataDirectory = filepath.Join(defaultDataRoot, "master")
 		}
 	}
 	defaultTLSCert := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_TLS_CERT")
@@ -2289,6 +2325,7 @@ func startRuntime(operationContext context.Context, configuration Configuration)
 			TLSInsecure:   tlsConfiguration != nil,
 			DataDirectory: configuration.DataDirectory,
 			ProcessID:     os.Getpid(),
+			Source:        localstate.ConnectionSourceMaster,
 		})
 		if writeErr != nil {
 			service.logger.Warn("config", "failed writing local connection state", activitylog.String("path", configuration.ConnectionFilePath), activitylog.String("error", writeErr.Error()))
@@ -2570,10 +2607,7 @@ func (service *Service) WaitRoom(
 	}
 	waitMilliseconds := min(max(input.TimeoutMilliseconds, 0), protocol.MaximumWaitMilliseconds)
 
-	readerKey := caller.SourceKey()
-	if readerKey == "" {
-		readerKey = "operator:cli"
-	}
+	readerKey := eventCursorReaderKey(caller, "operator:cli")
 	rawEventCursor := strings.TrimSpace(input.EventCursor)
 	includeThreadEvents := len(input.Kinds) == 0 && !mentionFilter.active
 
@@ -2592,9 +2626,9 @@ func (service *Service) WaitRoom(
 			roomBaselineSequence = state.RoomHeads[threadID].HeadSequence
 		}
 		if rawEventCursor != "" {
-			decodedSequence, decodeErr := protocol.DecodeEventCursor(rawEventCursor, threadID, readerKey)
+			decodedSequence, decodeErr := service.decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
 			if decodeErr != nil {
-				return invalidRequest(decodeErr.Error())
+				return decodeErr
 			}
 			eventBaselineSequence = decodedSequence
 		} else {
@@ -2666,7 +2700,7 @@ func (service *Service) WaitRoom(
 
 			stream := state.EventStreams[threadID]
 			if eventBaselineSequence < stream.Floor {
-				nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, stream.Floor)
+				nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, stream.Floor)
 				if cursorErr != nil {
 					return cursorErr
 				}
@@ -2698,7 +2732,10 @@ func (service *Service) WaitRoom(
 			if !hasMoreEvents && stream.Head > lastScanned {
 				lastScanned = stream.Head
 			}
-			nextCursor, cursorErr := protocol.EncodeEventCursor(threadID, readerKey, lastScanned)
+			if lastScanned > stream.Head {
+				lastScanned = stream.Head
+			}
+			nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 			if cursorErr != nil {
 				return cursorErr
 			}

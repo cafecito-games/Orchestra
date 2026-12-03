@@ -62,6 +62,8 @@ const (
 	collectionMailReceipts        = "mail_receipts"
 	collectionAccessGrants        = "access_grants"
 	collectionSchedules           = "schedules"
+	collectionInternalSecrets     = "internal_secrets"
+	recordCursorSigningKey        = "cursor_signing_key"
 )
 
 type Mutation struct {
@@ -569,9 +571,64 @@ ON CONFLICT(thread_id) DO UPDATE SET
 		}
 	}
 
+	// Keep internal secrets out of serialized diff tracking so Mutate never overwrites or deletes them.
+	delete(serialized, collectionInternalSecrets)
 	store.state = loaded
 	store.serialized = serialized
 	return nil
+}
+
+func (store *Store) EnsureCursorSigningKey(candidateHex string) (string, error) {
+	encodedCandidate, err := json.Marshal(candidateHex)
+	if err != nil {
+		return "", fmt.Errorf("encode cursor signing key: %w", err)
+	}
+
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+	if store.database == nil {
+		return "", ErrStoreClosed
+	}
+
+	operationContext := context.Background()
+	transaction, err := store.database.BeginTx(operationContext, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin cursor signing key transaction: %w", err)
+	}
+	defer func() {
+		_ = transaction.Rollback()
+	}()
+
+	if _, err := transaction.ExecContext(
+		operationContext,
+		`INSERT OR IGNORE INTO kv_records (collection, record_id, payload_json) VALUES (?, ?, ?)`,
+		collectionInternalSecrets,
+		recordCursorSigningKey,
+		string(encodedCandidate),
+	); err != nil {
+		return "", fmt.Errorf("insert cursor signing key: %w", err)
+	}
+
+	var storedPayload string
+	if err := transaction.QueryRowContext(
+		operationContext,
+		`SELECT payload_json FROM kv_records WHERE collection = ? AND record_id = ?`,
+		collectionInternalSecrets,
+		recordCursorSigningKey,
+	).Scan(&storedPayload); err != nil {
+		return "", fmt.Errorf("select cursor signing key: %w", err)
+	}
+
+	if err := transaction.Commit(); err != nil {
+		return "", fmt.Errorf("commit cursor signing key transaction: %w", err)
+	}
+
+	var winningHex string
+	if err := json.Unmarshal([]byte(storedPayload), &winningHex); err != nil {
+		return "", fmt.Errorf("decode cursor signing key: %w", err)
+	}
+	store.state.CursorSigningKey = winningHex
+	return winningHex, nil
 }
 
 func (store *Store) commitDiff(
@@ -948,6 +1005,15 @@ func decodeRecordIntoState(state *State, collection, recordID string, data []byt
 		return decodeInto(state.AccessGrants, recordID, data)
 	case collectionSchedules:
 		return decodeInto(state.Schedules, recordID, data)
+	case collectionInternalSecrets:
+		if recordID == recordCursorSigningKey {
+			var decodedKey string
+			if err := json.Unmarshal(data, &decodedKey); err != nil {
+				return err
+			}
+			state.CursorSigningKey = decodedKey
+		}
+		return nil
 	default:
 		return nil
 	}

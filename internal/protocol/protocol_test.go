@@ -1144,6 +1144,65 @@ func TestEventCursorChecksumsAndOwnership(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(42), sequence)
 
+	payload, err := protocol.DecodeEventCursorPayload(cursor, "thread-1")
+	require.NoError(t, err)
+	assert.Equal(t, "thread-1", payload.ThreadID)
+	assert.Equal(t, "orchestrator-client:main", payload.ReaderKey)
+	assert.Equal(t, int64(42), payload.Sequence)
+	assert.Empty(t, payload.PrincipalKind)
+	assert.Empty(t, payload.PrincipalID)
+	assert.Empty(t, payload.GrantID)
+
+	scopedCursor, err := protocol.EncodeScopedEventCursor(
+		"thread-1",
+		"orchestrator-client:shared",
+		protocol.EventCursorAuthority{
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-alpha",
+		},
+		99,
+	)
+	require.NoError(t, err)
+	scopedPayload, err := protocol.DecodeEventCursorPayload(scopedCursor, "thread-1")
+	require.NoError(t, err)
+	assert.Equal(t, protocol.PrincipalKindTailscaleUser, scopedPayload.PrincipalKind)
+	assert.Equal(t, "alice@example.com", scopedPayload.PrincipalID)
+	assert.Equal(t, "grant-alpha", scopedPayload.GrantID)
+	assert.Equal(t, int64(99), scopedPayload.Sequence)
+
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	authenticatedCursor, err := protocol.EncodeAuthenticatedEventCursor(
+		"thread-1",
+		"orchestrator-client:shared",
+		protocol.EventCursorAuthority{
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "alice@example.com",
+			GrantID:       "grant-alpha",
+		},
+		123,
+		signingKey,
+	)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(authenticatedCursor, "tev2."))
+
+	authPayload, authenticated, err := protocol.DecodeAuthenticatedEventCursorPayload(authenticatedCursor, "thread-1", signingKey)
+	require.NoError(t, err)
+	assert.True(t, authenticated)
+	assert.Equal(t, "grant-alpha", authPayload.GrantID)
+	assert.Equal(t, int64(123), authPayload.Sequence)
+
+	_, _, err = protocol.DecodeAuthenticatedEventCursorPayload(authenticatedCursor, "thread-1", []byte("wrong-signing-key-0123456789abcd"))
+	require.Error(t, err, "wrong signing key must fail HMAC verification")
+
+	legacyPayload, legacyAuth, err := protocol.DecodeAuthenticatedEventCursorPayload(cursor, "thread-1", signingKey)
+	require.NoError(t, err)
+	assert.False(t, legacyAuth)
+	assert.Equal(t, int64(42), legacyPayload.Sequence)
+
+	_, err = protocol.DecodeEventCursorPayload(cursor, "thread-2")
+	require.Error(t, err, "wrong thread must be rejected by payload decoder")
+
 	_, err = protocol.DecodeEventCursor(cursor, "thread-2", "orchestrator-client:main")
 	require.Error(t, err, "wrong thread must be rejected")
 

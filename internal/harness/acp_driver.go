@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
+	"github.com/cafecito-games/Orchestra/internal/mcpserver"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 )
 
@@ -285,7 +286,21 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		return "", err
 	}
 	secrets := []string{invocation.MCP.Token}
-	process, err := driver.start(invocation.Run.HarnessID, adapter, provider, invocation.approvalPolicy, workingDirectory, secrets)
+	effectiveApprovalPolicy := invocation.approvalPolicy
+	if invocation.Run.WorkspaceReadOnly && effectiveApprovalPolicy != protocol.ApprovalPolicyAutoReadOnly {
+		effectiveApprovalPolicy = protocol.ApprovalPolicyManual
+	}
+	effectiveAdapter := adapter
+	if invocation.Run.WorkspaceReadOnly && invocation.Run.HarnessID == protocol.HarnessOpenCodeCLI {
+		baseEnvironment := adapterEnvironment(os.Environ(), adapter.Environment)
+		readOnlyConfig, configErr := opencodeRuntimeConfiguration(environmentValue(baseEnvironment, opencodeConfigEnvironment), mcpserver.Configuration{}, true)
+		if configErr != nil {
+			return "", configErr
+		}
+		effectiveAdapter.Environment = replaceEnvironmentValue(append([]string{}, adapter.Environment...), opencodeConfigEnvironment, readOnlyConfig)
+		effectiveAdapter.Environment = replaceEnvironmentValue(effectiveAdapter.Environment, opencodeDisableProjectConfigEnvironment, "true")
+	}
+	process, err := driver.start(invocation.Run.HarnessID, effectiveAdapter, provider, effectiveApprovalPolicy, workingDirectory, secrets)
 	if err != nil {
 		return "", err
 	}
@@ -293,14 +308,14 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	output := invocation.Output
 	var localPermission acp.LocalPermissionHandler
 	if provider.LocalPermission != nil {
-		localPermission = provider.LocalPermission(invocation.approvalPolicy)
+		localPermission = provider.LocalPermission(effectiveApprovalPolicy)
 	}
-	if invocation.approvalPolicy == protocol.ApprovalPolicyAutoReadOnly {
-		localPermission = autoReadOnlyLocalPermissionHandler(invocation.Run.HarnessID, invocation.Run.ReadOnlyWorkspace)
+	if effectiveApprovalPolicy == protocol.ApprovalPolicyAutoReadOnly {
+		localPermission = autoReadOnlyLocalPermissionHandler(invocation.Run.HarnessID, invocation.Run.ReadOnlyWorkspace || invocation.Run.WorkspaceReadOnly)
 	}
 	permission := invocation.Permission
 	if provider.Permission != nil {
-		permission = provider.Permission(invocation.approvalPolicy, permission)
+		permission = provider.Permission(effectiveApprovalPolicy, permission)
 	}
 	client := acp.NewClient(process.stdout, process.stdin, acp.Options{
 		RunID:                invocation.Run.ID,
@@ -331,7 +346,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		}
 	}
 	if provider.Configuration != nil {
-		request.Configuration = provider.Configuration(invocation.Run, invocation.approvalPolicy)
+		request.Configuration = provider.Configuration(invocation.Run, effectiveApprovalPolicy)
 	}
 	if invocation.MCP.URL != "" {
 		request.MCPServer = &acp.MCPServer{Name: mcpServerName, URL: invocation.MCP.URL, BearerToken: invocation.MCP.Token}

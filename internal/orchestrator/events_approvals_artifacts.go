@@ -154,49 +154,39 @@ func (service *Service) handleRunCompleted(nodeID string, message protocol.Slave
 
 		service.settleRunApprovalsInState(state, runRecord.ID, "cancelled", nowText)
 		service.releaseInstanceAfterRunInState(state, runRecord.InstanceID, nowText)
+		if runRecord.InstanceID != "" {
+			cancelSupersededQueuedRoomWakeTasksInState(state, runRecord.ThreadID, runRecord.InstanceID, runRecord.ID, nowText)
+		}
 
 		if runRecord.TaskID != nil {
 			if task, taskExists := state.Tasks[*runRecord.TaskID]; taskExists &&
 				!protocol.IsTerminalTaskStatus(task.Status) &&
 				task.Status != "blocked" &&
 				(task.Assignment == nil || task.Assignment.RunID == runRecord.ID) {
-				if task.RequiredRoomSequence > task.LastReadRoomSequence && task.NudgedAtRoomSequence < task.RequiredRoomSequence {
-					currentAttempts := task.AttemptCount
-					if runRecord.Attempt != nil && *runRecord.Attempt > currentAttempts {
-						currentAttempts = *runRecord.Attempt
-					}
-					if currentAttempts < 1 {
-						currentAttempts = 1
-					}
+				needsUnreadRoomFollowUp := task.RequiredRoomSequence > task.LastReadRoomSequence &&
+					task.NudgedAtRoomSequence < task.RequiredRoomSequence
+				if needsUnreadRoomFollowUp {
 					task.NudgedAtRoomSequence = task.RequiredRoomSequence
-					task.Status = "ready"
-					task.Assignment = nil
-					task.PreferredInstanceID = runRecord.InstanceID
-					task.AttemptCount = currentAttempts
-					task.MaxAttempts = currentAttempts + 1
-					if runRecord.Output != "" {
-						task.LastRunOutput = protocol.TruncateUTF8Head(runRecord.Output, 4000)
-					} else if task.Summary != "" {
-						task.LastRunOutput = protocol.TruncateUTF8Head(service.redactor.Redact(task.Summary), 4000)
-					}
-				} else {
-					task.Status = "completed"
-					if task.Summary == "" && runRecord.Output != "" {
-						task.Summary = protocol.TruncateUTF8Head(runRecord.Output, 2000)
-					}
-					task.FinishedAt = nowText
 				}
+				task.Status = "completed"
+				if task.Summary == "" && runRecord.Output != "" {
+					task.Summary = protocol.TruncateUTF8Head(runRecord.Output, 2000)
+				}
+				task.FinishedAt = nowText
 				task.UpdatedAt = nowText
 				state.Tasks[task.ID] = task
-				recomputeThreadTaskReadiness(state, task.ThreadID, nowText)
-				if task.Status == "completed" {
-					if thread, hasThread := state.Threads[task.ThreadID]; hasThread && !isCoordinatorOwnedTask(thread, task) {
-						summary := fmt.Sprintf("Task %q (%s) completed", task.Title, task.ID)
-						if task.Summary != "" {
-							summary = fmt.Sprintf("%s: %s", summary, task.Summary)
-						}
-						service.scheduleCoordinatorWakeInState(state, mutation, task.ThreadID, "task.completed", summary, runRecord.InstanceID, 0, nowText)
+				if needsUnreadRoomFollowUp {
+					if instance, hasInstance := state.Instances[runRecord.InstanceID]; hasInstance {
+						service.enqueueUnreadRoomFollowUpWakeTaskInState(state, instance, task, runRecord, nowText)
 					}
+				}
+				recomputeThreadTaskReadiness(state, task.ThreadID, nowText)
+				if thread, hasThread := state.Threads[task.ThreadID]; hasThread && !isCoordinatorOwnedTask(thread, task) {
+					summary := fmt.Sprintf("Task %q (%s) completed", task.Title, task.ID)
+					if task.Summary != "" {
+						summary = fmt.Sprintf("%s: %s", summary, task.Summary)
+					}
+					service.scheduleCoordinatorWakeInState(state, mutation, task.ThreadID, "task.completed", summary, runRecord.InstanceID, 0, nowText)
 				}
 			}
 		}
@@ -1217,6 +1207,11 @@ func (service *Service) handleWorkspaceLeaseUpdate(nodeID string, message protoc
 
 		if update.Status == "active" || update.Status == "cleaned" || update.Status == "retained" || update.Status == "failed" {
 			confirmStatus = update.Status
+		}
+		if update.Status == "active" || update.Status == "retained" || protocol.IsTerminalWorkspaceLeaseStatus(update.Status) {
+			mutation.OnCommit(func() {
+				service.TriggerSchedule()
+			})
 		}
 		return nil
 	})

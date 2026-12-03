@@ -15,6 +15,7 @@ import (
 
 type mcpConnectionSummary struct {
 	ConnectionFile string `json:"connectionFile"`
+	Source         string `json:"source,omitempty"`
 	Discovered     bool   `json:"discovered"`
 	Endpoint       string `json:"endpoint,omitempty"`
 	AuthMode       string `json:"authMode,omitempty"`
@@ -189,12 +190,17 @@ func runMCPStatus(
 		ConnectionFile: connectionFile,
 	}
 	if connectionFile != "" {
-		if discovered, found, readErr := localstate.ReadConnectionState(connectionFile); readErr == nil && found {
+		fallbackConnectionFile := localstate.ResolveLegacyHomeConnectionFilePath(lookupEnvironment)
+		if discovered, activeFile, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(connectionFile, fallbackConnectionFile); readErr == nil && found {
+			summary.ConnectionFile = activeFile
+			summary.Source = discovered.Source
 			summary.Discovered = true
 			summary.Endpoint = discovered.Endpoint
 			summary.AuthMode = discovered.AuthMode
 			summary.HasToken = strings.TrimSpace(discovered.Token) != ""
-			summary.MasterPID = discovered.ProcessID
+			if discovered.Source != localstate.ConnectionSourceSlave {
+				summary.MasterPID = discovered.ProcessID
+			}
 			summary.UpdatedAt = discovered.UpdatedAt
 			if strings.TrimSpace(discovered.Endpoint) != "" {
 				if dialErr := dialMasterEndpoint(operationContext, discovered.Endpoint); dialErr == nil {
@@ -226,12 +232,17 @@ func runMCPStatus(
 			} else if summary.HasToken {
 				authSummary = "token=present"
 			}
+			sourceSuffix := ""
+			if summary.Source == localstate.ConnectionSourceSlave {
+				sourceSuffix = ", source=slave"
+			}
 			fmt.Fprintf(
 				standardOutput,
-				"Master discovery: %s (endpoint=%s, %s, state=%s, file=%s)\n\n",
+				"Master discovery: %s (endpoint=%s, %s%s, state=%s, file=%s)\n\n",
 				reachability,
 				summary.Endpoint,
 				authSummary,
+				sourceSuffix,
 				reachability,
 				summary.ConnectionFile,
 			)

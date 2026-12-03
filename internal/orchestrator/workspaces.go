@@ -304,6 +304,11 @@ func (service *Service) LandWorkspaceLease(
 				},
 				OccurredAt: nowText,
 			})
+			if sanitizedResult.Cleaned {
+				mutation.OnCommit(func() {
+					service.TriggerSchedule()
+				})
+			}
 			return nil
 		}
 
@@ -592,4 +597,361 @@ func buildTaskWorkspaceLeaseInState(
 		}
 	}
 	return buildWorkspaceLease(state, task, runID, nodeID, workspaceRoot, sourcePath, requirements, nowText)
+}
+
+func isInstanceWorkspaceWritable(instance protocol.AgentInstance) bool {
+	return instance.Requirements.Workspace != nil && instance.Requirements.Workspace.Writable
+}
+
+func workspaceLeaseBelongsToInstanceInState(state *store.State, lease protocol.WorkspaceLease, instanceID string) bool {
+	if instanceID == "" {
+		return false
+	}
+	if lease.RunID != "" {
+		if runRecord, exists := state.Runs[lease.RunID]; exists && runRecord.InstanceID == instanceID {
+			return true
+		}
+	}
+	if lease.TaskID != "" {
+		if task, exists := state.Tasks[lease.TaskID]; exists {
+			if task.PlacementInstanceID == instanceID || (task.Assignment != nil && task.Assignment.InstanceID == instanceID) {
+				return true
+			}
+		}
+	}
+	for _, runRecord := range state.Runs {
+		if runRecord.ThreadID == lease.ThreadID &&
+			runRecord.InstanceID == instanceID &&
+			runRecord.WorkspaceLeaseID != nil &&
+			*runRecord.WorkspaceLeaseID == lease.ID {
+			return true
+		}
+	}
+	return false
+}
+
+func latestWorktreeLeaseForInstanceInState(
+	state *store.State,
+	threadID string,
+	instanceID string,
+	includeActive bool,
+) (protocol.WorkspaceLease, bool) {
+	return latestWorktreeLeaseForInstanceWithPolicyInState(state, threadID, instanceID, includeActive, false)
+}
+
+func latestRetainedWorktreeLeaseForInstanceInState(
+	state *store.State,
+	threadID string,
+	instanceID string,
+	includeActive bool,
+) (protocol.WorkspaceLease, bool) {
+	return latestWorktreeLeaseForInstanceWithPolicyInState(state, threadID, instanceID, includeActive, true)
+}
+
+func latestWorktreeLeaseForInstanceWithPolicyInState(
+	state *store.State,
+	threadID string,
+	instanceID string,
+	includeActive bool,
+	requireRetained bool,
+) (protocol.WorkspaceLease, bool) {
+	if threadID == "" || instanceID == "" {
+		return protocol.WorkspaceLease{}, false
+	}
+	allocationNodeID := ""
+	if allocation, hasAllocation := state.ActiveAllocationForInstance(instanceID); hasAllocation {
+		allocationNodeID = allocation.NodeID
+	}
+
+	var best protocol.WorkspaceLease
+	found := false
+	for _, lease := range state.WorkspaceLeases {
+		if lease.ThreadID != threadID {
+			continue
+		}
+		if lease.Policy != protocol.WorkspaceIsolationGitWorktree || lease.ReadOnly || lease.SourceLeaseID != "" {
+			continue
+		}
+		switch lease.Status {
+		case "retained":
+		case "released":
+			if requireRetained && lease.Cleanup != protocol.WorkspaceCleanupRetain {
+				continue
+			}
+		case "active":
+			if !includeActive {
+				continue
+			}
+			if requireRetained && lease.Cleanup != protocol.WorkspaceCleanupRetain {
+				continue
+			}
+		default:
+			continue
+		}
+		if allocationNodeID != "" && lease.NodeID != allocationNodeID {
+			continue
+		}
+		if !workspaceLeaseBelongsToInstanceInState(state, lease, instanceID) {
+			continue
+		}
+		updatedComparison := compareTimestamps(lease.UpdatedAt, best.UpdatedAt)
+		createdComparison := compareTimestamps(lease.CreatedAt, best.CreatedAt)
+		if !found ||
+			updatedComparison > 0 ||
+			(updatedComparison == 0 && createdComparison > 0) ||
+			(updatedComparison == 0 && createdComparison == 0 && lease.ID > best.ID) {
+			best = lease
+			found = true
+		}
+	}
+	return best, found
+}
+
+func compareTimestamps(left, right string) int {
+	leftTime, leftOK := protocol.ParseTimestamp(left)
+	rightTime, rightOK := protocol.ParseTimestamp(right)
+	if leftOK && rightOK {
+		switch {
+		case leftTime.After(rightTime):
+			return 1
+		case leftTime.Before(rightTime):
+			return -1
+		default:
+			return 0
+		}
+	}
+	return cmp.Compare(left, right)
+}
+
+func latestInspectableAuthorWorktreeLeaseForCallerInState(
+	state *store.State,
+	threadID string,
+	caller CallerIdentity,
+) (protocol.WorkspaceLease, bool) {
+	if caller.Kind != "run" {
+		return protocol.WorkspaceLease{}, false
+	}
+	if caller.RunID != "" {
+		if runRecord, exists := state.Runs[caller.RunID]; exists && runRecord.WorkspaceLeaseID != nil {
+			if lease, leaseExists := state.WorkspaceLeases[*runRecord.WorkspaceLeaseID]; leaseExists &&
+				lease.ThreadID == threadID &&
+				lease.Policy == protocol.WorkspaceIsolationGitWorktree &&
+				!lease.ReadOnly &&
+				lease.SourceLeaseID == "" &&
+				slices.Contains([]string{"active", "released", "retained"}, lease.Status) {
+				return lease, true
+			}
+		}
+	}
+	callerInstanceID := resolveCallerInstanceID(state, caller)
+	if callerInstanceID != "" {
+		return latestWorktreeLeaseForInstanceInState(state, threadID, callerInstanceID, true)
+	}
+	return protocol.WorkspaceLease{}, false
+}
+
+func tryResolveReadOnlySourceLeaseForInstanceInState(
+	state *store.State,
+	instance protocol.AgentInstance,
+	declaredWorkspace *protocol.WorkspaceRequirements,
+	candidateLease protocol.WorkspaceLease,
+) (*protocol.WorkspaceRequirements, bool) {
+	if candidateLease.ThreadID != instance.ThreadID ||
+		candidateLease.Policy != protocol.WorkspaceIsolationGitWorktree ||
+		candidateLease.ReadOnly ||
+		candidateLease.SourceLeaseID != "" ||
+		protocol.IsTerminalWorkspaceLeaseStatus(candidateLease.Status) {
+		return nil, false
+	}
+	if allocation, hasAllocation := state.ActiveAllocationForInstance(instance.ID); hasAllocation &&
+		allocation.NodeID != "" &&
+		allocation.NodeID != candidateLease.NodeID {
+		return nil, false
+	}
+
+	workspaceRequirements := protocol.WorkspaceRequirements{
+		SourceLeaseID: candidateLease.ID,
+		Writable:      false,
+	}
+	if declaredWorkspace != nil {
+		workspaceRequirements.Repository = declaredWorkspace.Repository
+		workspaceRequirements.Path = declaredWorkspace.Path
+	}
+	if baseBranch, ok := strings.CutPrefix(candidateLease.BaseRevision, "refs/heads/"); ok && baseBranch != "" {
+		workspaceRequirements.BaseBranch = baseBranch
+	}
+	if node, nodeExists := state.Nodes[candidateLease.NodeID]; nodeExists {
+		if validateSourceLeaseCompatibility(node, candidateLease, workspaceRequirements) != "" {
+			return nil, false
+		}
+	}
+	if workspaceRequirements.Repository == "" && candidateLease.Repository != "" {
+		workspaceRequirements.Repository = candidateLease.Repository
+	}
+	return &workspaceRequirements, true
+}
+
+func resolveRoomWakeWorkspaceInState(
+	state *store.State,
+	caller CallerIdentity,
+	instance protocol.AgentInstance,
+	explicitSourceLeaseID string,
+) (protocol.ExecutionRequirements, string) {
+	requirements := instanceRequirementsToExecutionRequirements(instance.Requirements)
+	var declaredWorkspace *protocol.WorkspaceRequirements
+	if requirements.Workspace != nil {
+		workspaceCopy := *requirements.Workspace
+		declaredWorkspace = &workspaceCopy
+	}
+	allocation, hasAllocation := state.ActiveAllocationForInstance(instance.ID)
+
+	if ownLease, hasOwnLease := latestRetainedWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+		workspaceRequirements := protocol.WorkspaceRequirements{
+			Writable: true,
+		}
+		if declaredWorkspace != nil {
+			workspaceRequirements.Repository = declaredWorkspace.Repository
+			workspaceRequirements.Path = declaredWorkspace.Path
+		}
+		if workspaceRequirements.Repository == "" && ownLease.Repository != "" {
+			workspaceRequirements.Repository = ownLease.Repository
+		}
+		if baseBranch, ok := strings.CutPrefix(ownLease.BaseRevision, "refs/heads/"); ok && baseBranch != "" {
+			workspaceRequirements.BaseBranch = baseBranch
+		}
+		if workspaceRequirements.Path == "" {
+			if hasAllocation && allocation.Workspace != "" {
+				workspaceRequirements.Path = allocation.Workspace
+			} else if ownLease.SourcePath != "" {
+				workspaceRequirements.Path = ownLease.SourcePath
+			}
+		}
+		requirements.Workspace = &workspaceRequirements
+		return requirements, ownLease.ID
+	}
+
+	if !isInstanceWorkspaceWritable(instance) {
+		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, declaredWorkspace, explicitSourceLeaseID); ok {
+			requirements.Workspace = resolvedWorkspace
+			return requirements, ""
+		}
+	}
+
+	if hasAllocation && allocation.Workspace != "" {
+		if requirements.Workspace == nil {
+			requirements.Workspace = &protocol.WorkspaceRequirements{Path: allocation.Workspace}
+		} else if requirements.Workspace.Path == "" {
+			workspaceCopy := *requirements.Workspace
+			workspaceCopy.Path = allocation.Workspace
+			requirements.Workspace = &workspaceCopy
+		}
+	}
+	if requirements.Workspace != nil && requirements.Workspace.Isolation != "" {
+		workspaceCopy := *requirements.Workspace
+		workspaceCopy.Isolation = ""
+		requirements.Workspace = &workspaceCopy
+	}
+	return requirements, ""
+}
+
+func resolveReadOnlySourceLeaseForWakeInState(
+	state *store.State,
+	caller CallerIdentity,
+	instance protocol.AgentInstance,
+	declaredWorkspace *protocol.WorkspaceRequirements,
+	explicitSourceLeaseID string,
+) (*protocol.WorkspaceRequirements, bool) {
+	if isInstanceWorkspaceWritable(instance) {
+		return nil, false
+	}
+	if _, hasOwnLease := latestRetainedWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+		return nil, false
+	}
+	if declaredWorkspace == nil && instance.Requirements.Workspace != nil {
+		converted := instanceRequirementsToExecutionRequirements(instance.Requirements)
+		if converted.Workspace != nil {
+			workspaceCopy := *converted.Workspace
+			declaredWorkspace = &workspaceCopy
+		}
+	}
+	trimmedSourceLeaseID := strings.TrimSpace(explicitSourceLeaseID)
+	if trimmedSourceLeaseID != "" {
+		if sourceLease, exists := state.WorkspaceLeases[trimmedSourceLeaseID]; exists {
+			return tryResolveReadOnlySourceLeaseForInstanceInState(state, instance, declaredWorkspace, sourceLease)
+		}
+		return nil, false
+	}
+	if authorLease, hasAuthorLease := latestInspectableAuthorWorktreeLeaseForCallerInState(state, instance.ThreadID, caller); hasAuthorLease {
+		return tryResolveReadOnlySourceLeaseForInstanceInState(state, instance, declaredWorkspace, authorLease)
+	}
+	return nil, false
+}
+
+func preserveUnavailableReadOnlySourceLeaseForWakeInState(
+	state *store.State,
+	instance protocol.AgentInstance,
+	explicitSourceLeaseID string,
+) (*protocol.WorkspaceRequirements, bool) {
+	trimmedSourceLeaseID := strings.TrimSpace(explicitSourceLeaseID)
+	if trimmedSourceLeaseID == "" || isInstanceWorkspaceWritable(instance) {
+		return nil, false
+	}
+	if _, hasOwnLease := latestRetainedWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+		return nil, false
+	}
+	sourceLease, exists := state.WorkspaceLeases[trimmedSourceLeaseID]
+	if exists && !protocol.IsTerminalWorkspaceLeaseStatus(sourceLease.Status) {
+		return nil, false
+	}
+	workspaceRequirements := protocol.WorkspaceRequirements{
+		SourceLeaseID: trimmedSourceLeaseID,
+		Writable:      false,
+	}
+	if instance.Requirements.Workspace != nil {
+		converted := instanceRequirementsToExecutionRequirements(instance.Requirements)
+		if converted.Workspace != nil {
+			workspaceRequirements.Repository = converted.Workspace.Repository
+			workspaceRequirements.Path = converted.Workspace.Path
+		}
+	}
+	if exists && workspaceRequirements.Repository == "" && sourceLease.Repository != "" {
+		workspaceRequirements.Repository = sourceLease.Repository
+	}
+	return &workspaceRequirements, true
+}
+
+func permanentlyUnavailableTaskLeaseReasonInState(
+	state *store.State,
+	task protocol.Task,
+	requirements protocol.ExecutionRequirements,
+) string {
+	if requirements.Workspace != nil {
+		sourceLeaseID := strings.TrimSpace(requirements.Workspace.SourceLeaseID)
+		if sourceLeaseID != "" {
+			sourceLease, exists := state.WorkspaceLeases[sourceLeaseID]
+			if !exists {
+				return fmt.Sprintf("source workspace lease %s no longer exists", sourceLeaseID)
+			}
+			if sourceLease.ThreadID != task.ThreadID {
+				return fmt.Sprintf("source workspace lease %s belongs to another thread", sourceLeaseID)
+			}
+			if sourceLease.ReadOnly || sourceLease.SourceLeaseID != "" {
+				return fmt.Sprintf("source workspace lease %s is a read-only inspector lease", sourceLeaseID)
+			}
+			if protocol.IsTerminalWorkspaceLeaseStatus(sourceLease.Status) {
+				return fmt.Sprintf("source workspace lease %s is %s and no longer available", sourceLeaseID, sourceLease.Status)
+			}
+		}
+	}
+	retainedLeaseID := strings.TrimSpace(task.RetainedLeaseID)
+	if retainedLeaseID != "" {
+		retainedLease, exists := state.WorkspaceLeases[retainedLeaseID]
+		if !exists {
+			return fmt.Sprintf("retained workspace lease %s no longer exists", retainedLeaseID)
+		}
+		if protocol.IsTerminalWorkspaceLeaseStatus(retainedLease.Status) {
+			return fmt.Sprintf("retained workspace lease %s is %s and no longer available", retainedLeaseID, retainedLease.Status)
+		}
+	}
+	return ""
 }

@@ -74,6 +74,8 @@ type Client struct {
 	activityLogger     *activitylog.Logger
 	loggerMutex        sync.RWMutex
 	logger             func(string)
+	onAdmitted         func(endpoint string, token string)
+	onDisconnected     func()
 	now                func() time.Time
 
 	mcpServer *mcpserver.Server
@@ -166,9 +168,43 @@ func (client *Client) SetLogger(logger func(string)) {
 	client.loggerMutex.Unlock()
 }
 
+func (client *Client) SetOnAdmitted(callback func(endpoint string, token string)) {
+	client.loggerMutex.Lock()
+	client.onAdmitted = callback
+	client.loggerMutex.Unlock()
+}
+
+func (client *Client) SetOnDisconnected(callback func()) {
+	client.loggerMutex.Lock()
+	client.onDisconnected = callback
+	client.loggerMutex.Unlock()
+}
+
+func (client *Client) notifyAdmitted() {
+	client.loggerMutex.RLock()
+	callback := client.onAdmitted
+	client.loggerMutex.RUnlock()
+	if callback != nil {
+		callback(client.endpoint, client.token)
+	}
+}
+
+func (client *Client) notifyDisconnected() {
+	client.loggerMutex.RLock()
+	callback := client.onDisconnected
+	client.loggerMutex.RUnlock()
+	if callback != nil {
+		callback()
+	}
+}
+
 func (client *Client) SetTarget(endpoint string, token string) {
 	client.endpoint = strings.TrimSpace(endpoint)
 	client.token = token
+}
+
+func (client *Client) SetHTTPClient(httpClient *http.Client) {
+	client.httpClient = httpClient
 }
 
 func (client *Client) logf(format string, arguments ...any) {
@@ -276,7 +312,7 @@ func (client *Client) runConnection(operationContext context.Context) (bool, err
 	connectionContext, cancelConnection := context.WithCancel(operationContext)
 	defer func() {
 		cancelConnection()
-		client.admitted.Store(false)
+		wasAdmitted := client.admitted.Swap(false)
 		client.writeMutex.Lock()
 		if client.connection == connection {
 			client.connection = nil
@@ -284,6 +320,9 @@ func (client *Client) runConnection(operationContext context.Context) (bool, err
 		client.writeMutex.Unlock()
 		client.failPendingRPC()
 		_ = connection.Close(websocket.StatusNormalClosure, "closing")
+		if wasAdmitted {
+			client.notifyDisconnected()
+		}
 	}()
 
 	registrationNode := client.snapshotNode()
@@ -328,6 +367,7 @@ func (client *Client) runConnection(operationContext context.Context) (bool, err
 				if err := client.completeAdmissionHandshake(connectionContext, connection); err != nil {
 					return true, err
 				}
+				client.notifyAdmitted()
 				client.logf("admitted and synced with master (node=%s)", client.node.ID)
 				client.activityLogger.Info(
 					"master",
@@ -879,9 +919,20 @@ func (client *Client) controlAgentWebSocketURL() (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported control endpoint scheme %q", parsedURL.Scheme)
 	}
-	if parsedURL.Path == "" || parsedURL.Path == "/" {
+	switch {
+	case parsedURL.RawPath != "":
+		if !strings.HasSuffix(parsedURL.RawPath, "/control-agent") {
+			trimmedRaw := strings.TrimRight(parsedURL.RawPath, "/")
+			removedCount := len(parsedURL.RawPath) - len(trimmedRaw)
+			parsedURL.RawPath = trimmedRaw + "/control-agent"
+			if removedCount > 0 && removedCount <= len(parsedURL.Path) {
+				parsedURL.Path = parsedURL.Path[:len(parsedURL.Path)-removedCount]
+			}
+			parsedURL.Path += "/control-agent"
+		}
+	case parsedURL.Path == "" || parsedURL.Path == "/":
 		parsedURL.Path = "/control-agent"
-	} else if !strings.HasSuffix(parsedURL.Path, "/control-agent") {
+	case !strings.HasSuffix(parsedURL.Path, "/control-agent"):
 		parsedURL.Path = strings.TrimRight(parsedURL.Path, "/") + "/control-agent"
 	}
 	return parsedURL.String(), nil
