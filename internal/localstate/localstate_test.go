@@ -269,15 +269,36 @@ func TestResolveConnectionFilePath_XDGAndDisabledPaths(t *testing.T) {
 }
 
 func TestNormalizeAndMatchEndpoints(t *testing.T) {
-	assert.True(t, localstate.EndpointsMatch("http://100.77.10.50:8787", "ws://100.77.10.50:8787/"))
-	assert.True(t, localstate.EndpointsMatch("https://Master.Tailnet.ts.net:8443/", "wss://master.tailnet.ts.net:8443"))
-	assert.True(t, localstate.EndpointsMatch("https://gateway.example.net/orchestra/", "wss://gateway.example.net/orchestra/control-agent"))
-	assert.True(t, localstate.EndpointsMatch("https://gateway.example.net/orchestra", "wss://gateway.example.net/orchestra/orchestrator-client/"))
-	assert.False(t, localstate.EndpointsMatch("https://gateway.example.net/orchestra", "https://gateway.example.net/other"))
-	assert.False(t, localstate.EndpointsMatch("http://127.0.0.1:8787", "http://100.77.10.50:8787"))
-	assert.False(t, localstate.EndpointsMatch("http://127.0.0.1:8787", "http://127.0.0.1:9999"))
-	assert.False(t, localstate.EndpointsMatch("", "http://127.0.0.1:8787"))
+	matchCases := []struct {
+		name     string
+		first    string
+		second   string
+		expected bool
+	}{
+		{name: "http and ws with trailing slash", first: "http://100.77.10.50:8787", second: "ws://100.77.10.50:8787/", expected: true},
+		{name: "https and wss uppercase host", first: "https://Master.Tailnet.ts.net:8443/", second: "wss://master.tailnet.ts.net:8443", expected: true},
+		{name: "proxy prefix and control-agent suffix", first: "https://gateway.example.net/orchestra/", second: "wss://gateway.example.net/orchestra/control-agent", expected: true},
+		{name: "proxy prefix and orchestrator-client suffix", first: "https://gateway.example.net/orchestra", second: "wss://gateway.example.net/orchestra/orchestrator-client/", expected: true},
+		{name: "different proxy prefixes", first: "https://gateway.example.net/orchestra", second: "https://gateway.example.net/other", expected: false},
+		{name: "implied http default port 80", first: "http://127.0.0.1", second: "http://127.0.0.1:80", expected: true},
+		{name: "implied https default port 443", first: "https://example.com", second: "https://example.com:443", expected: true},
+		{name: "implied ipv6 http default port 80", first: "http://[::1]", second: "http://[::1]:80", expected: true},
+		{name: "implied ipv6 https default port 443", first: "https://[::1]", second: "wss://[::1]:443/control-agent", expected: true},
+		{name: "non-default port 443 on http does not match 80", first: "http://127.0.0.1", second: "http://127.0.0.1:443", expected: false},
+		{name: "different hosts", first: "http://127.0.0.1:8787", second: "http://100.77.10.50:8787", expected: false},
+		{name: "different ports", first: "http://127.0.0.1:8787", second: "http://127.0.0.1:9999", expected: false},
+		{name: "empty endpoint", first: "", second: "http://127.0.0.1:8787", expected: false},
+	}
+	for _, testCase := range matchCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, localstate.EndpointsMatch(testCase.first, testCase.second))
+		})
+	}
 
+	assert.Equal(t, "http://127.0.0.1", localstate.NormalizeEndpointURL("http://127.0.0.1:80/"))
+	assert.Equal(t, "https://example.com", localstate.NormalizeEndpointURL("https://Example.COM:443/"))
+	assert.Equal(t, "http://[::1]", localstate.NormalizeEndpointURL("http://[::1]:80"))
+	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("wss://gateway.example.net/orchestra/control-agent"))
@@ -399,4 +420,122 @@ func TestResolveActiveConnectionState_Precedence(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, masterConnectionPath, activePath)
 	assert.Equal(t, "http://127.0.0.1:54321", active.Endpoint)
+}
+
+func TestResolveActiveConnectionState_MultipleSlavesSelectsLiveOverStopped(t *testing.T) {
+	baseDirectory := t.TempDir()
+	masterConnectionPath := filepath.Join(baseDirectory, "connection.json")
+	currentPID := os.Getpid()
+	deadPID := 99999998
+
+	earlierTime := time.Now().UTC().Add(-1 * time.Minute).Format(time.RFC3339Nano)
+	laterTime := time.Now().UTC().Format(time.RFC3339Nano)
+
+	// Slave 1 is alive (started earlier).
+	liveSlavePath, err := localstate.WriteSlaveConnectionState(masterConnectionPath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.50:8787",
+		AuthMode:  "tailscale",
+		ProcessID: currentPID,
+		UpdatedAt: earlierTime,
+	})
+	require.NoError(t, err)
+	require.Equal(t, localstate.SlaveProcessConnectionFilePath(masterConnectionPath, currentPID), liveSlavePath)
+
+	// Slave 2 wrote a newer record and then stopped (dead PID).
+	deadSlavePath := localstate.SlaveProcessConnectionFilePath(masterConnectionPath, deadPID)
+	require.NoError(t, localstate.WriteConnectionState(deadSlavePath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.99:8787",
+		AuthMode:  "tailscale",
+		ProcessID: deadPID,
+		Source:    localstate.ConnectionSourceSlave,
+		UpdatedAt: laterTime,
+	}))
+
+	// Active discovery must select live Slave 1 rather than stopped Slave 2.
+	active, activePath, found, err := localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, liveSlavePath, activePath)
+	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+
+	// Clean removal of Slave 1 also prunes dead Slave 2.
+	require.NoError(t, localstate.RemoveSlaveConnectionState(masterConnectionPath, currentPID))
+	_, liveStatErr := os.Stat(liveSlavePath)
+	require.ErrorIs(t, liveStatErr, os.ErrNotExist)
+	_, deadStatErr := os.Stat(deadSlavePath)
+	require.ErrorIs(t, deadStatErr, os.ErrNotExist)
+}
+
+func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *testing.T) {
+	homeDirectory := t.TempDir()
+	xdgDataHome := filepath.Join(t.TempDir(), "xdg-data")
+
+	lookupXDG := lookupFromMap(map[string]string{
+		"HOME":          homeDirectory,
+		"XDG_DATA_HOME": xdgDataHome,
+	})
+	xdgConnectionPath := localstate.ResolveConnectionFilePath(lookupXDG)
+	legacyConnectionPath := localstate.ResolveLegacyHomeConnectionFilePath(lookupXDG)
+	require.Equal(t, filepath.Join(xdgDataHome, "orchestra", "connection.json"), xdgConnectionPath)
+	require.Equal(t, filepath.Join(homeDirectory, ".local", "share", "orchestra", "connection.json"), legacyConnectionPath)
+
+	// Explicit ORCHESTRA_CONNECTION_FILE or ORCHESTRA_DATA_ROOT disables legacy fallback.
+	assert.Empty(t, localstate.ResolveLegacyHomeConnectionFilePath(lookupFromMap(map[string]string{
+		"HOME":                      homeDirectory,
+		"XDG_DATA_HOME":             xdgDataHome,
+		"ORCHESTRA_CONNECTION_FILE": filepath.Join(t.TempDir(), "custom.json"),
+	})))
+	assert.Empty(t, localstate.ResolveLegacyHomeConnectionFilePath(lookupFromMap(map[string]string{
+		"HOME":                homeDirectory,
+		"XDG_DATA_HOME":       xdgDataHome,
+		"ORCHESTRA_DATA_ROOT": filepath.Join(t.TempDir(), "data-root"),
+	})))
+
+	// A base-version live master wrote to ~/.local/share/orchestra/connection.json.
+	var listenConfig net.ListenConfig
+	legacyListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = legacyListener.Close()
+	})
+	legacyEndpoint := "http://" + legacyListener.Addr().String()
+
+	require.NoError(t, localstate.WriteConnectionState(legacyConnectionPath, localstate.ConnectionState{
+		Endpoint:  legacyEndpoint,
+		AuthMode:  "token",
+		Token:     "legacy-master-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	// Upgraded CLI with XDG_DATA_HOME set discovers the live base-version master.
+	active, activePath, found, err := localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacyConnectionPath, activePath)
+	assert.Equal(t, legacyEndpoint, active.Endpoint)
+	assert.Equal(t, "legacy-master-token", active.Token)
+
+	// Once a live master exists under XDG_DATA_HOME, it takes precedence over the legacy file.
+	xdgListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = xdgListener.Close()
+	})
+	xdgEndpoint := "http://" + xdgListener.Addr().String()
+
+	require.NoError(t, localstate.WriteConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  xdgEndpoint,
+		AuthMode:  "token",
+		Token:     "xdg-master-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, xdgConnectionPath, activePath)
+	assert.Equal(t, xdgEndpoint, active.Endpoint)
+	assert.Equal(t, "xdg-master-token", active.Token)
 }

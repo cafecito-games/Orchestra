@@ -127,27 +127,34 @@ func tryResolveLocalMaster(
 	configuration *slave.Configuration,
 	logger *activitylog.Logger,
 ) bool {
-	if strings.TrimSpace(configuration.ConnectionFilePath) == "" {
-		return false
+	candidatePaths := []string{strings.TrimSpace(configuration.ConnectionFilePath)}
+	if legacyPath := strings.TrimSpace(configuration.LegacyConnectionFilePath); legacyPath != "" {
+		candidatePaths = append(candidatePaths, legacyPath)
 	}
-	discovered, found, err := localstate.ReadConnectionState(configuration.ConnectionFilePath)
-	if err != nil || !found || discovered.Endpoint == "" {
-		return false
+	for _, candidatePath := range candidatePaths {
+		if candidatePath == "" {
+			continue
+		}
+		discovered, found, err := localstate.ReadConnectionState(candidatePath)
+		if err != nil || !found || discovered.Endpoint == "" {
+			continue
+		}
+		if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, configuration.HTTPClient, localMasterProbeTimeout); !ok {
+			continue
+		}
+		configuration.ControlEndpoint = discovered.Endpoint
+		configuration.AuthMode = discovered.AuthMode
+		if !configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, tailscaleauth.AuthModeTailscale)) {
+			configuration.Token = discovered.Token
+		}
+		logger.Info(
+			"discovery",
+			"connected to local orchestra master from discovery state",
+			activitylog.String("endpoint", discovered.Endpoint),
+		)
+		return true
 	}
-	if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, configuration.HTTPClient, localMasterProbeTimeout); !ok {
-		return false
-	}
-	configuration.ControlEndpoint = discovered.Endpoint
-	configuration.AuthMode = discovered.AuthMode
-	if !configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, tailscaleauth.AuthModeTailscale)) {
-		configuration.Token = discovered.Token
-	}
-	logger.Info(
-		"discovery",
-		"connected to local orchestra master from discovery state",
-		activitylog.String("endpoint", discovered.Endpoint),
-	)
-	return true
+	return false
 }
 
 func applyDiscoveredMaster(configuration *slave.Configuration, chosen tailscaleauth.DiscoveredMaster) {

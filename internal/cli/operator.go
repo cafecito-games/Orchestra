@@ -119,7 +119,11 @@ func (connection operatorConnectionFlags) resolvedTarget() (string, string, stri
 	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || connection.tlsExplicitEnvironment
 
 	if connectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
-		if discovered, _, found, readErr := localstate.ResolveActiveConnectionState(connectionFilePath); readErr == nil && found {
+		fallbackConnectionFile := ""
+		if !explicitFlags["connection-file"] {
+			fallbackConnectionFile = localstate.ResolveLegacyHomeConnectionFilePath(connection.rawLookupEnvironment)
+		}
+		if discovered, _, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(connectionFilePath, fallbackConnectionFile); readErr == nil && found {
 			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(endpoint, discovered.Endpoint)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				endpoint = strings.TrimSpace(discovered.Endpoint)
@@ -284,18 +288,11 @@ func resolveHTTPBaseURL(rawEndpoint string) (string, error) {
 		return "", errors.New("endpoint is not a valid URL")
 	}
 	switch parsed.Scheme {
-	case "ws":
-		parsed.Scheme = "http"
-	case "wss":
-		parsed.Scheme = "https"
-	case "http", "https":
+	case "ws", "wss", "http", "https":
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsed.Scheme)
 	}
-	parsed.Path = ""
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return strings.TrimRight(parsed.String(), "/"), nil
+	return localstate.NormalizeEndpointURL(trimmed), nil
 }
 
 func runStatus(

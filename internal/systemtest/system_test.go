@@ -507,49 +507,62 @@ func formatFakeScript(t *testing.T, steps ...map[string]any) string {
 
 func buildIsolatedBaseEnvironment(t *testing.T, extra ...string) []string {
 	t.Helper()
-	findExtraValue := func(prefix string) (string, bool) {
+	findExtraValue := func(targetKey string) (string, bool) {
+		upperTarget := strings.ToUpper(targetKey)
 		for _, item := range extra {
-			if value, found := strings.CutPrefix(item, prefix); found {
+			key, value, hasEquals := strings.Cut(item, "=")
+			if hasEquals && strings.ToUpper(key) == upperTarget {
 				return value, true
 			}
 		}
 		return "", false
 	}
 
-	explicitHome, overridesHome := findExtraValue("HOME=")
-	_, overridesUserProfile := findExtraValue("USERPROFILE=")
-	_, overridesXDGConfigHome := findExtraValue("XDG_CONFIG_HOME=")
-	_, overridesXDGDataHome := findExtraValue("XDG_DATA_HOME=")
-	_, overridesAppData := findExtraValue("APPDATA=")
-	_, overridesLocalAppData := findExtraValue("LOCALAPPDATA=")
-	_, overridesConfig := findExtraValue("ORCHESTRA_CONFIG=")
-	_, overridesConnectionFile := findExtraValue("ORCHESTRA_CONNECTION_FILE=")
-	_, overridesDataRoot := findExtraValue("ORCHESTRA_DATA_ROOT=")
-	_, overridesPath := findExtraValue("PATH=")
+	explicitHome, overridesHome := findExtraValue("HOME")
+	_, overridesUserProfile := findExtraValue("USERPROFILE")
+	_, overridesXDGConfigHome := findExtraValue("XDG_CONFIG_HOME")
+	_, overridesXDGDataHome := findExtraValue("XDG_DATA_HOME")
+	_, overridesAppData := findExtraValue("APPDATA")
+	_, overridesLocalAppData := findExtraValue("LOCALAPPDATA")
+	_, overridesConfig := findExtraValue("ORCHESTRA_CONFIG")
+	_, overridesConnectionFile := findExtraValue("ORCHESTRA_CONNECTION_FILE")
+	_, overridesDataRoot := findExtraValue("ORCHESTRA_DATA_ROOT")
+	_, overridesPath := findExtraValue("PATH")
 
+	blockedExactKeys := map[string]bool{
+		"AWS_REGION":      true,
+		"CLOUD_ML_REGION": true,
+		"WORKSPACE_ROOTS": true,
+		"HOME":            true,
+		"USERPROFILE":     true,
+		"XDG_CONFIG_HOME": true,
+		"XDG_DATA_HOME":   true,
+		"APPDATA":         true,
+		"LOCALAPPDATA":    true,
+	}
 	blockedPrefixes := []string{
 		"ANTHROPIC_",
 		"CLAUDE_CODE_",
-		"AWS_REGION=",
-		"CLOUD_ML_REGION=",
 		"ORCHESTRA_",
-		"WORKSPACE_ROOTS=",
-		"HOME=",
-		"USERPROFILE=",
-		"XDG_CONFIG_HOME=",
-		"XDG_DATA_HOME=",
-		"APPDATA=",
-		"LOCALAPPDATA=",
+		"CONTROL_",
 	}
 
 	var filtered []string
 	for _, entry := range os.Environ() {
-		if overridesPath && strings.HasPrefix(entry, "PATH=") {
+		key, _, hasEquals := strings.Cut(entry, "=")
+		if !hasEquals {
+			continue
+		}
+		upperKey := strings.ToUpper(key)
+		if overridesPath && upperKey == "PATH" {
+			continue
+		}
+		if blockedExactKeys[upperKey] {
 			continue
 		}
 		skip := false
 		for _, prefix := range blockedPrefixes {
-			if strings.HasPrefix(entry, prefix) {
+			if strings.HasPrefix(upperKey, prefix) {
 				skip = true
 				break
 			}
@@ -3051,11 +3064,22 @@ func TestSystemTestIsolationAndSlaveRemoteDiscovery(t *testing.T) {
 	// to prove default systemtest environments never touch the host's real discovery state.
 	parentHome := t.TempDir()
 	parentXDGData := filepath.Join(t.TempDir(), "parent-xdg-data")
-	t.Setenv("HOME", parentHome)
-	t.Setenv("XDG_DATA_HOME", parentXDGData)
-
 	parentHomeConnectionPath := filepath.Join(parentHome, ".local", "share", "orchestra", "connection.json")
 	parentXDGConnectionPath := filepath.Join(parentXDGData, "orchestra", "connection.json")
+	t.Setenv("HOME", parentHome)
+	t.Setenv("XDG_DATA_HOME", parentXDGData)
+	t.Setenv("orchestra_connection_file", parentHomeConnectionPath)
+	t.Setenv("CONTROL_ENDPOINT", "http://127.0.0.1:1")
+
+	sanitizedEnvironment := buildIsolatedBaseEnvironment(t)
+	for _, entry := range sanitizedEnvironment {
+		key, _, _ := strings.Cut(entry, "=")
+		assert.NotEqual(t, "CONTROL_ENDPOINT", strings.ToUpper(key), "CONTROL_ENDPOINT must be stripped")
+		if strings.EqualFold(key, "ORCHESTRA_CONNECTION_FILE") {
+			assert.Equal(t, "ORCHESTRA_CONNECTION_FILE=none", entry, "lowercase orchestra_connection_file must not leak through")
+		}
+	}
+
 	sentinelContent := []byte("{\"endpoint\":\"http://100.77.10.50:8787\",\"authMode\":\"tailscale\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}\n")
 	require.NoError(t, os.MkdirAll(filepath.Dir(parentHomeConnectionPath), 0o700))
 	require.NoError(t, os.WriteFile(parentHomeConnectionPath, sentinelContent, 0o600))
@@ -3104,7 +3128,7 @@ func TestSystemTestIsolationAndSlaveRemoteDiscovery(t *testing.T) {
 	}, workerHostEnvironment)
 
 	workerHostMasterConn := filepath.Join(workerHostXDGData, "orchestra", "connection.json")
-	workerHostSlaveConn := filepath.Join(workerHostXDGData, "orchestra", "slave-connection.json")
+	workerHostSlaveConn := localstate.SlaveProcessConnectionFilePath(workerHostMasterConn, slaveProcess.command.Process.Pid)
 
 	require.Eventually(t, func() bool {
 		state, found, readErr := localstate.ReadConnectionState(workerHostSlaveConn)
@@ -3157,6 +3181,10 @@ func TestSystemTestIsolationAndSlaveRemoteDiscovery(t *testing.T) {
 
 	_, parentHomeSlaveErr := os.Stat(localstate.SlaveConnectionFilePath(parentHomeConnectionPath))
 	require.ErrorIs(t, parentHomeSlaveErr, os.ErrNotExist)
+	_, parentHomeSlavesDirErr := os.Stat(localstate.SlaveConnectionsDirectory(parentHomeConnectionPath))
+	require.ErrorIs(t, parentHomeSlavesDirErr, os.ErrNotExist)
 	_, parentXDGSlaveErr := os.Stat(localstate.SlaveConnectionFilePath(parentXDGConnectionPath))
 	require.ErrorIs(t, parentXDGSlaveErr, os.ErrNotExist)
+	_, parentXDGSlavesDirErr := os.Stat(localstate.SlaveConnectionsDirectory(parentXDGConnectionPath))
+	require.ErrorIs(t, parentXDGSlavesDirErr, os.ErrNotExist)
 }

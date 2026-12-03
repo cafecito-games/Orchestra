@@ -190,7 +190,8 @@ func runMCPStatus(
 		ConnectionFile: connectionFile,
 	}
 	if connectionFile != "" {
-		if discovered, activeFile, found, readErr := localstate.ResolveActiveConnectionState(connectionFile); readErr == nil && found {
+		fallbackConnectionFile := localstate.ResolveLegacyHomeConnectionFilePath(lookupEnvironment)
+		if discovered, activeFile, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(connectionFile, fallbackConnectionFile); readErr == nil && found {
 			summary.ConnectionFile = activeFile
 			summary.Source = discovered.Source
 			summary.Discovered = true

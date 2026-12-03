@@ -454,8 +454,10 @@ func runSlave(
 	runtimeWorker.Client.SetLogger(func(message string) {
 		logger.Info("update", message)
 	})
-	slaveConnectionFile := localstate.SlaveConnectionFilePath(configuration.ConnectionFilePath)
-	if slaveConnectionFile != "" {
+	if !localstate.IsDisabledConnectionFilePath(configuration.ConnectionFilePath) {
+		defer func() {
+			_ = localstate.RemoveSlaveConnectionState(configuration.ConnectionFilePath, os.Getpid())
+		}()
 		var advertiseMutex sync.Mutex
 		var lastAdvertisedEndpoint string
 		runtimeWorker.Client.SetOnAdmitted(func(admittedEndpoint string, admittedToken string) {
@@ -471,7 +473,7 @@ func runSlave(
 					authMode = tailscaleauth.AuthModeToken
 				}
 			}
-			writeErr := localstate.WriteConnectionState(slaveConnectionFile, localstate.ConnectionState{
+			writtenFile, writeErr := localstate.WriteSlaveConnectionState(configuration.ConnectionFilePath, localstate.ConnectionState{
 				Endpoint:    normalizedEndpoint,
 				AuthMode:    authMode,
 				Token:       admittedToken,
@@ -484,7 +486,7 @@ func runSlave(
 				logger.Warn(
 					"config",
 					"failed writing slave discovery state",
-					activitylog.String("path", slaveConnectionFile),
+					activitylog.String("path", configuration.ConnectionFilePath),
 					activitylog.String("error", writeErr.Error()),
 				)
 				return
@@ -493,11 +495,11 @@ func runSlave(
 			changed := normalizedEndpoint != lastAdvertisedEndpoint
 			lastAdvertisedEndpoint = normalizedEndpoint
 			advertiseMutex.Unlock()
-			if changed {
+			if changed && writtenFile != "" {
 				logger.Info(
 					"config",
 					"wrote slave discovery state",
-					activitylog.String("file", slaveConnectionFile),
+					activitylog.String("file", writtenFile),
 					activitylog.String("endpoint", normalizedEndpoint),
 				)
 			}

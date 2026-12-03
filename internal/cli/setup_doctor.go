@@ -647,7 +647,11 @@ func runDoctor(
 		explicitFlags[visited.Name] = true
 	})
 	if !explicitFlags["endpoint"] && !explicitFlags["control-endpoint"] && endpointFromEnvironment == "" && *connectionFile != "" {
-		if discovered, _, found, readErr := localstate.ResolveActiveConnectionState(*connectionFile); readErr == nil && found && strings.TrimSpace(discovered.Endpoint) != "" {
+		fallbackConnectionFile := ""
+		if !explicitFlags["connection-file"] {
+			fallbackConnectionFile = localstate.ResolveLegacyHomeConnectionFilePath(lookupEnvironment)
+		}
+		if discovered, _, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(*connectionFile, fallbackConnectionFile); readErr == nil && found && strings.TrimSpace(discovered.Endpoint) != "" {
 			*controlEndpoint = strings.TrimSpace(discovered.Endpoint)
 		}
 	}

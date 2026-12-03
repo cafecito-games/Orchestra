@@ -1863,7 +1863,7 @@ func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
 	}
 
 	expectedMasterConnectionPath := filepath.Join(hostXDGData, "orchestra", "connection.json")
-	expectedSlaveConnectionPath := filepath.Join(hostXDGData, "orchestra", "slave-connection.json")
+	expectedSlaveConnectionPath := localstate.SlaveProcessConnectionFilePath(expectedMasterConnectionPath, os.Getpid())
 
 	// Start local `orchestra slave` connected to the remote master.
 	slaveContext, cancelSlave := context.WithCancel(t.Context())
@@ -2002,4 +2002,107 @@ func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
 
 	cancelSlave()
 	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
+
+	// Clean slave shutdown removes its per-process discovery record.
+	_, removedErr := os.Stat(expectedSlaveConnectionPath)
+	require.ErrorIs(t, removedErr, os.ErrNotExist)
+}
+
+func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
+	// 1. Reverse-proxy path prefix (/orchestra) is preserved by zero-flag `orchestra status`.
+	const proxyToken = "reverse-proxy-token"
+	var seenPaths []string
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		seenPaths = append(seenPaths, request.URL.Path)
+		if request.URL.Path != "/orchestra/api/status" {
+			http.NotFound(writer, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer "+proxyToken {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.StatusResponse{
+			Version:         "1.2.3",
+			ProtocolVersion: protocol.ProtocolVersion,
+			StartedAt:       protocol.NowTimestamp(),
+		})
+	}))
+	defer proxyServer.Close()
+
+	proxyHome := t.TempDir()
+	proxyXDGData := filepath.Join(t.TempDir(), "proxy-xdg")
+	proxyEnvironment := map[string]string{
+		"HOME":          proxyHome,
+		"XDG_DATA_HOME": proxyXDGData,
+		"NO_COLOR":      "1",
+	}
+	proxyLookup := func(name string) (string, bool) {
+		value, found := proxyEnvironment[name]
+		return value, found
+	}
+
+	proxyConnectionPath := localstate.ResolveConnectionFilePath(proxyLookup)
+	_, err := localstate.WriteSlaveConnectionState(proxyConnectionPath, localstate.ConnectionState{
+		Endpoint:  proxyServer.URL + "/orchestra",
+		AuthMode:  "token",
+		Token:     proxyToken,
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	exitCode := cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, proxyLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.3")
+	assert.Equal(t, []string{"/orchestra/api/status"}, seenPaths)
+
+	// 2. Operator with XDG_DATA_HOME set discovers a live base-version master at ~/.local/share/orchestra/connection.json.
+	upgradeHome := t.TempDir()
+	upgradeXDGData := filepath.Join(t.TempDir(), "upgrade-xdg")
+	legacyMasterPath := filepath.Join(upgradeHome, ".local", "share", "orchestra", "connection.json")
+
+	legacyMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "legacy-upgrade-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "legacy-master-state"),
+		ConnectionFilePath: legacyMasterPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = legacyMaster.Shutdown(t.Context())
+	})
+
+	upgradeEnvironment := map[string]string{
+		"HOME":          upgradeHome,
+		"XDG_DATA_HOME": upgradeXDGData,
+		"NO_COLOR":      "1",
+	}
+	upgradeLookup := func(name string) (string, bool) {
+		value, found := upgradeEnvironment[name]
+		return value, found
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, upgradeLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master")
+
+	mcpConfig, err := mcpbridge.ParseConfiguration(nil, upgradeLookup)
+	require.NoError(t, err)
+	assert.Equal(t, legacyMaster.BaseURL, mcpConfig.Endpoint)
+	assert.Equal(t, legacyMaster.Token, mcpConfig.Token)
+
+	// Explicit --connection-file must NOT fall back to the legacy home path.
+	explicitMissingPath := filepath.Join(t.TempDir(), "missing-connection.json")
+	explicitMCPConfig, err := mcpbridge.ParseConfiguration([]string{"--connection-file", explicitMissingPath}, upgradeLookup)
+	require.NoError(t, err)
+	assert.NotEqual(t, legacyMaster.BaseURL, explicitMCPConfig.Endpoint)
+	assert.Empty(t, explicitMCPConfig.Token)
 }

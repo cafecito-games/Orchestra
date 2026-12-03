@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -81,9 +82,40 @@ func ResolveConnectionFilePath(lookupEnvironment func(string) (string, bool)) st
 	return filepath.Join(homeDirectory, ".local", "share", "orchestra", "connection.json")
 }
 
-// SlaveConnectionFilePath returns the companion discovery file path written by
-// a connected `orchestra slave` daemon without clobbering the local master's
-// connection.json file.
+// ResolveLegacyHomeConnectionFilePath returns the legacy
+// $HOME/.local/share/orchestra/connection.json path when XDG_DATA_HOME is set
+// without an explicit ORCHESTRA_CONNECTION_FILE or ORCHESTRA_DATA_ROOT override.
+// This allows upgraded CLIs and MCP bridges to discover a still-running
+// base-version master that wrote to ~/.local/share/orchestra/connection.json.
+func ResolveLegacyHomeConnectionFilePath(lookupEnvironment func(string) (string, bool)) string {
+	useOSFallback := lookupEnvironment == nil
+	if lookupEnvironment == nil {
+		lookupEnvironment = os.LookupEnv
+	}
+	if _, found := lookupEnvironment("ORCHESTRA_CONNECTION_FILE"); found {
+		return ""
+	}
+	if dataRoot, found := lookupEnvironment("ORCHESTRA_DATA_ROOT"); found && strings.TrimSpace(dataRoot) != "" {
+		return ""
+	}
+	xdgDataHome, hasXDGDataHome := lookupEnvironment("XDG_DATA_HOME")
+	if !hasXDGDataHome || strings.TrimSpace(xdgDataHome) == "" {
+		return ""
+	}
+	homeDirectory := resolveHomeDirectory(lookupEnvironment, useOSFallback)
+	if homeDirectory == "" {
+		return ""
+	}
+	xdgPath := filepath.Join(expandHomePrefix(strings.TrimSpace(xdgDataHome), homeDirectory), "orchestra", "connection.json")
+	legacyPath := filepath.Join(homeDirectory, ".local", "share", "orchestra", "connection.json")
+	if filepath.Clean(xdgPath) == filepath.Clean(legacyPath) {
+		return ""
+	}
+	return legacyPath
+}
+
+// SlaveConnectionFilePath returns the legacy single-file companion discovery
+// path alongside connection.json.
 func SlaveConnectionFilePath(connectionFilePath string) string {
 	if IsDisabledConnectionFilePath(connectionFilePath) {
 		return ""
@@ -102,10 +134,123 @@ func SlaveConnectionFilePath(connectionFilePath string) string {
 	return filepath.Join(directory, stem+".slave"+extension)
 }
 
+// SlaveConnectionsDirectory returns the per-process slave discovery directory
+// derived from connectionFilePath so multiple standalone slaves under one
+// account never overwrite each other's advertisements.
+func SlaveConnectionsDirectory(connectionFilePath string) string {
+	if IsDisabledConnectionFilePath(connectionFilePath) {
+		return ""
+	}
+	trimmed := strings.TrimSpace(connectionFilePath)
+	directory := filepath.Dir(trimmed)
+	baseName := filepath.Base(trimmed)
+	if strings.EqualFold(baseName, "connection.json") {
+		return filepath.Join(directory, "slaves")
+	}
+	extension := filepath.Ext(baseName)
+	stem := strings.TrimSuffix(baseName, extension)
+	if stem == "" {
+		stem = baseName
+	}
+	return filepath.Join(directory, stem+".slaves")
+}
+
+// SlaveProcessConnectionFilePath returns the per-process slave discovery record
+// path (<dir>/slaves/slave-<pid>.json) for the given process identifier.
+func SlaveProcessConnectionFilePath(connectionFilePath string, processID int) string {
+	if processID <= 0 {
+		return ""
+	}
+	slavesDirectory := SlaveConnectionsDirectory(connectionFilePath)
+	if slavesDirectory == "" {
+		return ""
+	}
+	return filepath.Join(slavesDirectory, fmt.Sprintf("slave-%d.json", processID))
+}
+
+// WriteSlaveConnectionState persists a per-process slave discovery record and
+// prunes stale dead-PID sibling records in the same slave discovery directory.
+func WriteSlaveConnectionState(connectionFilePath string, state ConnectionState) (string, error) {
+	if IsDisabledConnectionFilePath(connectionFilePath) {
+		return "", nil
+	}
+	if state.ProcessID <= 0 {
+		state.ProcessID = os.Getpid()
+	}
+	if state.Source == "" {
+		state.Source = ConnectionSourceSlave
+	}
+	PruneDeadSlaveConnectionStates(connectionFilePath)
+	targetPath := SlaveProcessConnectionFilePath(connectionFilePath, state.ProcessID)
+	if targetPath == "" {
+		return "", nil
+	}
+	if err := WriteConnectionState(targetPath, state); err != nil {
+		return "", err
+	}
+	return targetPath, nil
+}
+
+// RemoveSlaveConnectionState deletes a slave process's own discovery record on
+// clean shutdown and prunes any dead-PID sibling records.
+func RemoveSlaveConnectionState(connectionFilePath string, processID int) error {
+	targetPath := SlaveProcessConnectionFilePath(connectionFilePath, processID)
+	if targetPath == "" {
+		return nil
+	}
+	removeErr := os.Remove(targetPath)
+	if errors.Is(removeErr, os.ErrNotExist) {
+		removeErr = nil
+	}
+	PruneDeadSlaveConnectionStates(connectionFilePath)
+	return removeErr
+}
+
+// PruneDeadSlaveConnectionStates removes per-process slave discovery records
+// whose process IDs are no longer running.
+func PruneDeadSlaveConnectionStates(connectionFilePath string) {
+	slavesDirectory := SlaveConnectionsDirectory(connectionFilePath)
+	if slavesDirectory == "" {
+		return
+	}
+	entries, err := os.ReadDir(slavesDirectory)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		processID, ok := parseSlaveRecordProcessID(entry.Name())
+		if !ok {
+			continue
+		}
+		if !IsProcessAlive(processID) {
+			_ = os.Remove(filepath.Join(slavesDirectory, entry.Name()))
+		}
+	}
+}
+
+func parseSlaveRecordProcessID(fileName string) (int, bool) {
+	trimmed, hasPrefix := strings.CutPrefix(fileName, "slave-")
+	if !hasPrefix {
+		return 0, false
+	}
+	pidText, hasSuffix := strings.CutSuffix(trimmed, ".json")
+	if !hasSuffix || pidText == "" {
+		return 0, false
+	}
+	processID, err := strconv.Atoi(pidText)
+	if err != nil || processID <= 0 {
+		return 0, false
+	}
+	return processID, true
+}
+
 // NormalizeEndpointURL converts an HTTP or WebSocket Orchestra endpoint into a
-// canonical http(s)://host[:port][/prefix] URL, preserving reverse-proxy path
-// prefixes while trimming trailing slashes, control WebSocket leaf suffixes,
-// query strings, and fragments.
+// canonical http(s)://host[:port][/prefix] URL, stripping implied default ports
+// (:80 / :443), preserving reverse-proxy path prefixes, and trimming trailing
+// slashes, control WebSocket leaf suffixes, query strings, and fragments.
 func NormalizeEndpointURL(rawEndpoint string) string {
 	trimmed := strings.TrimSpace(rawEndpoint)
 	if trimmed == "" {
@@ -127,7 +272,7 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 	default:
 		parsed.Scheme = strings.ToLower(parsed.Scheme)
 	}
-	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Host = normalizeEndpointHost(parsed.Scheme, parsed.Host)
 	cleanPath := strings.TrimRight(parsed.Path, "/")
 	for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
 		if prefix, found := strings.CutSuffix(cleanPath, leafSuffix); found {
@@ -140,6 +285,24 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return strings.TrimRight(parsed.String(), "/")
+}
+
+func normalizeEndpointHost(scheme string, rawHost string) string {
+	lowerHost := strings.ToLower(strings.TrimSpace(rawHost))
+	if lowerHost == "" {
+		return ""
+	}
+	host, port, splitErr := net.SplitHostPort(lowerHost)
+	if splitErr != nil {
+		return lowerHost
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // EndpointsMatch reports whether two Orchestra endpoints refer to the same
@@ -202,10 +365,11 @@ func ReadConnectionState(filePath string) (ConnectionState, bool, error) {
 }
 
 // ResolveActiveConnectionState selects the active local discovery state between
-// the local master file (connection.json) and the companion slave discovery file
-// (slave-connection.json). A live local master always takes precedence over a
-// slave-advertised remote master; when no live local master is running, an active
-// slave's master endpoint is returned instead.
+// the local master file (connection.json) and any companion slave discovery
+// records (<dir>/slaves/slave-<pid>.json and legacy slave-connection.json).
+// A live local master always takes precedence over slave-advertised remote
+// masters; when no live local master is running, the most recently updated
+// live slave record is returned.
 func ResolveActiveConnectionState(connectionFilePath string) (ConnectionState, string, bool, error) {
 	if IsDisabledConnectionFilePath(connectionFilePath) {
 		return ConnectionState{}, "", false, nil
@@ -217,48 +381,150 @@ func ResolveActiveConnectionState(connectionFilePath string) (ConnectionState, s
 		masterState.Source = ConnectionSourceMaster
 	}
 
-	slavePath := SlaveConnectionFilePath(trimmedMasterPath)
-	slaveState, hasSlave, slaveErr := ReadConnectionState(slavePath)
-	if hasSlave && slaveState.Source == "" {
-		slaveState.Source = ConnectionSourceSlave
-	}
+	bestLiveSlave, hasLiveSlave, bestDeadSlave, hasDeadSlave, slaveErr := selectBestSlaveConnectionState(trimmedMasterPath)
 
-	if !hasMaster && !hasSlave {
+	if !hasMaster && !hasLiveSlave && !hasDeadSlave {
 		if masterErr != nil {
 			return ConnectionState{}, "", false, masterErr
 		}
 		return ConnectionState{}, "", false, slaveErr
 	}
-	if hasMaster && !hasSlave {
-		return masterState, trimmedMasterPath, true, nil
-	}
-	if !hasMaster && hasSlave {
-		return slaveState, slavePath, true, nil
-	}
 
-	masterAlive := masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID)
-	slaveAlive := slaveState.ProcessID > 0 && IsProcessAlive(slaveState.ProcessID)
-
+	masterAlive := hasMaster && masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID)
 	if masterAlive {
-		if !slaveAlive || isEndpointTCPReachable(masterState.Endpoint, localMasterDialTimeout) {
+		if !hasLiveSlave || isEndpointTCPReachable(masterState.Endpoint, localMasterDialTimeout) {
 			return masterState, trimmedMasterPath, true, nil
 		}
-		return slaveState, slavePath, true, nil
-	}
-	if slaveAlive {
-		if masterState.ProcessID > 0 {
-			return slaveState, slavePath, true, nil
-		}
-		if !parseStateTimestamp(masterState.UpdatedAt).After(parseStateTimestamp(slaveState.UpdatedAt)) {
-			return slaveState, slavePath, true, nil
-		}
-		return masterState, trimmedMasterPath, true, nil
+		return bestLiveSlave.state, bestLiveSlave.path, true, nil
 	}
 
-	if parseStateTimestamp(slaveState.UpdatedAt).After(parseStateTimestamp(masterState.UpdatedAt)) {
-		return slaveState, slavePath, true, nil
+	if hasLiveSlave {
+		if hasMaster && masterState.ProcessID == 0 && parseStateTimestamp(masterState.UpdatedAt).After(parseStateTimestamp(bestLiveSlave.state.UpdatedAt)) {
+			return masterState, trimmedMasterPath, true, nil
+		}
+		return bestLiveSlave.state, bestLiveSlave.path, true, nil
+	}
+
+	if hasMaster && !hasDeadSlave {
+		return masterState, trimmedMasterPath, true, nil
+	}
+	if !hasMaster && hasDeadSlave {
+		return bestDeadSlave.state, bestDeadSlave.path, true, nil
+	}
+	if parseStateTimestamp(bestDeadSlave.state.UpdatedAt).After(parseStateTimestamp(masterState.UpdatedAt)) {
+		return bestDeadSlave.state, bestDeadSlave.path, true, nil
 	}
 	return masterState, trimmedMasterPath, true, nil
+}
+
+// ResolveActiveConnectionStateWithFallback resolves connectionFilePath first and,
+// when no live state is found there and fallbackConnectionFilePath is distinct
+// and enabled (for example, legacy ~/.local/share/orchestra/connection.json when
+// XDG_DATA_HOME is set during an upgrade), checks fallbackConnectionFilePath.
+func ResolveActiveConnectionStateWithFallback(
+	connectionFilePath string,
+	fallbackConnectionFilePath string,
+) (ConnectionState, string, bool, error) {
+	primaryState, primaryPath, hasPrimary, primaryErr := ResolveActiveConnectionState(connectionFilePath)
+	if IsDisabledConnectionFilePath(fallbackConnectionFilePath) {
+		return primaryState, primaryPath, hasPrimary, primaryErr
+	}
+	if !IsDisabledConnectionFilePath(connectionFilePath) &&
+		filepath.Clean(strings.TrimSpace(connectionFilePath)) == filepath.Clean(strings.TrimSpace(fallbackConnectionFilePath)) {
+		return primaryState, primaryPath, hasPrimary, primaryErr
+	}
+	if hasPrimary && isConnectionStateLive(primaryState) {
+		return primaryState, primaryPath, true, nil
+	}
+
+	fallbackState, fallbackPath, hasFallback, fallbackErr := ResolveActiveConnectionState(fallbackConnectionFilePath)
+	if hasFallback && isConnectionStateLive(fallbackState) {
+		return fallbackState, fallbackPath, true, nil
+	}
+	if !hasPrimary && hasFallback {
+		return fallbackState, fallbackPath, true, nil
+	}
+	if !hasPrimary && primaryErr == nil && fallbackErr != nil {
+		return ConnectionState{}, "", false, fallbackErr
+	}
+	return primaryState, primaryPath, hasPrimary, primaryErr
+}
+
+type discoveredSlaveCandidate struct {
+	state ConnectionState
+	path  string
+}
+
+func selectBestSlaveConnectionState(connectionFilePath string) (
+	bestLive discoveredSlaveCandidate,
+	hasLive bool,
+	bestDead discoveredSlaveCandidate,
+	hasDead bool,
+	firstErr error,
+) {
+	var candidatePaths []string
+	slavesDirectory := SlaveConnectionsDirectory(connectionFilePath)
+	if slavesDirectory != "" {
+		if entries, err := os.ReadDir(slavesDirectory); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+					continue
+				}
+				candidatePaths = append(candidatePaths, filepath.Join(slavesDirectory, entry.Name()))
+			}
+		}
+	}
+	if legacySlavePath := SlaveConnectionFilePath(connectionFilePath); legacySlavePath != "" {
+		candidatePaths = append(candidatePaths, legacySlavePath)
+	}
+
+	isNewerCandidate := func(candidate discoveredSlaveCandidate, current discoveredSlaveCandidate) bool {
+		candidateTime := parseStateTimestamp(candidate.state.UpdatedAt)
+		currentTime := parseStateTimestamp(current.state.UpdatedAt)
+		if candidateTime.Equal(currentTime) {
+			return candidate.path < current.path
+		}
+		return candidateTime.After(currentTime)
+	}
+
+	for _, candidatePath := range candidatePaths {
+		state, found, err := ReadConnectionState(candidatePath)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !found {
+			continue
+		}
+		if state.Source == "" {
+			state.Source = ConnectionSourceSlave
+		}
+		candidate := discoveredSlaveCandidate{state: state, path: candidatePath}
+		if state.ProcessID > 0 && IsProcessAlive(state.ProcessID) {
+			if !hasLive || isNewerCandidate(candidate, bestLive) {
+				bestLive = candidate
+				hasLive = true
+			}
+		} else {
+			if !hasDead || isNewerCandidate(candidate, bestDead) {
+				bestDead = candidate
+				hasDead = true
+			}
+		}
+	}
+	return bestLive, hasLive, bestDead, hasDead, firstErr
+}
+
+func isConnectionStateLive(state ConnectionState) bool {
+	if state.ProcessID <= 0 || !IsProcessAlive(state.ProcessID) {
+		return false
+	}
+	if state.Source == ConnectionSourceSlave {
+		return true
+	}
+	return isEndpointTCPReachable(state.Endpoint, localMasterDialTimeout)
 }
 
 func isEndpointTCPReachable(rawEndpoint string, timeout time.Duration) bool {

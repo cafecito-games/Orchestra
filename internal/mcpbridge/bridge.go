@@ -39,20 +39,21 @@ const (
 )
 
 type Configuration struct {
-	ConfigFilePath     string
-	Profile            string
-	Endpoint           string
-	Token              string
-	ClientID           string
-	MailName           string
-	MailHost           string
-	Workspace          string
-	ProcessID          int
-	HTTPClient         *http.Client
-	ConnectionFilePath string
-	EndpointExplicit   bool
-	TokenExplicit      bool
-	TLSExplicit        bool
+	ConfigFilePath           string
+	Profile                  string
+	Endpoint                 string
+	Token                    string
+	ClientID                 string
+	MailName                 string
+	MailHost                 string
+	Workspace                string
+	ProcessID                int
+	HTTPClient               *http.Client
+	ConnectionFilePath       string
+	LegacyConnectionFilePath string
+	EndpointExplicit         bool
+	TokenExplicit            bool
+	TLSExplicit              bool
 }
 
 func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (string, bool)) (Configuration, error) {
@@ -132,6 +133,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	configuration.EndpointExplicit = environmentEndpoint != ""
 	configuration.TokenExplicit = environmentToken != ""
 	configuration.TLSExplicit = environmentTLSCACert != "" || environmentTLSInsecureRaw != ""
+	connectionFileExplicit := false
 	flagSet.Visit(func(visited *flag.Flag) {
 		switch visited.Name {
 		case "endpoint", "control-endpoint":
@@ -140,11 +142,19 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			configuration.TokenExplicit = true
 		case "tls-ca", "tls-insecure":
 			configuration.TLSExplicit = true
+		case "connection-file":
+			connectionFileExplicit = true
 		}
 	})
+	if !connectionFileExplicit {
+		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
+	}
 
 	if configuration.ConnectionFilePath != "" && (!configuration.EndpointExplicit || !configuration.TokenExplicit || !configuration.TLSExplicit) {
-		if discoveredState, _, hasDiscoveredState, readErr := localstate.ResolveActiveConnectionState(configuration.ConnectionFilePath); readErr == nil && hasDiscoveredState {
+		if discoveredState, _, hasDiscoveredState, readErr := localstate.ResolveActiveConnectionStateWithFallback(
+			configuration.ConnectionFilePath,
+			configuration.LegacyConnectionFilePath,
+		); readErr == nil && hasDiscoveredState {
 			sameEndpoint := !configuration.EndpointExplicit || localstate.EndpointsMatch(configuration.Endpoint, discoveredState.Endpoint)
 			if !configuration.EndpointExplicit && discoveredState.Endpoint != "" {
 				configuration.Endpoint = discoveredState.Endpoint
@@ -1137,7 +1147,10 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 	}
 
 	if hasConnectionFile && (!bridge.configuration.EndpointExplicit || !bridge.configuration.TokenExplicit || !bridge.configuration.TLSExplicit) {
-		discovered, _, found, err := localstate.ResolveActiveConnectionState(bridge.configuration.ConnectionFilePath)
+		discovered, _, found, err := localstate.ResolveActiveConnectionStateWithFallback(
+			bridge.configuration.ConnectionFilePath,
+			bridge.configuration.LegacyConnectionFilePath,
+		)
 		if err == nil && found {
 			sameEndpoint := !bridge.configuration.EndpointExplicit || localstate.EndpointsMatch(endpoint, discovered.Endpoint)
 			if !bridge.configuration.EndpointExplicit && discovered.Endpoint != "" {

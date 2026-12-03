@@ -39,44 +39,45 @@ const (
 var nonSlugCharacters = regexp.MustCompile(`[^a-z0-9-]+`)
 
 type Configuration struct {
-	ConfigFilePath       string
-	Profile              string
-	ControlEndpoint      string
-	EndpointExplicit     bool
-	MasterPort           int
-	TailscaleBinary      string
-	NodeID               string
-	Name                 string
-	Kind                 string
-	WorkspaceRoots       []string
-	ProjectAllowlist     []string
-	Labels               []string
-	Accelerators         []string
-	Toolchains           []readiness.Toolchain
-	MemoryMegabytes      int
-	Concurrency          int
-	InstanceCapacity     int
-	Token                string
-	AuthMode             string
-	TokenExplicit        bool
-	TLSCACert            string
-	TLSInsecure          bool
-	TLSExplicit          bool
-	DataRoot             string
-	AdapterManifest      string
-	ACPAdapters          []acpadapter.Override
-	ACPNativeFallback    []string
-	RequireACP           bool
-	DisableSelfUpdate    bool
-	ClaudeACPAuthMode    string
-	ApprovalPolicies     harness.ApprovalPolicies
-	BuiltInACPExecutable string
-	ConnectionFilePath   string
-	LogLevel             activitylog.Level
-	LogFormat            activitylog.Format
-	ActivityLogger       *activitylog.Logger
-	HTTPClient           *http.Client
-	Version              string
+	ConfigFilePath           string
+	Profile                  string
+	ControlEndpoint          string
+	EndpointExplicit         bool
+	MasterPort               int
+	TailscaleBinary          string
+	NodeID                   string
+	Name                     string
+	Kind                     string
+	WorkspaceRoots           []string
+	ProjectAllowlist         []string
+	Labels                   []string
+	Accelerators             []string
+	Toolchains               []readiness.Toolchain
+	MemoryMegabytes          int
+	Concurrency              int
+	InstanceCapacity         int
+	Token                    string
+	AuthMode                 string
+	TokenExplicit            bool
+	TLSCACert                string
+	TLSInsecure              bool
+	TLSExplicit              bool
+	DataRoot                 string
+	AdapterManifest          string
+	ACPAdapters              []acpadapter.Override
+	ACPNativeFallback        []string
+	RequireACP               bool
+	DisableSelfUpdate        bool
+	ClaudeACPAuthMode        string
+	ApprovalPolicies         harness.ApprovalPolicies
+	BuiltInACPExecutable     string
+	ConnectionFilePath       string
+	LegacyConnectionFilePath string
+	LogLevel                 activitylog.Level
+	LogFormat                activitylog.Format
+	ActivityLogger           *activitylog.Logger
+	HTTPClient               *http.Client
+	Version                  string
 }
 
 type Runtime struct {
@@ -312,8 +313,16 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 		return Configuration{}, errors.New("master-port must be between 1 and 65535")
 	}
 
+	if !explicitFlags["connection-file"] {
+		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
+	}
+
 	if configuration.ConnectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
-		if discovered, found, readErr := localstate.ReadConnectionState(configuration.ConnectionFilePath); readErr == nil && found {
+		discovered, found, readErr := localstate.ReadConnectionState(configuration.ConnectionFilePath)
+		if (readErr != nil || !found) && configuration.LegacyConnectionFilePath != "" {
+			discovered, found, readErr = localstate.ReadConnectionState(configuration.LegacyConnectionFilePath)
+		}
+		if readErr == nil && found {
 			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(configuration.ControlEndpoint, discovered.Endpoint)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				configuration.ControlEndpoint = strings.TrimSpace(discovered.Endpoint)
