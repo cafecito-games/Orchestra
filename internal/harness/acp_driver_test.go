@@ -246,3 +246,137 @@ done
 	assert.Equal(t, "2.5.0", provenance.Version)
 	assert.Equal(t, protocol.ACPAdapterSourceExternal, provenance.Source)
 }
+
+func TestACPDriver_WorkspaceReadOnlyClampsApprovalPolicyForAllProviders(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell fixture")
+	}
+	temporaryDirectory := t.TempDir()
+	fakeAdapter := filepath.Join(temporaryDirectory, "fake-acp")
+	recordedEnvPath := filepath.Join(temporaryDirectory, "recorded-opencode-env.txt")
+	script := `#!/bin/sh
+if [ -n "$TEST_RECORD_OPENCODE_ENV" ]; then
+  printf 'DISABLE=%s\nCONFIG=%s\n' "$OPENCODE_DISABLE_PROJECT_CONFIG" "$OPENCODE_CONFIG_CONTENT" > "$TEST_RECORD_OPENCODE_ENV"
+fi
+mode="default"
+render_options() {
+  printf '[{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"%s","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"},{"value":"read-only","name":"Read Only"},{"value":"sandbox","name":"Sandbox"},{"value":"bypass","name":"Bypass"},{"value":"bypassPermissions","name":"Bypass"}]}]' "$mode"
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"mcpCapabilities":{"http":true}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-ro","configOptions":%s}}\n' "$(render_options)"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      next_mode=$(printf '%s' "$line" | sed -n 's/.*"value":"\([^"]*\)".*/\1/p')
+      if [ -n "$next_mode" ]; then
+        mode="$next_mode"
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$(render_options)"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+`
+	require.NoError(t, os.WriteFile(fakeAdapter, []byte(script), 0o755))
+
+	for _, harnessID := range []string{
+		protocol.HarnessClaudeCLI,
+		protocol.HarnessCodexCLI,
+		protocol.HarnessOpenCodeCLI,
+		protocol.HarnessAntigravityCLI,
+	} {
+		t.Run(harnessID, func(t *testing.T) {
+			var environmentPolicy string
+			var permissionPolicy string
+			var configurationPolicy string
+			var fallbackPermissionInvoked bool
+
+			defaultProvider := DefaultACPProviders()[harnessID]
+			wrappedProvider := ACPProvider{
+				Environment: func(approvalPolicy string) []string {
+					environmentPolicy = approvalPolicy
+					if defaultProvider.Environment != nil {
+						return defaultProvider.Environment(approvalPolicy)
+					}
+					return nil
+				},
+				Permission: func(approvalPolicy string, fallback PermissionHandler) PermissionHandler {
+					permissionPolicy = approvalPolicy
+					if defaultProvider.Permission != nil {
+						return defaultProvider.Permission(approvalPolicy, fallback)
+					}
+					return fallback
+				},
+				Configuration: func(run protocol.Run, approvalPolicy string) []acp.ConfigurationSelection {
+					configurationPolicy = approvalPolicy
+					if defaultProvider.Configuration != nil {
+						return defaultProvider.Configuration(run, approvalPolicy)
+					}
+					return nil
+				},
+				RequireMCPConnection: false,
+			}
+
+			adapter := ACPAdapter{Binary: fakeAdapter}
+			if harnessID == protocol.HarnessOpenCodeCLI {
+				adapter.Environment = []string{"TEST_RECORD_OPENCODE_ENV=" + recordedEnvPath}
+			}
+			driver := NewACPDriver(ACPDriverOptions{
+				Adapters: map[string]ACPAdapter{
+					harnessID: adapter,
+				},
+				Providers: map[string]ACPProvider{
+					harnessID: wrappedProvider,
+				},
+			})
+
+			_, err := driver.Execute(t.Context(), Invocation{
+				Run: protocol.Run{
+					ID:                "run-ro-" + harnessID,
+					HarnessID:         harnessID,
+					Workspace:         temporaryDirectory,
+					Prompt:            "Inspect read-only worktree",
+					WorkspaceReadOnly: true,
+				},
+				Workspace:      temporaryDirectory,
+				approvalPolicy: protocol.ApprovalPolicyBypass,
+				Output:         func(string) {},
+				Permission: func(context.Context, acp.PermissionRequest) (acp.PermissionDecision, error) {
+					fallbackPermissionInvoked = true
+					return acp.PermissionDecision{OptionID: "manual"}, nil
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, protocol.ApprovalPolicyManual, environmentPolicy)
+			assert.Equal(t, protocol.ApprovalPolicyManual, permissionPolicy)
+			assert.Equal(t, protocol.ApprovalPolicyManual, configurationPolicy)
+
+			if harnessID == protocol.HarnessOpenCodeCLI {
+				recordedBytes, readErr := os.ReadFile(recordedEnvPath)
+				require.NoError(t, readErr)
+				assert.Contains(t, string(recordedBytes), "DISABLE=true")
+				assert.Contains(t, string(recordedBytes), `"default_agent":"plan"`)
+				// Confirm OpenCode permission handler routes to fallback (operator gate) rather than bypass auto-approve.
+				handler := opencodePermissionHandler(permissionPolicy, func(context.Context, acp.PermissionRequest) (acp.PermissionDecision, error) {
+					fallbackPermissionInvoked = true
+					return acp.PermissionDecision{OptionID: "manual"}, nil
+				})
+				decision, handlerErr := handler(t.Context(), acp.PermissionRequest{
+					Options: []protocol.ApprovalOption{{ID: "allow", Kind: "allow-once"}},
+				})
+				require.NoError(t, handlerErr)
+				assert.True(t, fallbackPermissionInvoked)
+				assert.Equal(t, "manual", decision.OptionID)
+			}
+		})
+	}
+}

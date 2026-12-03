@@ -911,3 +911,35 @@ func TestSharedReadOnlySourceLease_ConcurrentInspectionAndValidation(t *testing.
 	require.NoError(t, readErr)
 	assert.Equal(t, "author draft\n", string(draftContent))
 }
+
+func TestProvision_RetainedLeaseAdoptedByFollowUpWakeTask(t *testing.T) {
+	rootPath, repositoryPath, gitTool := setupGitRepository(t)
+	manager := workspace.NewManager([]string{rootPath}, gitTool)
+	operationContext := t.Context()
+
+	retainedGrant := provisionRetainedAuthorWorktree(
+		t,
+		manager,
+		gitTool,
+		rootPath,
+		repositoryPath,
+		"lease-wake-adopt",
+		"task-original",
+		"run-original",
+		"initial.txt",
+		"initial content\n",
+	)
+
+	releaseOwnership, err := manager.Own(retainedGrant)
+	require.NoError(t, err)
+	defer releaseOwnership()
+
+	adoptedOutcome := manager.Provision(operationContext, retainedGrant, "task-room-wake-2", "run-room-wake-2")
+	require.Equal(t, "active", adoptedOutcome.Status)
+	assert.Equal(t, retainedGrant.WorktreePath, adoptedOutcome.Path)
+	assert.Equal(t, retainedGrant.ResolvedBaseRevision, adoptedOutcome.ResolvedBaseRevision)
+
+	initialBytes, readErr := os.ReadFile(filepath.Join(adoptedOutcome.Path, "initial.txt"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "initial content\n", string(initialBytes))
+}

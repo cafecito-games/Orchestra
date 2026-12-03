@@ -53,12 +53,15 @@ func (driver nativeDriver) Execute(operationContext context.Context, invocation 
 	configureProcessCancellation(command)
 	command.Dir = invocation.Workspace
 	command.Env = adapterEnvironment(os.Environ(), nil)
-	if run.HarnessID == protocol.HarnessOpenCodeCLI && mcpConfiguration.URL != "" {
-		configuration, configurationErr := opencodeInlineConfiguration(environmentValue(command.Env, opencodeConfigEnvironment), mcpConfiguration)
+	if run.HarnessID == protocol.HarnessOpenCodeCLI && (mcpConfiguration.URL != "" || run.WorkspaceReadOnly) {
+		configuration, configurationErr := opencodeRuntimeConfiguration(environmentValue(command.Env, opencodeConfigEnvironment), mcpConfiguration, run.WorkspaceReadOnly)
 		if configurationErr != nil {
 			return "", configurationErr
 		}
 		command.Env = replaceEnvironmentValue(command.Env, opencodeConfigEnvironment, configuration)
+		if run.WorkspaceReadOnly {
+			command.Env = replaceEnvironmentValue(command.Env, opencodeDisableProjectConfigEnvironment, "true")
+		}
 	}
 	if mcpConfiguration.URL != "" && run.HarnessID != protocol.HarnessAntigravityCLI {
 		command.Env = append(command.Env, "ORCHESTRA_MCP_TOKEN="+mcpConfiguration.Token)
@@ -132,14 +135,20 @@ func composePrompt(run protocol.Run, systemPrompt string) string {
 	return prefix + coordinationContract + "\n\nUser task:\n" + run.Prompt
 }
 
-func nativeClaudePermissionMode(approvalPolicy string) string {
+func nativeClaudePermissionMode(approvalPolicy string, readOnly bool) string {
+	if readOnly {
+		return "plan"
+	}
 	if approvalPolicy == protocol.ApprovalPolicyBypass {
 		return "bypassPermissions"
 	}
 	return "auto"
 }
 
-func nativeCodexSandboxArguments(approvalPolicy string) []string {
+func nativeCodexSandboxArguments(approvalPolicy string, readOnly bool) []string {
+	if readOnly {
+		return []string{"--sandbox", "read-only"}
+	}
 	if approvalPolicy == protocol.ApprovalPolicyBypass {
 		return []string{"--dangerously-bypass-approvals-and-sandbox"}
 	}
@@ -186,12 +195,16 @@ func prepareNativeArguments(invocation Invocation) ([]string, func(), error) {
 		} else {
 			preparedMCP = antigravityacp.PreparedMCPDirectory{Cleanup: noopCleanup}
 		}
+		antigravityMode := antigravityModeForApprovalPolicy(invocation.approvalPolicy)
+		if effectiveRun.WorkspaceReadOnly {
+			antigravityMode = antigravityacp.ModePlan
+		}
 		arguments := antigravityacp.BuildCLIArguments(
 			invocation.Workspace,
 			preparedMCP,
 			conversationID,
 			effectiveRun.Model,
-			antigravityModeForApprovalPolicy(invocation.approvalPolicy),
+			antigravityMode,
 			prompt,
 		)
 		return arguments, preparedMCP.Cleanup, nil
@@ -225,7 +238,7 @@ func harnessArgumentsForSession(
 			"-p", prompt,
 			"--output-format", "stream-json",
 			"--verbose",
-			"--permission-mode", nativeClaudePermissionMode(approvalPolicy),
+			"--permission-mode", nativeClaudePermissionMode(approvalPolicy, run.WorkspaceReadOnly),
 			"--permission-prompts", "none",
 		)
 		if run.Model != "" && run.Model != "default" {
@@ -254,7 +267,7 @@ func harnessArgumentsForSession(
 	case protocol.HarnessCodexCLI:
 		// Orchestra confines execution beneath canonicalized workspace roots, which may be
 		// parent multi-repository directories rather than a single Git checkout.
-		arguments := append([]string{"exec", "--json", "--skip-git-repo-check"}, nativeCodexSandboxArguments(approvalPolicy)...)
+		arguments := append([]string{"exec", "--json", "--skip-git-repo-check"}, nativeCodexSandboxArguments(approvalPolicy, run.WorkspaceReadOnly)...)
 		if run.Model != "" && run.Model != "default" {
 			arguments = append(arguments, "--model", run.Model)
 		}
@@ -278,7 +291,9 @@ func harnessArgumentsForSession(
 		if conversationID != "" {
 			arguments = append(arguments, "--session", conversationID)
 		}
-		if approvalPolicy == protocol.ApprovalPolicyAuto || approvalPolicy == protocol.ApprovalPolicyBypass {
+		if run.WorkspaceReadOnly {
+			arguments = append(arguments, "--agent", "plan")
+		} else if approvalPolicy == protocol.ApprovalPolicyAuto || approvalPolicy == protocol.ApprovalPolicyBypass {
 			arguments = append(arguments, "--auto")
 		}
 		if run.Model != "" && run.Model != "default" {

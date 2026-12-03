@@ -332,6 +332,40 @@ func TestPrepareNativeArguments_SessionResumeAndValidation(t *testing.T) {
 		require.Contains(t, arguments[len(arguments)-1], "inspect multi-repo workspace")
 	})
 
+	t.Run("codex-cli read-only workspace enforces read-only sandbox across all approval policies", func(t *testing.T) {
+		for _, policy := range []string{
+			protocol.ApprovalPolicyManual,
+			protocol.ApprovalPolicyAuto,
+			protocol.ApprovalPolicyBypass,
+		} {
+			arguments, cleanup, err := prepareNativeArguments(Invocation{
+				Run: protocol.Run{
+					HarnessID:         protocol.HarnessCodexCLI,
+					Model:             "gpt-5.5",
+					Prompt:            "verify author worktree read-only",
+					WorkspaceReadOnly: true,
+				},
+				Workspace:      workspaceDirectory,
+				MCP:            mcpConfig,
+				approvalPolicy: policy,
+			})
+			cleanup()
+			require.NoError(t, err)
+			require.Equal(t, []string{"exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--model", "gpt-5.5"}, arguments[:7])
+			require.NotContains(t, arguments, "workspace-write")
+			require.NotContains(t, arguments, "--dangerously-bypass-approvals-and-sandbox")
+
+			acpSelections := codexSessionConfiguration(protocol.Run{
+				HarnessID:         protocol.HarnessCodexCLI,
+				Model:             "gpt-5.5",
+				WorkspaceReadOnly: true,
+			}, policy)
+			require.NotEmpty(t, acpSelections)
+			require.Equal(t, codexModeOption, acpSelections[0].ID)
+			require.Equal(t, "read-only", acpSelections[0].Value)
+		}
+	})
+
 	t.Run("codex-cli resume places options before resume subcommand", func(t *testing.T) {
 		arguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{

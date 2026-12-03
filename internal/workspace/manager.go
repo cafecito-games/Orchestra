@@ -238,7 +238,7 @@ func (manager *Manager) Provision(operationContext context.Context, grant protoc
 	}
 	if grant.Status == "retained" {
 		branchTaskID, branchRunID, found := strings.Cut(strings.TrimPrefix(grant.Branch, protocol.WorkspaceLeaseBranchPrefix), "/")
-		if !found || !protocol.IsWorkspaceLeaseIdentity(taskID) || branchTaskID != taskID || !protocol.IsWorkspaceLeaseIdentity(branchRunID) {
+		if !found || !protocol.IsWorkspaceLeaseIdentity(taskID) || !protocol.IsWorkspaceLeaseIdentity(branchTaskID) || !protocol.IsWorkspaceLeaseIdentity(branchRunID) {
 			return failed("workspace lease branch does not match its task")
 		}
 	} else if !protocol.IsWorkspaceLeaseIdentity(taskID) || grant.Branch != protocol.WorkspaceLeaseBranch(taskID, runID) {

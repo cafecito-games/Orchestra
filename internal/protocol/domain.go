@@ -23,21 +23,22 @@ const (
 	DefaultRoomReadLimit      = 100
 	MaximumRoomReadLimit      = 200
 
-	MinimumInstanceIdleTimeoutSeconds = 60
-	DefaultInstanceIdleTimeoutSeconds = 1800
-	MaximumInstanceIdleTimeoutSeconds = 86400
-	InstanceNameMaximumBytes          = 256
-	InstanceSummaryMaximumBytes       = 2000
-	InstanceInstructionsMaximumBytes  = 65536
-	InstanceIdempotencyKeyBytes       = 128
-	InstanceWorkspaceMaximumBytes     = 4096
-	InstanceCollectionEntries         = 1024
-	InstanceRequirementEntries        = 64
-	InstanceCountMaximum              = 65535
-	TaskBlockerKindNeedsInput         = "needs_input"
-	TaskBlockerKindAwaitingDecision   = "awaiting_decision"
-	TaskBlockerKindExternalDependency = "external_dependency"
-	TaskBlockerKindDependency         = "dependency"
+	MinimumInstanceIdleTimeoutSeconds        = 60
+	DefaultInstanceIdleTimeoutSeconds        = 1800
+	MaximumInstanceIdleTimeoutSeconds        = 86400
+	InstanceNameMaximumBytes                 = 256
+	InstanceSummaryMaximumBytes              = 2000
+	InstanceInstructionsMaximumBytes         = 65536
+	InstanceIdempotencyKeyBytes              = 128
+	InstanceWorkspaceMaximumBytes            = 4096
+	InstanceCollectionEntries                = 1024
+	InstanceRequirementEntries               = 64
+	InstanceCountMaximum                     = 65535
+	TaskBlockerKindNeedsInput                = "needs_input"
+	TaskBlockerKindAwaitingDecision          = "awaiting_decision"
+	TaskBlockerKindExternalDependency        = "external_dependency"
+	TaskBlockerKindDependency                = "dependency"
+	TaskBlockerKindWorkspaceLeaseUnavailable = "workspace_lease_unavailable"
 
 	TaskExecutionModeDispatched = "dispatched"
 	TaskExecutionModeClaimable  = "claimable"
@@ -48,11 +49,17 @@ const (
 )
 
 var (
-	ThreadStatuses              = []string{"open", "resolved"}
-	TaskStatuses                = []string{"pending", "ready", "running", "blocked", "completed", "failed", "cancelled"}
-	TerminalTaskStatuses        = []string{"completed", "failed", "cancelled"}
-	TaskExecutionModes          = []string{TaskExecutionModeDispatched, TaskExecutionModeClaimable}
-	TaskBlockerKinds            = []string{TaskBlockerKindNeedsInput, TaskBlockerKindAwaitingDecision, TaskBlockerKindExternalDependency, TaskBlockerKindDependency}
+	ThreadStatuses       = []string{"open", "resolved"}
+	TaskStatuses         = []string{"pending", "ready", "running", "blocked", "completed", "failed", "cancelled"}
+	TerminalTaskStatuses = []string{"completed", "failed", "cancelled"}
+	TaskExecutionModes   = []string{TaskExecutionModeDispatched, TaskExecutionModeClaimable}
+	TaskBlockerKinds     = []string{
+		TaskBlockerKindNeedsInput,
+		TaskBlockerKindAwaitingDecision,
+		TaskBlockerKindExternalDependency,
+		TaskBlockerKindDependency,
+		TaskBlockerKindWorkspaceLeaseUnavailable,
+	}
 	DependencyPolicies          = []string{"require-success", "allow-failure"}
 	RunStatuses                 = []string{"queued", "running", "completed", "failed", "cancelled"}
 	InstanceStatuses            = []string{"requested", "provisioning", "ready", "busy", "idle", "draining", "released", "failed"}
@@ -250,15 +257,16 @@ type TaskAssignment struct {
 }
 
 type TaskOrigin struct {
-	Kind          string `json:"kind"`
-	SubmissionID  string `json:"submissionId,omitempty"`
-	ClientID      string `json:"clientId,omitempty"`
-	RunID         string `json:"runId,omitempty"`
-	TaskID        string `json:"taskId,omitempty"`
-	InstanceID    string `json:"instanceId,omitempty"`
-	PrincipalKind string `json:"principalKind,omitempty"`
-	PrincipalID   string `json:"principalId,omitempty"`
-	VerifiedNode  string `json:"verifiedNode,omitempty"`
+	Kind          string  `json:"kind"`
+	SubmissionID  string  `json:"submissionId,omitempty"`
+	RoomSequences []int64 `json:"roomSequences,omitempty"`
+	ClientID      string  `json:"clientId,omitempty"`
+	RunID         string  `json:"runId,omitempty"`
+	TaskID        string  `json:"taskId,omitempty"`
+	InstanceID    string  `json:"instanceId,omitempty"`
+	PrincipalKind string  `json:"principalKind,omitempty"`
+	PrincipalID   string  `json:"principalId,omitempty"`
+	VerifiedNode  string  `json:"verifiedNode,omitempty"`
 }
 
 type TaskClaim struct {
@@ -305,6 +313,7 @@ type Task struct {
 	LastReadRoomSequence int64                 `json:"lastReadRoomSequence"`
 	RequiredRoomSequence int64                 `json:"requiredRoomSequence"`
 	NudgedAtRoomSequence int64                 `json:"nudgedAtRoomSequence"`
+	NudgedRoomSequences  []int64               `json:"nudgedRoomSequences,omitempty"`
 	CreatedAt            string                `json:"createdAt"`
 	UpdatedAt            string                `json:"updatedAt"`
 	FinishedAt           string                `json:"finishedAt,omitempty"`
@@ -495,33 +504,35 @@ type InstanceReleaseIntent struct {
 }
 
 type Run struct {
-	ID                 string                 `json:"id"`
-	ThreadID           string                 `json:"threadId"`
-	InstanceID         string                 `json:"instanceId"`
-	AllocationID       string                 `json:"allocationId"`
-	NodeID             string                 `json:"nodeId"`
-	HarnessID          string                 `json:"harnessId"`
-	Model              string                 `json:"model"`
-	Workspace          string                 `json:"workspace"`
-	Prompt             string                 `json:"prompt"`
-	Status             string                 `json:"status"`
-	Output             string                 `json:"output"`
-	Error              *string                `json:"error,omitempty"`
-	ErrorKind          string                 `json:"errorKind,omitempty"`
-	Depth              int                    `json:"depth"`
-	ParentRunID        *string                `json:"parentRunId,omitempty"`
-	DispatchedAt       *string                `json:"dispatchedAt,omitempty"`
-	StartedAt          *string                `json:"startedAt,omitempty"`
-	FinishedAt         *string                `json:"finishedAt,omitempty"`
-	CreatedAt          string                 `json:"createdAt"`
-	TaskID             *string                `json:"taskId,omitempty"`
-	Attempt            *int                   `json:"attempt,omitempty"`
-	Transport          string                 `json:"transport"`
-	FallbackTransport  *string                `json:"fallbackTransport,omitempty"`
-	TransportSelection *RunTransportSelection `json:"transportSelection,omitempty"`
-	SessionBindingID   *string                `json:"sessionBindingId,omitempty"`
-	WorkspaceLeaseID   *string                `json:"workspaceLeaseId,omitempty"`
-	ProviderSessionID  *string                `json:"providerSessionId,omitempty"`
+	ID                     string                 `json:"id"`
+	ThreadID               string                 `json:"threadId"`
+	InstanceID             string                 `json:"instanceId"`
+	AllocationID           string                 `json:"allocationId"`
+	NodeID                 string                 `json:"nodeId"`
+	HarnessID              string                 `json:"harnessId"`
+	Model                  string                 `json:"model"`
+	Workspace              string                 `json:"workspace"`
+	Prompt                 string                 `json:"prompt"`
+	Status                 string                 `json:"status"`
+	Output                 string                 `json:"output"`
+	Error                  *string                `json:"error,omitempty"`
+	ErrorKind              string                 `json:"errorKind,omitempty"`
+	Depth                  int                    `json:"depth"`
+	ParentRunID            *string                `json:"parentRunId,omitempty"`
+	DispatchedAt           *string                `json:"dispatchedAt,omitempty"`
+	StartedAt              *string                `json:"startedAt,omitempty"`
+	FinishedAt             *string                `json:"finishedAt,omitempty"`
+	CreatedAt              string                 `json:"createdAt"`
+	TaskID                 *string                `json:"taskId,omitempty"`
+	Attempt                *int                   `json:"attempt,omitempty"`
+	Transport              string                 `json:"transport"`
+	FallbackTransport      *string                `json:"fallbackTransport,omitempty"`
+	TransportSelection     *RunTransportSelection `json:"transportSelection,omitempty"`
+	SessionBindingID       *string                `json:"sessionBindingId,omitempty"`
+	WorkspaceLeaseID       *string                `json:"workspaceLeaseId,omitempty"`
+	WorkspaceReadOnly      bool                   `json:"workspaceReadOnly,omitempty"`
+	DeliveredRoomSequences []int64                `json:"deliveredRoomSequences,omitempty"`
+	ProviderSessionID      *string                `json:"providerSessionId,omitempty"`
 }
 
 type Artifact struct {
@@ -602,21 +613,24 @@ type RoomAuthor struct {
 }
 
 type RoomMessage struct {
-	Sequence           int64             `json:"seq"`
-	ID                 string            `json:"id"`
-	ThreadID           string            `json:"threadId"`
-	CreatedAt          string            `json:"createdAt"`
-	Author             RoomAuthor        `json:"author"`
-	Kind               string            `json:"kind"`
-	Channel            string            `json:"channel,omitempty"`
-	Topic              string            `json:"topic,omitempty"`
-	Body               string            `json:"body"`
-	Blocks             []StructuredBlock `json:"blocks,omitempty"`
-	Labels             map[string]string `json:"labels,omitempty"`
-	Mentions           []string          `json:"mentions,omitempty"`
-	ReplyToSequence    *int64            `json:"replyToSequence,omitempty"`
-	SupersedesSequence *int64            `json:"supersedesSequence,omitempty"`
-	ArtifactIDs        []string          `json:"artifactIds,omitempty"`
+	Sequence               int64             `json:"seq"`
+	ID                     string            `json:"id"`
+	ThreadID               string            `json:"threadId"`
+	CreatedAt              string            `json:"createdAt"`
+	Author                 RoomAuthor        `json:"author"`
+	Kind                   string            `json:"kind"`
+	Channel                string            `json:"channel,omitempty"`
+	Topic                  string            `json:"topic,omitempty"`
+	Body                   string            `json:"body"`
+	Blocks                 []StructuredBlock `json:"blocks,omitempty"`
+	Labels                 map[string]string `json:"labels,omitempty"`
+	Mentions               []string          `json:"mentions,omitempty"`
+	ReleasedMentionHandles []string          `json:"releasedMentionHandles,omitempty"`
+	SourceLeaseID          string            `json:"sourceLeaseId,omitempty"`
+	Wake                   *bool             `json:"wake,omitempty"`
+	ReplyToSequence        *int64            `json:"replyToSequence,omitempty"`
+	SupersedesSequence     *int64            `json:"supersedesSequence,omitempty"`
+	ArtifactIDs            []string          `json:"artifactIds,omitempty"`
 }
 
 type ThreadRoomHead struct {

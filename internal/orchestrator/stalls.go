@@ -49,6 +49,7 @@ func EvaluateThreadStall(state *store.State, threadID string, now time.Time) *pr
 	var conditions []protocol.ThreadStallCondition
 
 	conditions = append(conditions, evaluateUnansweredMentionConditions(state, threadID)...)
+	conditions = append(conditions, evaluateMentionTargetReleasedConditions(state, threadID)...)
 	if blockedCondition, hasBlocked := evaluateBlockedTasksCondition(state, threadID); hasBlocked {
 		conditions = append(conditions, blockedCondition)
 	}
@@ -245,6 +246,9 @@ func evaluateUnansweredMentionConditions(state *store.State, threadID string) []
 			if message.Sequence <= lastPostSequence {
 				continue
 			}
+			if message.Wake != nil && !*message.Wake {
+				continue
+			}
 			if authorInstanceIDForRoomMessage(state, message) == instanceID {
 				continue
 			}
@@ -307,6 +311,154 @@ func evaluateUnansweredMentionConditions(state *store.State, threadID string) []
 	}
 
 	return conditions
+}
+
+func evaluateMentionTargetReleasedConditions(state *store.State, threadID string) []protocol.ThreadStallCondition {
+	roomMessages := state.RoomMessages[threadID]
+	if len(roomMessages) == 0 {
+		return nil
+	}
+
+	supersededOrHandledSequences := map[int64]bool{}
+	for _, entry := range roomMessages {
+		if entry.SupersedesSequence != nil && *entry.SupersedesSequence > 0 {
+			supersededOrHandledSequences[*entry.SupersedesSequence] = true
+		}
+		if entry.ReplyToSequence != nil && *entry.ReplyToSequence > 0 {
+			supersededOrHandledSequences[*entry.ReplyToSequence] = true
+		}
+	}
+
+	attachment, hasAttachment := state.ActiveAttachmentForThread(threadID)
+
+	type releasedMentionCandidate struct {
+		handle     string
+		instanceID string
+		status     string
+		sequence   int64
+	}
+	latestByHandle := map[string]releasedMentionCandidate{}
+
+	for _, message := range roomMessages {
+		if message.Wake != nil && !*message.Wake {
+			continue
+		}
+		if supersededOrHandledSequences[message.Sequence] {
+			continue
+		}
+		if len(message.ReleasedMentionHandles) == 0 {
+			continue
+		}
+
+		authorInstanceID := authorInstanceIDForRoomMessage(state, message)
+		authorSessionID := ""
+		authorClientID := ""
+		if message.Author.Kind == "orchestrator" {
+			authorClientID = message.Author.ClientID
+			if hasAttachment && attachment.ClientID != "" && attachment.ClientID == authorClientID {
+				authorSessionID = attachment.SessionID
+			}
+		}
+		releasedTargets := findReleasedOnlyMentionedHandlesInState(
+			state,
+			threadID,
+			authorInstanceID,
+			authorSessionID,
+			authorClientID,
+			protocol.ParsedRoomMentions{Handles: message.ReleasedMentionHandles},
+		)
+		if len(releasedTargets) == 0 {
+			continue
+		}
+
+		authoredByAttachedCoordinator := hasAttachment &&
+			message.Author.Kind == "orchestrator" &&
+			attachment.ClientID != "" &&
+			message.Author.ClientID == attachment.ClientID
+
+		for _, target := range releasedTargets {
+			if hasAttachment {
+				if authoredByAttachedCoordinator {
+					if attachment.LastReadRoomSequence > message.Sequence ||
+						!hasUnacknowledgedReleasedMentionEvent(state, threadID, message.Sequence, target.Handle, attachment.AcknowledgedSeq) {
+						continue
+					}
+				} else if attachment.LastReadRoomSequence >= message.Sequence {
+					continue
+				}
+			}
+			latestByHandle[target.Handle] = releasedMentionCandidate{
+				handle:     target.Handle,
+				instanceID: target.InstanceID,
+				status:     target.Status,
+				sequence:   message.Sequence,
+			}
+		}
+	}
+
+	if len(latestByHandle) == 0 {
+		return nil
+	}
+
+	sortedHandles := make([]string, 0, len(latestByHandle))
+	for handle := range latestByHandle {
+		sortedHandles = append(sortedHandles, handle)
+	}
+	slices.Sort(sortedHandles)
+
+	conditions := make([]protocol.ThreadStallCondition, 0, len(sortedHandles))
+	for _, handle := range sortedHandles {
+		candidate := latestByHandle[handle]
+		summary := fmt.Sprintf(
+			"@%s was mentioned in room #%d, but matching instance %s is %s and no live instance handles @%s",
+			candidate.handle,
+			candidate.sequence,
+			candidate.instanceID,
+			candidate.status,
+			candidate.handle,
+		)
+		conditions = append(conditions, protocol.ThreadStallCondition{
+			Kind:         protocol.StallKindMentionTargetReleased,
+			Summary:      summary,
+			RoomSequence: candidate.sequence,
+			Handle:       candidate.handle,
+			InstanceID:   candidate.instanceID,
+		})
+	}
+	return conditions
+}
+
+func hasUnacknowledgedReleasedMentionEvent(
+	state *store.State,
+	threadID string,
+	roomSequence int64,
+	handle string,
+	acknowledgedSequence int64,
+) bool {
+	events := state.ThreadEvents[threadID]
+	for index := len(events) - 1; index >= 0; index-- {
+		entry := events[index]
+		if entry.Type != "room.mention_target_released" || entry.Detail == nil {
+			continue
+		}
+		eventHandle, _ := entry.Detail["handle"].(string)
+		if eventHandle != handle {
+			continue
+		}
+		var eventRoomSequence int64
+		switch typed := entry.Detail["roomSequence"].(type) {
+		case int64:
+			eventRoomSequence = typed
+		case int:
+			eventRoomSequence = int64(typed)
+		case float64:
+			eventRoomSequence = int64(typed)
+		}
+		if eventRoomSequence == roomSequence {
+			return entry.Sequence > acknowledgedSequence
+		}
+	}
+	return false
 }
 
 func evaluateBlockedTasksCondition(state *store.State, threadID string) (protocol.ThreadStallCondition, bool) {
@@ -599,12 +751,22 @@ func computeThreadStallFingerprint(state *store.State, threadID string) string {
 	}
 	slices.Sort(runTokens)
 
+	var instanceTokens []string
+	for instanceID, instance := range state.Instances {
+		if instance.ThreadID != threadID {
+			continue
+		}
+		instanceTokens = append(instanceTokens, fmt.Sprintf("%s:%s", instanceID, instance.Status))
+	}
+	slices.Sort(instanceTokens)
+
 	var builder strings.Builder
-	fmt.Fprintf(&builder, "room=%d;event=%d;tasks=%s;runs=%s",
+	fmt.Fprintf(&builder, "room=%d;event=%d;tasks=%s;runs=%s;instances=%s",
 		roomHeadSequence,
 		activitySequence,
 		strings.Join(taskTokens, ","),
 		strings.Join(runTokens, ","),
+		strings.Join(instanceTokens, ","),
 	)
 	digest := sha256.Sum256([]byte(builder.String()))
 	return hex.EncodeToString(digest[:12])

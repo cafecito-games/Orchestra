@@ -302,6 +302,20 @@ func (service *Service) scheduleReadyTasks() {
 			}
 
 			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
+			if unavailableReason := permanentlyUnavailableTaskLeaseReasonInState(state, task, effectiveRequirements); unavailableReason != "" {
+				task.Status = "blocked"
+				task.BlockerKind = protocol.TaskBlockerKindWorkspaceLeaseUnavailable
+				task.BlockerReason = unavailableReason
+				task.PlacementDiagnostic = nil
+				task.UpdatedAt = nowText
+				state.Tasks[task.ID] = task
+				recomputeThreadTaskReadiness(state, task.ThreadID, nowText)
+				if thread, hasThread := state.Threads[task.ThreadID]; hasThread && !isCoordinatorOwnedTask(thread, task) {
+					summary := fmt.Sprintf("Task %q (%s) became blocked: %s", task.Title, task.ID, unavailableReason)
+					service.scheduleCoordinatorWakeInState(state, mutation, task.ThreadID, "task.blocked", summary, "", 0, nowText)
+				}
+				continue
+			}
 			effectiveOverride := task.PlacementOverride
 			if retainedLease, hasRetained := retainedWorkspaceLeaseForTask(state, task); hasRetained {
 				if effectiveOverride == nil {
@@ -562,7 +576,8 @@ func (service *Service) findReusableResident(
 			continue
 		}
 		hasExplicitWorkspaceTarget := requirements.Workspace != nil && (requirements.Workspace.Path != "" || requirements.Workspace.Repository != "" || requirements.Workspace.SourceLeaseID != "")
-		requiresResolvedWorkspace := hasExplicitWorkspaceTarget || (instance.AutoManaged && task.PlacementInstanceID == "")
+		usesPinnedLeaseWorkspace := task.PlacementInstanceID != "" && (hasRetainedLease || (requirements.Workspace != nil && requirements.Workspace.SourceLeaseID != ""))
+		requiresResolvedWorkspace := (hasExplicitWorkspaceTarget || (instance.AutoManaged && task.PlacementInstanceID == "")) && !usesPinnedLeaseWorkspace
 		if requiresResolvedWorkspace && allocation.Workspace != resolvedSourcePath {
 			continue
 		}
@@ -574,7 +589,8 @@ func (service *Service) findReusableResident(
 			candidateWorkspace = resolvedSourcePath
 		}
 		hasBinding := false
-		if hasRetainedLease {
+		switch {
+		case hasRetainedLease:
 			_, hasBinding = findIdleSessionBinding(
 				state,
 				instance.ID,
@@ -583,7 +599,18 @@ func (service *Service) findReusableResident(
 				allocation.Transport,
 				retainedLease.WorktreePath,
 			)
-		} else if requirements.Workspace == nil || (requirements.Workspace.Isolation == "" && requirements.Workspace.SourceLeaseID == "") {
+		case requirements.Workspace != nil && requirements.Workspace.SourceLeaseID != "":
+			if sourceLease, exists := state.WorkspaceLeases[strings.TrimSpace(requirements.Workspace.SourceLeaseID)]; exists && sourceLease.WorktreePath != "" {
+				_, hasBinding = findIdleSessionBinding(
+					state,
+					instance.ID,
+					allocation.ID,
+					allocation.HarnessID,
+					allocation.Transport,
+					sourceLease.WorktreePath,
+				)
+			}
+		case requirements.Workspace == nil || requirements.Workspace.Isolation == "":
 			_, hasBinding = findIdleSessionBinding(
 				state,
 				instance.ID,
@@ -679,7 +706,8 @@ func (service *Service) assignTaskToResident(
 	repositoryReport := state.RepositoryReports[node.ID]
 	workspaceRoot, resolvedSourcePath, _ := resolveTaskWorkspaceInState(state, task.ThreadID, node, repositoryReport, requirements)
 	hasExplicitWorkspaceTarget := requirements.Workspace != nil && (requirements.Workspace.Path != "" || requirements.Workspace.Repository != "" || requirements.Workspace.SourceLeaseID != "")
-	requiresResolvedWorkspace := hasExplicitWorkspaceTarget || (instance.AutoManaged && task.PlacementInstanceID == "")
+	usesPinnedLeaseWorkspace := task.PlacementInstanceID != "" && (task.RetainedLeaseID != "" || (requirements.Workspace != nil && requirements.Workspace.SourceLeaseID != ""))
+	requiresResolvedWorkspace := (hasExplicitWorkspaceTarget || (instance.AutoManaged && task.PlacementInstanceID == "")) && !usesPinnedLeaseWorkspace
 	if requiresResolvedWorkspace && resolvedSourcePath != "" {
 		workspacePath = resolvedSourcePath
 	} else if workspacePath == "" {
@@ -729,7 +757,8 @@ func (service *Service) assignTaskToResident(
 
 	var dispatchBindingPtr *protocol.DispatchSessionBinding
 	var bindingIDPtr *string
-	if leaseIDPtr == nil || reusedLease {
+	canResumeReadOnlyInspector := leaseGrantPtr != nil && leaseGrantPtr.ReadOnly && workspacePath != ""
+	if leaseIDPtr == nil || reusedLease || canResumeReadOnlyInspector {
 		if foundBinding, exists := findIdleSessionBinding(
 			state,
 			instance.ID,
@@ -750,26 +779,27 @@ func (service *Service) assignTaskToResident(
 	}
 
 	runRecord := protocol.Run{
-		ID:               runID,
-		ThreadID:         task.ThreadID,
-		InstanceID:       instance.ID,
-		AllocationID:     allocation.ID,
-		NodeID:           allocation.NodeID,
-		HarnessID:        allocation.HarnessID,
-		Model:            allocation.Model,
-		Workspace:        workspacePath,
-		Prompt:           prompt,
-		Status:           "queued",
-		Output:           "",
-		Depth:            depth,
-		ParentRunID:      parentRunID,
-		DispatchedAt:     &nowText,
-		CreatedAt:        nowText,
-		TaskID:           &taskID,
-		Attempt:          &attempt,
-		Transport:        allocation.Transport,
-		SessionBindingID: bindingIDPtr,
-		WorkspaceLeaseID: leaseIDPtr,
+		ID:                runID,
+		ThreadID:          task.ThreadID,
+		InstanceID:        instance.ID,
+		AllocationID:      allocation.ID,
+		NodeID:            allocation.NodeID,
+		HarnessID:         allocation.HarnessID,
+		Model:             allocation.Model,
+		Workspace:         workspacePath,
+		Prompt:            prompt,
+		Status:            "queued",
+		Output:            "",
+		Depth:             depth,
+		ParentRunID:       parentRunID,
+		DispatchedAt:      &nowText,
+		CreatedAt:         nowText,
+		TaskID:            &taskID,
+		Attempt:           &attempt,
+		Transport:         allocation.Transport,
+		SessionBindingID:  bindingIDPtr,
+		WorkspaceLeaseID:  leaseIDPtr,
+		WorkspaceReadOnly: leaseGrantPtr != nil && leaseGrantPtr.ReadOnly,
 	}
 	state.Runs[runID] = runRecord
 
@@ -1141,10 +1171,10 @@ func mergeProjectProfileRequirements(
 		if merged.Workspace.Repository == "" && profile.Repository != nil {
 			merged.Workspace.Repository = profile.Repository.URL
 		}
-		if merged.Workspace.BaseBranch == "" && profile.Repository != nil {
-			merged.Workspace.BaseBranch = profile.Repository.DefaultBranch
-		}
 		if merged.Workspace.SourceLeaseID == "" {
+			if merged.Workspace.BaseBranch == "" && profile.Repository != nil {
+				merged.Workspace.BaseBranch = profile.Repository.DefaultBranch
+			}
 			if merged.Workspace.Isolation == "" {
 				merged.Workspace.Isolation = profile.WorkspacePolicy.Isolation
 			}
@@ -1545,20 +1575,25 @@ func composeTaskPrompt(state *store.State, task protocol.Task) string {
 }
 
 func retainedWorkspaceLeaseForTask(state *store.State, task protocol.Task) (protocol.WorkspaceLease, bool) {
-	if task.RetainedLeaseID == "" {
-		return protocol.WorkspaceLease{}, false
+	if task.RetainedLeaseID != "" {
+		lease, exists := state.WorkspaceLeases[task.RetainedLeaseID]
+		if !exists {
+			return protocol.WorkspaceLease{}, false
+		}
+		if lease.Policy != protocol.WorkspaceIsolationGitWorktree || lease.ReadOnly || lease.SourceLeaseID != "" {
+			return protocol.WorkspaceLease{}, false
+		}
+		if lease.Status != "retained" && lease.Status != "released" {
+			return protocol.WorkspaceLease{}, false
+		}
+		return lease, true
 	}
-	lease, exists := state.WorkspaceLeases[task.RetainedLeaseID]
-	if !exists {
-		return protocol.WorkspaceLease{}, false
+	if task.Origin.Kind == "room-wake" &&
+		task.PlacementInstanceID != "" &&
+		(task.Requirements.Workspace == nil || strings.TrimSpace(task.Requirements.Workspace.SourceLeaseID) == "") {
+		return latestWorktreeLeaseForInstanceInState(state, task.ThreadID, task.PlacementInstanceID, false)
 	}
-	if lease.Policy != protocol.WorkspaceIsolationGitWorktree || lease.ReadOnly || lease.SourceLeaseID != "" {
-		return protocol.WorkspaceLease{}, false
-	}
-	if lease.Status != "retained" && lease.Status != "released" {
-		return protocol.WorkspaceLease{}, false
-	}
-	return lease, true
+	return protocol.WorkspaceLease{}, false
 }
 
 func countActiveRunsOnNode(state *store.State, nodeID string) int {

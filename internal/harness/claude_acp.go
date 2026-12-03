@@ -13,6 +13,7 @@ const (
 	claudeModeOption           = "mode"
 	claudeModelOption          = "model"
 	claudeManualPermissionMode = "default"
+	claudePlanPermissionMode   = "plan"
 	claudeAutoPermissionMode   = "auto"
 	claudeBypassPermissionMode = "bypassPermissions"
 )
@@ -38,7 +39,11 @@ func claudeACPProvider() ACPProvider {
 }
 
 func claudeSessionConfiguration(run protocol.Run, approvalPolicy string) []acp.ConfigurationSelection {
-	selections := []acp.ConfigurationSelection{{ID: claudeModeOption, Value: claudePermissionMode(approvalPolicy), Requirement: acp.ConfigurationPolicy}}
+	mode := claudePermissionMode(approvalPolicy)
+	if run.WorkspaceReadOnly {
+		mode = claudePlanPermissionMode
+	}
+	selections := []acp.ConfigurationSelection{{ID: claudeModeOption, Value: mode, Requirement: acp.ConfigurationPolicy}}
 	if run.Model != "" && run.Model != "default" {
 		selections = append(selections, acp.ConfigurationSelection{ID: claudeModelOption, Value: run.Model, Requirement: acp.ConfigurationRequested})
 	}

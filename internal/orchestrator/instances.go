@@ -1204,6 +1204,7 @@ func (service *Service) expireIdleInstances() {
 	now := service.now()
 	nowText := now.UTC().Format(time.RFC3339Nano)
 	_, _ = service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		activeThreads := map[string]bool{}
 		for _, instance := range state.Instances {
 			if instance.Status != "ready" && instance.Status != "idle" {
 				continue
@@ -1212,11 +1213,114 @@ func (service *Service) expireIdleInstances() {
 			if !parsed || expiresAt.After(now) {
 				continue
 			}
+			hasActiveWork, evaluated := activeThreads[instance.ThreadID]
+			if !evaluated {
+				hasActiveWork = threadHasActiveWorkInState(state, instance.ThreadID)
+				activeThreads[instance.ThreadID] = hasActiveWork
+			}
+			if hasActiveWork {
+				renewedExpiresAt := extendLeaseTimestamp(nowText, instance.Lease.IdleTimeoutSeconds)
+				instance.Lease.ExpiresAt = renewedExpiresAt
+				instance.UpdatedAt = nowText
+				state.Instances[instance.ID] = instance
+				if allocation, hasAllocation := state.ActiveAllocationForInstance(instance.ID); hasAllocation {
+					allocation.Lease.ExpiresAt = renewedExpiresAt
+					allocation.UpdatedAt = nowText
+					state.Allocations[allocation.ID] = allocation
+				}
+				continue
+			}
 			instanceCopy := instance
 			service.initiateInstanceReleaseInState(state, mutation, &instanceCopy, "drain", nowText)
 		}
 		return nil
 	})
+}
+
+func threadHasActiveWorkInState(state *store.State, threadID string) bool {
+	if state == nil || threadID == "" {
+		return false
+	}
+	thread, exists := state.Threads[threadID]
+	if !exists || thread.Status != "open" {
+		return false
+	}
+	for _, runRecord := range state.Runs {
+		if runRecord.ThreadID == threadID && protocol.IsActiveRunStatus(runRecord.Status) {
+			return true
+		}
+	}
+	for _, task := range state.Tasks {
+		if task.ThreadID != threadID {
+			continue
+		}
+		switch task.Status {
+		case "running":
+			return true
+		case "ready":
+			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
+			if permanentlyUnavailableTaskLeaseReasonInState(state, task, effectiveRequirements) == "" {
+				return true
+			}
+		case "pending":
+			if isPendingTaskActivelyWaiting(state, task, map[string]bool{}) {
+				return true
+			}
+		}
+	}
+	for _, instance := range state.Instances {
+		if instance.ThreadID != threadID {
+			continue
+		}
+		if instance.Status == "busy" || instance.Status == "provisioning" || instance.Status == "requested" {
+			return true
+		}
+	}
+	return false
+}
+
+func isPendingTaskActivelyWaiting(state *store.State, task protocol.Task, visited map[string]bool) bool {
+	if visited[task.ID] {
+		return false
+	}
+	visited[task.ID] = true
+	defer delete(visited, task.ID)
+
+	if len(task.Dependencies) == 0 {
+		return true
+	}
+	for _, dependency := range task.Dependencies {
+		dependencyTask, exists := state.Tasks[dependency.TaskID]
+		if !exists {
+			return false
+		}
+		if dependency.Policy == "allow-failure" {
+			if protocol.IsTerminalTaskStatus(dependencyTask.Status) {
+				continue
+			}
+		} else if dependencyTask.Status == "completed" {
+			continue
+		}
+
+		switch dependencyTask.Status {
+		case "running":
+			continue
+		case "ready":
+			effectiveRequirements := mergeProjectProfileRequirements(state, dependencyTask.Requirements)
+			if permanentlyUnavailableTaskLeaseReasonInState(state, dependencyTask, effectiveRequirements) != "" {
+				return false
+			}
+		case "pending":
+			if !isPendingTaskActivelyWaiting(state, dependencyTask, visited) {
+				return false
+			}
+		case "blocked", "failed", "cancelled":
+			return false
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func extendLeaseTimestamp(nowText string, timeoutSeconds int) string {

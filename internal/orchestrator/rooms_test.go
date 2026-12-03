@@ -436,26 +436,40 @@ func TestRoomSafePointsWaitEventsUpdateTaskGateAndEndOfTurnFollowUp(t *testing.T
 		Output: &turnOneOutput,
 	})
 
+	var sessionTaskSnapshot protocol.Task
+	var sessionFollowUpTask protocol.Task
 	var dispatchedSessionMessage protocol.MasterControlMessage
 	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		task := state.Tasks[sessionTaskID]
-		require.Equal(t, "ready", task.Status)
-		require.Equal(t, int64(1), task.NudgedAtRoomSequence)
-		require.Equal(t, "inst-session", task.PreferredInstanceID)
-
-		effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
-		instance := state.Instances["inst-session"]
-		allocation := state.Allocations["alloc-session"]
-		dispatchedSessionMessage = service.assignTaskToResident(state, &task, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		sessionTaskSnapshot = state.Tasks[sessionTaskID]
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == sessionTaskID {
+				sessionFollowUpTask = candidate
+				break
+			}
+		}
+		if sessionFollowUpTask.ID != "" {
+			effectiveRequirements := mergeProjectProfileRequirements(state, sessionFollowUpTask.Requirements)
+			instance := state.Instances["inst-session"]
+			allocation := state.Allocations["alloc-session"]
+			dispatchedSessionMessage = service.assignTaskToResident(state, &sessionFollowUpTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		}
 		return nil
 	})
 	require.NoError(t, err)
+	require.Equal(t, "completed", sessionTaskSnapshot.Status)
+	require.Equal(t, int64(1), sessionTaskSnapshot.NudgedAtRoomSequence)
+	require.NotEmpty(t, sessionFollowUpTask.ID, "expected lightweight room-wake follow-up task")
+	require.Equal(t, "inst-session", sessionFollowUpTask.PlacementInstanceID)
+	require.Equal(t, "inst-session", sessionFollowUpTask.PreferredInstanceID)
+	require.Equal(t, 1, sessionFollowUpTask.MaxAttempts)
 	require.NotNil(t, dispatchedSessionMessage.SessionBinding)
 	require.Equal(t, "prov-sess-42", dispatchedSessionMessage.SessionBinding.ProviderSessionID)
 	require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "read_room")
+	require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "Do NOT re-run")
+	require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "Switch output format to YAML")
 
 	followUpSessionCaller := CallerIdentity{
-		Kind: "run", RunID: dispatchedSessionMessage.RunID, TaskID: sessionTaskID, ThreadID: thread.ID, InstanceID: "inst-session",
+		Kind: "run", RunID: dispatchedSessionMessage.RunID, TaskID: sessionFollowUpTask.ID, ThreadID: thread.ID, InstanceID: "inst-session",
 	}
 	_, err = service.ReadRoom(followUpSessionCaller, ReadRoomInput{})
 	require.NoError(t, err)
@@ -466,7 +480,8 @@ func TestRoomSafePointsWaitEventsUpdateTaskGateAndEndOfTurnFollowUp(t *testing.T
 		Output: &followUpOutput,
 	})
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		require.Equal(t, "completed", state.Tasks[sessionTaskID].Status)
+		assert.Equal(t, "completed", state.Tasks[sessionTaskID].Status)
+		assert.Equal(t, "completed", state.Tasks[sessionFollowUpTask.ID].Status)
 		return nil
 	}))
 
@@ -477,22 +492,33 @@ func TestRoomSafePointsWaitEventsUpdateTaskGateAndEndOfTurnFollowUp(t *testing.T
 		Output: &fallbackTurnOneOutput,
 	})
 
+	var fallbackTaskSnapshot protocol.Task
+	var fallbackFollowUpTask protocol.Task
 	var dispatchedFallbackMessage protocol.MasterControlMessage
 	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		task := state.Tasks[fallbackTaskID]
-		require.Equal(t, "ready", task.Status)
-		require.Equal(t, int64(1), task.NudgedAtRoomSequence)
-
-		effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
-		instance := state.Instances["inst-fallback"]
-		allocation := state.Allocations["alloc-fallback"]
-		dispatchedFallbackMessage = service.assignTaskToResident(state, &task, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		fallbackTaskSnapshot = state.Tasks[fallbackTaskID]
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == fallbackTaskID {
+				fallbackFollowUpTask = candidate
+				break
+			}
+		}
+		if fallbackFollowUpTask.ID != "" {
+			effectiveRequirements := mergeProjectProfileRequirements(state, fallbackFollowUpTask.Requirements)
+			instance := state.Instances["inst-fallback"]
+			allocation := state.Allocations["alloc-fallback"]
+			dispatchedFallbackMessage = service.assignTaskToResident(state, &fallbackFollowUpTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		}
 		return nil
 	})
 	require.NoError(t, err)
+	require.Equal(t, "completed", fallbackTaskSnapshot.Status)
+	require.Equal(t, int64(1), fallbackTaskSnapshot.NudgedAtRoomSequence)
+	require.NotEmpty(t, fallbackFollowUpTask.ID, "expected lightweight room-wake follow-up task for native CLI fallback")
 	require.Nil(t, dispatchedFallbackMessage.SessionBinding)
 	require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "fallback draft output")
 	require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "read_room")
+	require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "Do NOT re-run")
 
 	ignoredOutput := "finished follow-up without calling read_room"
 	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
@@ -501,7 +527,15 @@ func TestRoomSafePointsWaitEventsUpdateTaskGateAndEndOfTurnFollowUp(t *testing.T
 		Output: &ignoredOutput,
 	})
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		require.Equal(t, "completed", state.Tasks[fallbackTaskID].Status)
+		assert.Equal(t, "completed", state.Tasks[fallbackTaskID].Status)
+		assert.Equal(t, "completed", state.Tasks[fallbackFollowUpTask.ID].Status)
+		wakeCount := 0
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.PlacementInstanceID == "inst-fallback" {
+				wakeCount++
+			}
+		}
+		assert.Equal(t, 1, wakeCount, "single-shot follow-up must not spawn another wake task")
 		return nil
 	}))
 
@@ -712,20 +746,31 @@ func TestRoomMirrorRecoverySingleShotNudgeRetryBoundAndAuthorRedaction(t *testin
 		Output: &turnOneOutput,
 	})
 
+	var originalTaskSnapshot protocol.Task
+	var followUpWakeTask protocol.Task
 	var dispatchedFollowUp protocol.MasterControlMessage
 	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		task := state.Tasks[taskID]
-		require.Equal(t, "ready", task.Status)
-		require.Equal(t, 1, task.AttemptCount)
-		require.Equal(t, 2, task.MaxAttempts)
-
-		effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
-		instance := state.Instances["inst-bound"]
-		allocation := state.Allocations["alloc-bound"]
-		dispatchedFollowUp = service.assignTaskToResident(state, &task, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		originalTaskSnapshot = state.Tasks[taskID]
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == taskID {
+				followUpWakeTask = candidate
+				break
+			}
+		}
+		if followUpWakeTask.ID != "" {
+			effectiveRequirements := mergeProjectProfileRequirements(state, followUpWakeTask.Requirements)
+			instance := state.Instances["inst-bound"]
+			allocation := state.Allocations["alloc-bound"]
+			dispatchedFollowUp = service.assignTaskToResident(state, &followUpWakeTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		}
 		return nil
 	})
 	require.NoError(t, err)
+	require.Equal(t, "completed", originalTaskSnapshot.Status)
+	require.Equal(t, 1, originalTaskSnapshot.AttemptCount)
+	require.Equal(t, int64(3), originalTaskSnapshot.NudgedAtRoomSequence)
+	require.NotEmpty(t, followUpWakeTask.ID)
+	require.Equal(t, 1, followUpWakeTask.MaxAttempts)
 
 	failureDiagnostic := "transient transport failure on follow-up turn"
 	service.handleRunFailed("node-bound", protocol.SlaveControlMessage{
@@ -735,10 +780,14 @@ func TestRoomMirrorRecoverySingleShotNudgeRetryBoundAndAuthorRedaction(t *testin
 	}, true)
 
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		task := state.Tasks[taskID]
-		require.Equal(t, "failed", task.Status)
-		require.Equal(t, 2, task.AttemptCount)
-		require.Equal(t, 2, task.MaxAttempts)
+		originalTask := state.Tasks[taskID]
+		assert.Equal(t, "completed", originalTask.Status)
+		assert.Equal(t, 1, originalTask.AttemptCount)
+
+		wakeTask := state.Tasks[followUpWakeTask.ID]
+		assert.Equal(t, "failed", wakeTask.Status)
+		assert.Equal(t, 1, wakeTask.AttemptCount)
+		assert.Equal(t, 1, wakeTask.MaxAttempts)
 		return nil
 	}))
 

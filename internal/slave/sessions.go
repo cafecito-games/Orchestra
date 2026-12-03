@@ -297,8 +297,12 @@ func (session *runSession) execute(
 	}
 
 	var startedOnce sync.Once
+	runForInvocation := session.run
+	if dispatchedLease != nil && dispatchedLease.ReadOnly {
+		runForInvocation.WorkspaceReadOnly = true
+	}
 	invocation := harness.Invocation{
-		Run:               session.run,
+		Run:               runForInvocation,
 		SystemPrompt:      systemPrompt,
 		Workspace:         workingDirectory,
 		MCP:               mcpGrant,
