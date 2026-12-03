@@ -38,9 +38,10 @@ const (
 )
 
 const (
-	ApprovalPolicyManual = "manual"
-	ApprovalPolicyAuto   = "auto"
-	ApprovalPolicyBypass = "bypass"
+	ApprovalPolicyManual       = "manual"
+	ApprovalPolicyAutoReadOnly = "auto-read-only"
+	ApprovalPolicyAuto         = "auto"
+	ApprovalPolicyBypass       = "bypass"
 )
 
 const (
@@ -53,12 +54,111 @@ var (
 	HarnessIDs               = []string{HarnessClaudeCLI, HarnessCodexCLI, HarnessOpenCodeCLI, HarnessAntigravityCLI}
 	TransportFallbackReasons = []string{FallbackACPAdapterUnavailable, FallbackACPProtocolIncompatible, FallbackACPCapabilityMissing, FallbackACPMCPUnavailable}
 	ACPAdapterSources        = []string{ACPAdapterSourceSetupLedger, ACPAdapterSourceAdministrator, ACPAdapterSourceBuiltIn, ACPAdapterSourceExternal}
-	ApprovalPolicies         = []string{ApprovalPolicyManual, ApprovalPolicyAuto, ApprovalPolicyBypass}
+	ApprovalPolicies         = []string{ApprovalPolicyManual, ApprovalPolicyAutoReadOnly, ApprovalPolicyAuto, ApprovalPolicyBypass}
 	NodeKinds                = []string{"local", "home-server", "cloud"}
 	NodeStatuses             = []string{"online", "offline", "busy", "updating"}
 	NodeUpdateStatuses       = []string{"queued", "downloading", "draining", "restarting", "succeeded", "up-to-date", "skipped", "failed"}
 	AuthModes                = []string{"local-subscription", "local-account", "api", "none"}
 )
+
+// NormalizeApprovalPolicy returns the canonical policy name, defaulting empty values to manual.
+func NormalizeApprovalPolicy(policy string) string {
+	if policy == "" {
+		return ApprovalPolicyManual
+	}
+	return policy
+}
+
+// ApprovalPolicyRank returns the permissiveness rank of an approval policy, or -1 if unknown.
+func ApprovalPolicyRank(policy string) int {
+	switch NormalizeApprovalPolicy(policy) {
+	case ApprovalPolicyManual:
+		return 0
+	case ApprovalPolicyAutoReadOnly:
+		return 1
+	case ApprovalPolicyAuto:
+		return 2
+	case ApprovalPolicyBypass:
+		return 3
+	default:
+		return -1
+	}
+}
+
+// ApprovalPolicyPermits reports whether a worker host configured with hostPolicy
+// permits a run or instance requesting requestedPolicy.
+func ApprovalPolicyPermits(hostPolicy, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return ApprovalPolicyRank(hostPolicy) >= 0
+	}
+	hostRank := ApprovalPolicyRank(hostPolicy)
+	requestedRank := ApprovalPolicyRank(requestedPolicy)
+	return hostRank >= 0 && requestedRank >= 0 && requestedRank <= hostRank
+}
+
+// HarnessProfilePermitsApprovalPolicy reports whether a worker harness profile can safely
+// enforce requestedPolicy. An empty requestedPolicy inherits the worker's default policy.
+// When requestedPolicy differs from the worker's advertised default policy, the worker must
+// advertise SupportsApprovalPolicyOverride so legacy workers that ignore Run.ApprovalPolicy
+// cannot silently execute under a different policy.
+func HarnessProfilePermitsApprovalPolicy(profile HarnessProfile, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return ApprovalPolicyRank(profile.ApprovalPolicy) >= 0
+	}
+	if !ApprovalPolicyPermits(profile.ApprovalPolicy, requestedPolicy) {
+		return false
+	}
+	hostDefault := NormalizeApprovalPolicy(profile.ApprovalPolicy)
+	if requestedPolicy != hostDefault && !profile.SupportsApprovalPolicyOverride {
+		return false
+	}
+	return true
+}
+
+// TransportSupportsApprovalPolicy reports whether harnessID running over transport
+// can enforce approvalPolicy.
+func TransportSupportsApprovalPolicy(harnessID, transport, approvalPolicy string) bool {
+	if approvalPolicy != ApprovalPolicyAutoReadOnly {
+		return true
+	}
+	return transport == TransportACP && harnessID != HarnessAntigravityCLI
+}
+
+// TransportSupportsRequestedApprovalPolicy reports whether harnessID running over transport
+// can enforce an explicitly requested approvalPolicy override. Neither native CLI transports
+// nor the built-in Antigravity ACP bridge emit interactive Orchestra permission callbacks, so
+// explicit manual and auto-read-only overrides require an ACP transport that supports them.
+func TransportSupportsRequestedApprovalPolicy(harnessID, transport, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return true
+	}
+	if !TransportSupportsApprovalPolicy(harnessID, transport, requestedPolicy) {
+		return false
+	}
+	if requestedPolicy == ApprovalPolicyManual {
+		return transport == TransportACP && harnessID != HarnessAntigravityCLI
+	}
+	return true
+}
+
+// EffectiveApprovalPolicy resolves the approval policy for a run given the worker host ceiling
+// and an optional per-instance or per-task requested policy.
+func EffectiveApprovalPolicy(hostPolicy, requestedPolicy string) (string, error) {
+	normalizedHost := NormalizeApprovalPolicy(hostPolicy)
+	if ApprovalPolicyRank(normalizedHost) < 0 {
+		return "", fmt.Errorf("unknown host approvalPolicy %q", hostPolicy)
+	}
+	if requestedPolicy == "" {
+		return normalizedHost, nil
+	}
+	if ApprovalPolicyRank(requestedPolicy) < 0 {
+		return "", fmt.Errorf("unknown approvalPolicy %q", requestedPolicy)
+	}
+	if !ApprovalPolicyPermits(normalizedHost, requestedPolicy) {
+		return "", fmt.Errorf("requested approvalPolicy %q exceeds worker ceiling %q", requestedPolicy, normalizedHost)
+	}
+	return requestedPolicy, nil
+}
 
 type AcpPromptCapabilities struct {
 	Image           bool `json:"image"`
@@ -148,16 +248,17 @@ func (selection RunTransportSelection) Validate() error {
 }
 
 type HarnessProfile struct {
-	ID             string                `json:"id"`
-	Label          string                `json:"label"`
-	Description    string                `json:"description"`
-	Available      bool                  `json:"available"`
-	Binary         string                `json:"binary,omitempty"`
-	AuthMode       string                `json:"authMode"`
-	Models         []string              `json:"models"`
-	Transports     []string              `json:"transports,omitempty"`
-	ACP            *AcpAgentCapabilities `json:"acp,omitempty"`
-	ApprovalPolicy string                `json:"approvalPolicy,omitempty"`
+	ID                             string                `json:"id"`
+	Label                          string                `json:"label"`
+	Description                    string                `json:"description"`
+	Available                      bool                  `json:"available"`
+	Binary                         string                `json:"binary,omitempty"`
+	AuthMode                       string                `json:"authMode"`
+	Models                         []string              `json:"models"`
+	Transports                     []string              `json:"transports,omitempty"`
+	ACP                            *AcpAgentCapabilities `json:"acp,omitempty"`
+	ApprovalPolicy                 string                `json:"approvalPolicy,omitempty"`
+	SupportsApprovalPolicyOverride bool                  `json:"supportsApprovalPolicyOverride,omitempty"`
 }
 
 func (profile HarnessProfile) Validate() error {

@@ -25,8 +25,24 @@ type SubmittedTaskSpec struct {
 	MaxAttempts       int                            `json:"maxAttempts,omitempty"`
 	Dependencies      []SubmittedDependency          `json:"dependencies,omitempty"`
 	Requirements      protocol.ExecutionRequirements `json:"requirements"`
+	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
+	Pin               *protocol.PlacementOverride    `json:"pin,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
+}
+
+func (specification *SubmittedTaskSpec) UnmarshalJSON(data []byte) error {
+	type alias SubmittedTaskSpec
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Requirements.Workspace != nil {
+		decoded.Requirements.Workspace.ExplicitReadOnly = !decoded.Requirements.Workspace.Writable &&
+			rawRequirementsWorkspaceHasExplicitWritableFalse(data)
+	}
+	*specification = SubmittedTaskSpec(decoded)
+	return nil
 }
 
 type SubmitTasksInput struct {
@@ -50,8 +66,44 @@ type DelegateTaskInput struct {
 	MaxAttempts       int                            `json:"maxAttempts,omitempty"`
 	Dependencies      []SubmittedDependency          `json:"dependencies,omitempty"`
 	Requirements      protocol.ExecutionRequirements `json:"requirements"`
+	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
+	Pin               *protocol.PlacementOverride    `json:"pin,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
+}
+
+func (input *DelegateTaskInput) UnmarshalJSON(data []byte) error {
+	type alias DelegateTaskInput
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Requirements.Workspace != nil {
+		decoded.Requirements.Workspace.ExplicitReadOnly = !decoded.Requirements.Workspace.Writable &&
+			rawRequirementsWorkspaceHasExplicitWritableFalse(data)
+	}
+	*input = DelegateTaskInput(decoded)
+	return nil
+}
+
+func rawRequirementsWorkspaceHasExplicitWritableFalse(rawPayload []byte) bool {
+	var envelope struct {
+		Requirements struct {
+			Workspace map[string]json.RawMessage `json:"workspace"`
+		} `json:"requirements"`
+	}
+	if err := json.Unmarshal(rawPayload, &envelope); err != nil {
+		return false
+	}
+	rawWritable, hasWritable := envelope.Requirements.Workspace["writable"]
+	if !hasWritable {
+		return false
+	}
+	var parsed *bool
+	if err := json.Unmarshal(rawWritable, &parsed); err != nil {
+		return false
+	}
+	return parsed != nil && !*parsed
 }
 
 type TaskCompletionInput struct {
@@ -183,6 +235,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 		ThreadID: threadID,
 		Tasks:    input.Tasks,
 	})
+	legacyDigest := legacySubmitTasksDigest(threadID, input.Tasks)
 
 	var result SubmitTasksResult
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
@@ -191,7 +244,9 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
 		}
 		if existingReceipt, found := state.TaskSubmissions[receiptKey]; found {
-			if existingReceipt.Digest != digest {
+			digestMatches := existingReceipt.Digest == digest ||
+				(existingReceipt.DigestVersion < protocol.CurrentReceiptDigestVersion && existingReceipt.Digest == legacyDigest)
+			if !digestMatches {
 				return conflictError("idempotency_conflict", "idempotencyKey was already used with a different task batch")
 			}
 			tasks := make([]protocol.Task, 0, len(existingReceipt.TaskIDs))
@@ -337,18 +392,58 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				if executionMode != protocol.TaskExecutionModeClaimable {
 					return invalidRequest(fmt.Sprintf("task[%d] relay mode only supports executionMode %q", index, protocol.TaskExecutionModeClaimable))
 				}
-				if taskSpecification.InstanceID != "" || taskSpecification.PlacementOverride != nil || taskSpecification.Requirements.Workspace != nil {
+				if taskSpecification.InstanceID != "" || taskSpecification.PlacementOverride != nil || taskSpecification.Pin != nil || taskSpecification.Requirements.Workspace != nil {
 					return forbiddenError(fmt.Sprintf("task[%d] remote execution placement and workspace mutations are unavailable in relay mode", index))
 				}
 			}
 
-			placementInstanceID := taskSpecification.InstanceID
-			if placementInstanceID == "" && taskSpecification.PlacementOverride != nil && taskSpecification.PlacementOverride.InstanceID != "" {
-				placementInstanceID = taskSpecification.PlacementOverride.InstanceID
+			var effectivePlacementOverride *protocol.PlacementOverride
+			if taskSpecification.PlacementOverride != nil {
+				overrideCopy := *taskSpecification.PlacementOverride
+				effectivePlacementOverride = &overrideCopy
 			}
-			if executionMode == protocol.TaskExecutionModeClaimable && (placementInstanceID != "" || taskSpecification.PlacementOverride != nil) {
+			if taskSpecification.Pin != nil {
+				if effectivePlacementOverride == nil {
+					pinCopy := *taskSpecification.Pin
+					effectivePlacementOverride = &pinCopy
+				} else {
+					if taskSpecification.Pin.InstanceID != "" {
+						if effectivePlacementOverride.InstanceID != "" && effectivePlacementOverride.InstanceID != taskSpecification.Pin.InstanceID {
+							return invalidRequest(fmt.Sprintf("task[%d] pin.instanceId conflicts with placementOverride.instanceId", index))
+						}
+						effectivePlacementOverride.InstanceID = taskSpecification.Pin.InstanceID
+					}
+					if taskSpecification.Pin.NodeID != "" {
+						if effectivePlacementOverride.NodeID != "" && effectivePlacementOverride.NodeID != taskSpecification.Pin.NodeID {
+							return invalidRequest(fmt.Sprintf("task[%d] pin.nodeId conflicts with placementOverride.nodeId", index))
+						}
+						effectivePlacementOverride.NodeID = taskSpecification.Pin.NodeID
+					}
+				}
+			}
+
+			placementInstanceID := taskSpecification.InstanceID
+			if effectivePlacementOverride != nil && effectivePlacementOverride.InstanceID != "" {
+				if placementInstanceID != "" && placementInstanceID != effectivePlacementOverride.InstanceID {
+					return invalidRequest(fmt.Sprintf("task[%d] instanceId conflicts with pin/placementOverride instanceId", index))
+				}
+				if placementInstanceID == "" {
+					placementInstanceID = effectivePlacementOverride.InstanceID
+				}
+			}
+			if executionMode == protocol.TaskExecutionModeClaimable && (placementInstanceID != "" || effectivePlacementOverride != nil) {
 				return invalidRequest(fmt.Sprintf("task[%d] claimable tasks cannot specify instanceId or placementOverride", index))
 			}
+			taskApprovalPolicy, approvalPolicyErr := resolveRequestedApprovalPolicy(
+				taskSpecification.ApprovalPolicy,
+				taskSpecification.Requirements.ApprovalPolicy,
+			)
+			if approvalPolicyErr != nil {
+				return invalidRequest(fmt.Sprintf("task[%d] %v", index, approvalPolicyErr))
+			}
+			taskRequirements := taskSpecification.Requirements
+			taskRequirements.ApprovalPolicy = taskApprovalPolicy
+
 			if placementInstanceID != "" {
 				pinnedInstance, instanceExists := state.Instances[placementInstanceID]
 				if !instanceExists || pinnedInstance.ThreadID != threadID {
@@ -357,15 +452,63 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				if protocol.IsTerminalInstanceStatus(pinnedInstance.Status) || pinnedInstance.Status == "draining" {
 					return conflictError("instance_unavailable", fmt.Sprintf("pinned instance %s is %s", placementInstanceID, pinnedInstance.Status))
 				}
-			}
-
-			if taskSpecification.Requirements.ProjectProfileID != "" {
-				if _, profileExists := state.ProjectProfiles[taskSpecification.Requirements.ProjectProfileID]; !profileExists {
-					return invalidRequest(fmt.Sprintf("task[%d] references unknown projectProfileId %q", index, taskSpecification.Requirements.ProjectProfileID))
+				effectiveTaskPolicy := mergeProjectProfileRequirements(state, taskRequirements).ApprovalPolicy
+				if effectiveTaskPolicy != "" {
+					if pinnedInstance.Requirements.ApprovalPolicy != nil && *pinnedInstance.Requirements.ApprovalPolicy != "" &&
+						!protocol.ApprovalPolicyPermits(*pinnedInstance.Requirements.ApprovalPolicy, effectiveTaskPolicy) {
+						return invalidRequest(fmt.Sprintf(
+							"task[%d] requested approvalPolicy %q exceeds pinned instance %s approvalPolicy %q",
+							index,
+							effectiveTaskPolicy,
+							placementInstanceID,
+							*pinnedInstance.Requirements.ApprovalPolicy,
+						))
+					}
+					if allocation, hasAllocation := state.ActiveAllocationForInstance(placementInstanceID); hasAllocation {
+						if node, nodeExists := state.Nodes[allocation.NodeID]; nodeExists {
+							profile, hasProfile := nodeHarnessProfile(node, allocation.HarnessID)
+							hostPolicy := protocol.NormalizeApprovalPolicy(profile.ApprovalPolicy)
+							if !hasProfile || !protocol.ApprovalPolicyPermits(hostPolicy, effectiveTaskPolicy) {
+								return invalidRequest(fmt.Sprintf(
+									"task[%d] requested approvalPolicy %q exceeds node %s harness %s ceiling %q",
+									index,
+									effectiveTaskPolicy,
+									allocation.NodeID,
+									allocation.HarnessID,
+									hostPolicy,
+								))
+							}
+							if !protocol.HarnessProfilePermitsApprovalPolicy(profile, effectiveTaskPolicy) {
+								return invalidRequest(fmt.Sprintf(
+									"task[%d] requested approvalPolicy %q differs from node %s harness %s default %q and worker does not support per-run approvalPolicy overrides",
+									index,
+									effectiveTaskPolicy,
+									allocation.NodeID,
+									allocation.HarnessID,
+									hostPolicy,
+								))
+							}
+							if !protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, effectiveTaskPolicy) {
+								return invalidRequest(fmt.Sprintf(
+									"task[%d] requested approvalPolicy %q is not supported by harness %s over transport %s",
+									index,
+									effectiveTaskPolicy,
+									allocation.HarnessID,
+									allocation.Transport,
+								))
+							}
+						}
+					}
 				}
 			}
 
-			for toolID, constraintRaw := range taskSpecification.Requirements.Toolchains {
+			if taskRequirements.ProjectProfileID != "" {
+				if _, profileExists := state.ProjectProfiles[taskRequirements.ProjectProfileID]; !profileExists {
+					return invalidRequest(fmt.Sprintf("task[%d] references unknown projectProfileId %q", index, taskRequirements.ProjectProfileID))
+				}
+			}
+
+			for toolID, constraintRaw := range taskRequirements.Toolchains {
 				if !protocol.LabelOrAcceleratorPattern.MatchString(toolID) {
 					return invalidRequest(fmt.Sprintf("task[%d] toolchain id %q is invalid", index, toolID))
 				}
@@ -374,7 +517,9 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				}
 			}
 
-			if workspaceErr := validateSubmittedTaskWorkspaceInState(state, threadID, index, taskSpecification, placementInstanceID); workspaceErr != nil {
+			validatedSpecification := taskSpecification
+			validatedSpecification.PlacementOverride = effectivePlacementOverride
+			if workspaceErr := validateSubmittedTaskWorkspaceInState(state, threadID, index, validatedSpecification, placementInstanceID); workspaceErr != nil {
 				return workspaceErr
 			}
 
@@ -392,8 +537,8 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				AttemptCount:        0,
 				MaxAttempts:         maxAttempts,
 				Dependencies:        dependencies,
-				Requirements:        taskSpecification.Requirements,
-				PlacementOverride:   taskSpecification.PlacementOverride,
+				Requirements:        taskRequirements,
+				PlacementOverride:   effectivePlacementOverride,
 				PlacementInstanceID: placementInstanceID,
 				CreatedAt:           nowText,
 				UpdatedAt:           nowText,
@@ -430,6 +575,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			SourceKey:      sourceKey,
 			IdempotencyKey: idempotencyKey,
 			Digest:         digest,
+			DigestVersion:  protocol.CurrentReceiptDigestVersion,
 			TaskIDs:        provisionalIDs,
 			ClientTaskMap:  savedClientMap,
 			CreatedAt:      nowText,
@@ -486,7 +632,9 @@ func (service *Service) DelegateTask(caller CallerIdentity, input DelegateTaskIn
 			MaxAttempts:       input.MaxAttempts,
 			Dependencies:      input.Dependencies,
 			Requirements:      input.Requirements,
+			ApprovalPolicy:    input.ApprovalPolicy,
 			PlacementOverride: input.PlacementOverride,
+			Pin:               input.Pin,
 			InstanceID:        input.InstanceID,
 		}},
 	})
@@ -1579,4 +1727,23 @@ func sortedTaskIDs(state *store.State, threadID string) []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+func legacySubmitTasksDigest(threadID string, tasks []SubmittedTaskSpec) string {
+	normalizedTasks := make([]SubmittedTaskSpec, len(tasks))
+	for index, taskSpecification := range tasks {
+		normalizedTasks[index] = taskSpecification
+		if taskSpecification.Requirements.Workspace != nil {
+			workspaceCopy := *taskSpecification.Requirements.Workspace
+			workspaceCopy.ExplicitReadOnly = false
+			normalizedTasks[index].Requirements.Workspace = &workspaceCopy
+		}
+	}
+	return canonicalDigest(struct {
+		ThreadID string              `json:"threadId"`
+		Tasks    []SubmittedTaskSpec `json:"tasks"`
+	}{
+		ThreadID: threadID,
+		Tasks:    normalizedTasks,
+	})
 }

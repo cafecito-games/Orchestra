@@ -565,6 +565,24 @@ func (service *Service) findReusableResident(
 		if len(requirements.Transports) > 0 && !slices.Contains(requirements.Transports, allocation.Transport) {
 			continue
 		}
+		instancePolicy := ""
+		if instance.Requirements.ApprovalPolicy != nil {
+			instancePolicy = *instance.Requirements.ApprovalPolicy
+		}
+		requestedRunPolicy := effectiveRunRequestedApprovalPolicy(requirements, instance)
+		if requirements.ApprovalPolicy != "" && instancePolicy != "" &&
+			!protocol.ApprovalPolicyPermits(instancePolicy, requirements.ApprovalPolicy) {
+			continue
+		}
+		if requestedRunPolicy != "" && !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requestedRunPolicy) {
+			continue
+		}
+		effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(nodeHarnessApprovalPolicy(node, allocation.HarnessID), requestedRunPolicy)
+		if policyErr != nil ||
+			!protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) ||
+			!protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
+			continue
+		}
 
 		report := state.CapabilityReports[node.ID]
 		if reason := checkNodeCapabilities(node, report, requirements); reason != "" {
@@ -797,6 +815,8 @@ func (service *Service) assignTaskToResident(
 		TaskID:            &taskID,
 		Attempt:           &attempt,
 		Transport:         allocation.Transport,
+		ApprovalPolicy:    effectiveRunRequestedApprovalPolicy(requirements, *instance),
+		ReadOnlyWorkspace: isRunReadOnlyWorkspace(requirements, *instance, leaseGrantPtr),
 		SessionBindingID:  bindingIDPtr,
 		WorkspaceLeaseID:  leaseIDPtr,
 		WorkspaceReadOnly: leaseGrantPtr != nil && leaseGrantPtr.ReadOnly,
@@ -972,6 +992,8 @@ func (service *Service) selectOfferingForRequirements(
 		}
 
 		nodeMatchedOffering := false
+		approvalPolicyRejected := false
+		rejectedApprovalPolicy := effectiveRequirements.ApprovalPolicy
 		for _, harnessProfile := range node.Harnesses {
 			if !harnessProfile.Available {
 				continue
@@ -985,8 +1007,28 @@ func (service *Service) selectOfferingForRequirements(
 				continue
 			}
 
-			selectedTransport := chooseTransport(harnessProfile, effectiveRequirements)
+			if chooseTransport(harnessProfile, effectiveRequirements, "", "") == "" {
+				continue
+			}
+
+			if effectiveRequirements.ApprovalPolicy != "" &&
+				!protocol.HarnessProfilePermitsApprovalPolicy(harnessProfile, effectiveRequirements.ApprovalPolicy) {
+				approvalPolicyRejected = true
+				continue
+			}
+
+			effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(harnessProfile.ApprovalPolicy, effectiveRequirements.ApprovalPolicy)
+			if policyErr != nil {
+				approvalPolicyRejected = true
+				continue
+			}
+
+			selectedTransport := chooseTransport(harnessProfile, effectiveRequirements, effectivePolicy, effectiveRequirements.ApprovalPolicy)
 			if selectedTransport == "" {
+				approvalPolicyRejected = true
+				if rejectedApprovalPolicy == "" {
+					rejectedApprovalPolicy = effectivePolicy
+				}
 				continue
 			}
 
@@ -1004,9 +1046,17 @@ func (service *Service) selectOfferingForRequirements(
 			})
 		}
 
-		if nodeMatchedOffering {
+		switch {
+		case nodeMatchedOffering:
 			diagnostic.EligibleNodeIDs = append(diagnostic.EligibleNodeIDs, nodeID)
-		} else {
+		case approvalPolicyRejected:
+			diagnostic.Unsatisfied = append(diagnostic.Unsatisfied, protocol.UnsatisfiedRequirement{
+				Kind:        "approval-policy",
+				Requirement: "approvalPolicy=" + rejectedApprovalPolicy,
+				NodeID:      nodeID,
+				Detail:      fmt.Sprintf("node %s cannot enforce approvalPolicy %q for matching harnesses (ceiling exceeded, unsupported transport, or worker lacks per-run approvalPolicy override support)", nodeID, rejectedApprovalPolicy),
+			})
+		default:
 			diagnostic.Unsatisfied = append(diagnostic.Unsatisfied, protocol.UnsatisfiedRequirement{
 				Kind:        "harness",
 				Requirement: "harness/model/transport",
@@ -1070,6 +1120,28 @@ func (service *Service) hasProvisioningCompatibleInstance(
 			continue
 		}
 		if len(requirements.Transports) > 0 && !slices.Contains(requirements.Transports, allocation.Transport) {
+			continue
+		}
+		instancePolicy := ""
+		if instance.Requirements.ApprovalPolicy != nil {
+			instancePolicy = *instance.Requirements.ApprovalPolicy
+		}
+		requestedRunPolicy := effectiveRunRequestedApprovalPolicy(requirements, instance)
+		if requirements.ApprovalPolicy != "" && instancePolicy != "" &&
+			!protocol.ApprovalPolicyPermits(instancePolicy, requirements.ApprovalPolicy) {
+			continue
+		}
+		if node, exists := state.Nodes[allocation.NodeID]; exists {
+			if requestedRunPolicy != "" && !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requestedRunPolicy) {
+				continue
+			}
+			effectivePolicy, policyErr := protocol.EffectiveApprovalPolicy(nodeHarnessApprovalPolicy(node, allocation.HarnessID), requestedRunPolicy)
+			if policyErr != nil ||
+				!protocol.TransportSupportsApprovalPolicy(allocation.HarnessID, allocation.Transport, effectivePolicy) ||
+				!protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
+				continue
+			}
+		} else if requestedRunPolicy != "" && !protocol.TransportSupportsRequestedApprovalPolicy(allocation.HarnessID, allocation.Transport, requestedRunPolicy) {
 			continue
 		}
 		requiresResolvedWorkspace := (requirements.Workspace != nil && (requirements.Workspace.Path != "" || requirements.Workspace.Repository != "" || requirements.Workspace.SourceLeaseID != "")) || instance.AutoManaged
@@ -1147,6 +1219,9 @@ func mergeProjectProfileRequirements(
 	}
 	if len(merged.Transports) == 0 {
 		merged.Transports = slices.Clone(profile.Requirements.Transports)
+	}
+	if merged.ApprovalPolicy == "" {
+		merged.ApprovalPolicy = profile.Requirements.ApprovalPolicy
 	}
 	if len(merged.OperatingSystems) == 0 {
 		merged.OperatingSystems = slices.Clone(profile.Requirements.OperatingSystems)
@@ -1409,23 +1484,37 @@ func chooseModelForOffering(
 	return "default", false
 }
 
-func chooseTransport(profile protocol.HarnessProfile, requirements protocol.ExecutionRequirements) string {
+func chooseTransport(profile protocol.HarnessProfile, requirements protocol.ExecutionRequirements, effectivePolicy, requestedPolicy string) string {
 	offered := profile.Transports
 	if len(offered) == 0 {
 		offered = []string{protocol.TransportNativeCLI}
 	}
+	supportsPolicy := func(transport string) bool {
+		if effectivePolicy != "" && !protocol.TransportSupportsApprovalPolicy(profile.ID, transport, effectivePolicy) {
+			return false
+		}
+		if requestedPolicy != "" && !protocol.TransportSupportsRequestedApprovalPolicy(profile.ID, transport, requestedPolicy) {
+			return false
+		}
+		return true
+	}
 	if len(requirements.Transports) > 0 {
 		for _, requested := range requirements.Transports {
-			if slices.Contains(offered, requested) {
+			if slices.Contains(offered, requested) && supportsPolicy(requested) {
 				return requested
 			}
 		}
 		return ""
 	}
-	if slices.Contains(offered, protocol.TransportACP) {
+	if slices.Contains(offered, protocol.TransportACP) && supportsPolicy(protocol.TransportACP) {
 		return protocol.TransportACP
 	}
-	return offered[0]
+	for _, candidate := range offered {
+		if supportsPolicy(candidate) {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func scorePreferences(
@@ -1623,4 +1712,71 @@ func sortedNodeIDs(state *store.State) []string {
 	}
 	slices.Sort(ids)
 	return ids
+}
+
+func nodeHarnessProfile(node protocol.ComputeNode, harnessID string) (protocol.HarnessProfile, bool) {
+	for _, profile := range node.Harnesses {
+		if profile.ID == harnessID {
+			return profile, true
+		}
+	}
+	return protocol.HarnessProfile{}, false
+}
+
+func nodeHarnessApprovalPolicy(node protocol.ComputeNode, harnessID string) string {
+	if profile, found := nodeHarnessProfile(node, harnessID); found {
+		return protocol.NormalizeApprovalPolicy(profile.ApprovalPolicy)
+	}
+	return protocol.ApprovalPolicyManual
+}
+
+func nodeHarnessPermitsApprovalPolicy(node protocol.ComputeNode, harnessID, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return true
+	}
+	profile, found := nodeHarnessProfile(node, harnessID)
+	if !found {
+		return false
+	}
+	return protocol.HarnessProfilePermitsApprovalPolicy(profile, requestedPolicy)
+}
+
+func effectiveRunRequestedApprovalPolicy(
+	requirements protocol.ExecutionRequirements,
+	instance protocol.AgentInstance,
+) string {
+	if requirements.ApprovalPolicy != "" {
+		return requirements.ApprovalPolicy
+	}
+	if instance.Requirements.ApprovalPolicy != nil && *instance.Requirements.ApprovalPolicy != "" {
+		return *instance.Requirements.ApprovalPolicy
+	}
+	return ""
+}
+
+func isRunReadOnlyWorkspace(
+	requirements protocol.ExecutionRequirements,
+	instance protocol.AgentInstance,
+	leaseGrant *protocol.WorkspaceLeaseGrant,
+) bool {
+	if leaseGrant != nil && leaseGrant.ReadOnly {
+		return true
+	}
+	if requirements.Workspace != nil {
+		if requirements.Workspace.Writable {
+			return false
+		}
+		if requirements.Workspace.IsExplicitlyReadOnly() {
+			return true
+		}
+	}
+	if instance.Requirements.Workspace != nil {
+		if instance.Requirements.Workspace.Writable {
+			return false
+		}
+		if instance.Requirements.Workspace.IsExplicitlyReadOnly() {
+			return true
+		}
+	}
+	return false
 }

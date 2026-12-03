@@ -938,3 +938,66 @@ esac
 	cancelClient()
 	require.NoError(t, <-done)
 }
+
+func TestParseConfigurationAndValidateProvisionApprovalPolicyCeiling(t *testing.T) {
+	workspaceRoot := t.TempDir()
+	canonicalRoots, err := CanonicalizeWorkspaceRoots([]string{workspaceRoot})
+	require.NoError(t, err)
+
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workspaceRoot, "--approval-policy", "auto-read-only", "--approval-policy", "claude-cli=auto"},
+		func(string) (string, bool) { return "", false },
+	)
+	require.NoError(t, err)
+	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, configuration.ApprovalPolicies.For(protocol.HarnessCodexCLI))
+	assert.Equal(t, protocol.ApprovalPolicyAuto, configuration.ApprovalPolicies.For(protocol.HarnessClaudeCLI))
+
+	profiles := []protocol.HarnessProfile{{
+		ID:          protocol.HarnessCodexCLI,
+		Label:       "Codex",
+		Description: "1.0.0",
+		Available:   true,
+		AuthMode:    "local-account",
+		Models:      []string{"gpt-5.4"},
+		Transports:  []string{protocol.TransportNativeCLI},
+	}}
+	runner := harness.NewRunner(profiles).WithApprovalPolicies(harness.ApprovalPolicies{
+		protocol.HarnessCodexCLI: protocol.ApprovalPolicyAuto,
+	})
+	client := NewClient(ClientOptions{
+		Endpoint: "http://127.0.0.1:8787",
+		Node: protocol.ComputeNode{
+			ID:             "worker-policy",
+			WorkspaceRoots: canonicalRoots,
+			Harnesses:      profiles,
+		},
+		Runner: runner,
+	})
+
+	allocation := protocol.InstanceAllocation{
+		ID:        "alloc-1",
+		NodeID:    "worker-policy",
+		HarnessID: protocol.HarnessCodexCLI,
+		Model:     "gpt-5.4",
+		Transport: protocol.TransportNativeCLI,
+		Workspace: canonicalRoots[0],
+	}
+
+	autoReadOnly := protocol.ApprovalPolicyAutoReadOnly
+	require.NoError(t, client.validateProvision(protocol.AgentInstance{
+		ID: "inst-ro",
+		Requirements: protocol.InstanceExecutionRequirements{
+			ApprovalPolicy: &autoReadOnly,
+		},
+	}, allocation))
+
+	bypass := protocol.ApprovalPolicyBypass
+	provisionErr := client.validateProvision(protocol.AgentInstance{
+		ID: "inst-bypass",
+		Requirements: protocol.InstanceExecutionRequirements{
+			ApprovalPolicy: &bypass,
+		},
+	}, allocation)
+	require.Error(t, provisionErr)
+	assert.Contains(t, provisionErr.Error(), "exceeds worker ceiling")
+}

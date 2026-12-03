@@ -232,18 +232,21 @@ func (server *Server) newProtocolServer(activeGrant grant) *mcp.Server {
 	})
 	for _, name := range ToolNames(activeGrant.canDelegate) {
 		definition := definitionForGrant(name, activeGrant.canDelegate)
-		protocolServer.AddTool(&mcp.Tool{
-			Name:         name,
-			Title:        definition.title,
-			Description:  definition.description,
-			InputSchema:  definition.input,
-			OutputSchema: definition.output,
+		tool := &mcp.Tool{
+			Name:        name,
+			Title:       definition.title,
+			Description: definition.description,
+			InputSchema: definition.input,
 			Annotations: &mcp.ToolAnnotations{
 				ReadOnlyHint:    definition.readOnly,
 				DestructiveHint: new(false),
 				IdempotentHint:  true,
 			},
-		}, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		}
+		if len(definition.output) > 0 {
+			tool.OutputSchema = definition.output
+		}
+		protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return server.callTool(operationContext, activeGrant, name, request.Params.Arguments), nil
 		})
 	}

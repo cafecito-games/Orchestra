@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/cafecito-games/Orchestra/internal/protocol"
@@ -43,20 +45,30 @@ var toolCallKinds = map[string]string{
 	"execute": "execute", "think": "think", "fetch": "fetch", "switch_mode": "other", "other": "other",
 }
 
+const maximumToolCallCorrelationBytes = 16 * 1024
+
 type toolCallState struct {
-	title  string
-	kind   string
-	status string
+	title             string
+	kind              string
+	status            string
+	rawInput          json.RawMessage
+	meta              json.RawMessage
+	rawInputTruncated bool
+	metaTruncated     bool
 }
 
 type normalizer struct {
-	toolCalls  map[string]*toolCallState
-	result     strings.Builder
-	resultFull bool
+	toolCalls            map[string]*toolCallState
+	retainToolCallInputs bool
+	result               strings.Builder
+	resultFull           bool
 }
 
 func newNormalizer() *normalizer {
-	return &normalizer{toolCalls: map[string]*toolCallState{}}
+	return &normalizer{
+		toolCalls:            map[string]*toolCallState{},
+		retainToolCallInputs: true,
+	}
 }
 
 func (normalization *normalizer) finalText() string {
@@ -184,6 +196,31 @@ func (normalization *normalizer) toolCall(raw json.RawMessage, created bool) ([]
 			return nil, fmt.Errorf("%w: tool call status %q is unknown", ErrMalformedUpdate, truncateBytes(*fields.Status, eventIdentifierBytes))
 		}
 		state.status = status
+	}
+	if state.status == "completed" || state.status == "failed" {
+		state.rawInput = nil
+		state.meta = nil
+		state.rawInputTruncated = false
+		state.metaTruncated = false
+	} else if normalization.retainToolCallInputs {
+		if trimmedInput := bytes.TrimSpace(fields.RawInput); len(trimmedInput) > 0 && !isNull(trimmedInput) {
+			if len(trimmedInput) > maximumToolCallCorrelationBytes {
+				state.rawInput = nil
+				state.rawInputTruncated = true
+			} else {
+				state.rawInput = slices.Clone(trimmedInput)
+				state.rawInputTruncated = false
+			}
+		}
+		if trimmedMeta := bytes.TrimSpace(fields.Meta); len(trimmedMeta) > 0 && !isNull(trimmedMeta) {
+			if len(trimmedMeta) > maximumToolCallCorrelationBytes {
+				state.meta = nil
+				state.metaTruncated = true
+			} else {
+				state.meta = slices.Clone(trimmedMeta)
+				state.metaTruncated = false
+			}
+		}
 	}
 
 	events := []protocol.HarnessEvent{}

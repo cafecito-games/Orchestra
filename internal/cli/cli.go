@@ -540,7 +540,7 @@ Flags:
   --accelerator value           Accelerator identifier (repeatable, env ORCHESTRA_ACCELERATORS)
   --toolchain value             Configured toolchain id=version (repeatable, env ORCHESTRA_TOOLCHAINS)
   --project value               Allowed project profile ID (repeatable, env ORCHESTRA_PROJECT_ALLOWLIST)
-  --approval-policy value       Approval policy manual|auto|bypass or harness=policy (repeatable, env ORCHESTRA_APPROVAL_POLICY)
+  --approval-policy value       Approval policy manual|auto-read-only|auto|bypass or harness=policy (repeatable, env ORCHESTRA_APPROVAL_POLICY)
   --acp-adapter value           ACP adapter override harness=sha256:digest:/abs/path (repeatable, env ORCHESTRA_ACP_ADAPTERS)
   --acp-native-fallback value   Harness ID allowed to fall back from acp-v1 to native-cli (repeatable)
   --require-acp                 Require acp-v1 transport and withhold native-cli harnesses (env ORCHESTRA_REQUIRE_ACP)

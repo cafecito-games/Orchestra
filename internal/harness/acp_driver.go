@@ -287,7 +287,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	}
 	secrets := []string{invocation.MCP.Token}
 	effectiveApprovalPolicy := invocation.approvalPolicy
-	if invocation.Run.WorkspaceReadOnly {
+	if invocation.Run.WorkspaceReadOnly && effectiveApprovalPolicy != protocol.ApprovalPolicyAutoReadOnly {
 		effectiveApprovalPolicy = protocol.ApprovalPolicyManual
 	}
 	effectiveAdapter := adapter
@@ -306,6 +306,13 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	}
 
 	output := invocation.Output
+	var localPermission acp.LocalPermissionHandler
+	if provider.LocalPermission != nil {
+		localPermission = provider.LocalPermission(effectiveApprovalPolicy)
+	}
+	if effectiveApprovalPolicy == protocol.ApprovalPolicyAutoReadOnly {
+		localPermission = autoReadOnlyLocalPermissionHandler(invocation.Run.HarnessID, invocation.Run.ReadOnlyWorkspace || invocation.Run.WorkspaceReadOnly)
+	}
 	permission := invocation.Permission
 	if provider.Permission != nil {
 		permission = provider.Permission(effectiveApprovalPolicy, permission)
@@ -315,6 +322,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		ClientVersion:        driver.options.ClientVersion,
 		ExpectedAgentVersion: expectedAgentVersion(adapter),
 		Secrets:              secrets,
+		LocalPermission:      localPermission,
 		Permission:           permission,
 		Events: func(event protocol.HarnessEvent) {
 			if event.Type == "message.delta" {

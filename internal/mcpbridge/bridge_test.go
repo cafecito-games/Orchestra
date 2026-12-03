@@ -109,9 +109,26 @@ func TestStdioBridgeInitializeToolsCallArtifactUploadAndDoorbell(t *testing.T) {
 
 	sendLine(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
 	listResponse := readResponseByID(2)
+	listRawBytes, marshalErr := json.Marshal(listResponse)
+	require.NoError(t, marshalErr)
+	assert.NotContains(t, string(listRawBytes), `"outputSchema":null`)
 	listResult := listResponse["result"].(map[string]any)
 	toolsSlice := listResult["tools"].([]any)
 	assert.Len(t, toolsSlice, len(protocol.OrchestratorToolNames))
+	bridgeToolsByName := map[string]map[string]any{}
+	for _, rawTool := range toolsSlice {
+		toolMap := rawTool.(map[string]any)
+		if outputSchema, hasKey := toolMap["outputSchema"]; hasKey {
+			assert.NotNil(t, outputSchema, "tool %s must not emit null outputSchema", toolMap["name"])
+		}
+		bridgeToolsByName[toolMap["name"].(string)] = toolMap
+	}
+	_, bridgeCreateHasOutput := bridgeToolsByName["create_thread"]["outputSchema"]
+	assert.False(t, bridgeCreateHasOutput)
+	_, bridgeContextOutputIsObject := bridgeToolsByName["get_thread_context"]["outputSchema"].(map[string]any)
+	assert.True(t, bridgeContextOutputIsObject)
+	_, bridgeApprovalsOutputIsObject := bridgeToolsByName["list_approvals"]["outputSchema"].(map[string]any)
+	assert.True(t, bridgeApprovalsOutputIsObject)
 
 	sendLine(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_thread","arguments":{"title":"Bridge Test Thread","attach":true}}}`)
 	createResponse := readResponseByID(3)

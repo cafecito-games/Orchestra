@@ -22,6 +22,8 @@ func claudePermissionMode(approvalPolicy string) string {
 	switch approvalPolicy {
 	case protocol.ApprovalPolicyAuto:
 		return claudeAutoPermissionMode
+	case protocol.ApprovalPolicyAutoReadOnly:
+		return claudePlanPermissionMode
 	case protocol.ApprovalPolicyBypass:
 		return claudeBypassPermissionMode
 	default:

@@ -203,19 +203,27 @@ type ExecutionPreferences struct {
 }
 
 type WorkspaceRequirements struct {
-	Repository    string `json:"repository,omitempty"`
-	Path          string `json:"path,omitempty"`
-	Writable      bool   `json:"writable,omitempty"`
-	Isolation     string `json:"isolation,omitempty"`
-	Cleanup       string `json:"cleanup,omitempty"`
-	BaseBranch    string `json:"baseBranch,omitempty"`
-	SourceLeaseID string `json:"sourceLeaseId,omitempty"`
+	Repository       string `json:"repository,omitempty"`
+	Path             string `json:"path,omitempty"`
+	Writable         bool   `json:"writable,omitempty"`
+	ExplicitReadOnly bool   `json:"explicitReadOnly,omitempty"`
+	Isolation        string `json:"isolation,omitempty"`
+	Cleanup          string `json:"cleanup,omitempty"`
+	BaseBranch       string `json:"baseBranch,omitempty"`
+	SourceLeaseID    string `json:"sourceLeaseId,omitempty"`
+}
+
+// IsExplicitlyReadOnly reports whether the workspace requirements explicitly
+// requested a read-only workspace (writable: false), as opposed to omitting writable.
+func (requirements *WorkspaceRequirements) IsExplicitlyReadOnly() bool {
+	return requirements != nil && requirements.ExplicitReadOnly && !requirements.Writable
 }
 
 type ExecutionRequirements struct {
 	HarnessIDs             []string               `json:"harnessIds,omitempty"`
 	Models                 []string               `json:"models,omitempty"`
 	Transports             []string               `json:"transports,omitempty"`
+	ApprovalPolicy         string                 `json:"approvalPolicy,omitempty"`
 	OperatingSystems       []string               `json:"operatingSystems,omitempty"`
 	Architectures          []string               `json:"architectures,omitempty"`
 	Labels                 []string               `json:"labels,omitempty"`
@@ -326,12 +334,15 @@ func (task Task) EffectiveExecutionMode() string {
 	return TaskExecutionModeDispatched
 }
 
+const CurrentReceiptDigestVersion = 2
+
 type TaskSubmissionReceipt struct {
 	ID             string            `json:"id"`
 	ThreadID       string            `json:"threadId"`
 	SourceKey      string            `json:"sourceKey"`
 	IdempotencyKey string            `json:"idempotencyKey"`
 	Digest         string            `json:"digest"`
+	DigestVersion  int               `json:"digestVersion,omitempty"`
 	TaskIDs        []string          `json:"taskIds"`
 	ClientTaskMap  map[string]string `json:"clientTaskMap,omitempty"`
 	CreatedAt      string            `json:"createdAt"`
@@ -394,15 +405,23 @@ type InstanceExecutionPreferences struct {
 }
 
 type InstanceWorkspaceRequirements struct {
-	Repository *string `json:"repository,omitempty"`
-	Path       *string `json:"path,omitempty"`
-	Writable   bool    `json:"writable"`
+	Repository       *string `json:"repository,omitempty"`
+	Path             *string `json:"path,omitempty"`
+	Writable         bool    `json:"writable,omitempty"`
+	ExplicitReadOnly bool    `json:"explicitReadOnly,omitempty"`
+}
+
+// IsExplicitlyReadOnly reports whether the instance workspace requirements explicitly
+// requested a read-only workspace (writable: false), as opposed to omitting writable.
+func (requirements *InstanceWorkspaceRequirements) IsExplicitlyReadOnly() bool {
+	return requirements != nil && requirements.ExplicitReadOnly && !requirements.Writable
 }
 
 type InstanceExecutionRequirements struct {
 	HarnessIDs             *[]string                      `json:"harnessIds,omitempty"`
 	Models                 *[]string                      `json:"models,omitempty"`
 	Transports             *[]string                      `json:"transports,omitempty"`
+	ApprovalPolicy         *string                        `json:"approvalPolicy,omitempty"`
 	OperatingSystems       *[]string                      `json:"operatingSystems,omitempty"`
 	Architectures          *[]string                      `json:"architectures,omitempty"`
 	Labels                 *[]string                      `json:"labels,omitempty"`
@@ -487,6 +506,7 @@ type InstanceLifecycleReceipt struct {
 	IdempotencyKey    string   `json:"idempotencyKey"`
 	Operation         string   `json:"operation"`
 	Digest            string   `json:"digest"`
+	DigestVersion     int      `json:"digestVersion,omitempty"`
 	InstanceID        string   `json:"instanceId"`
 	InitialTaskID     *string  `json:"initialTaskId,omitempty"`
 	InstanceIDs       []string `json:"instanceIds,omitempty"`
@@ -528,6 +548,8 @@ type Run struct {
 	Transport              string                 `json:"transport"`
 	FallbackTransport      *string                `json:"fallbackTransport,omitempty"`
 	TransportSelection     *RunTransportSelection `json:"transportSelection,omitempty"`
+	ApprovalPolicy         string                 `json:"approvalPolicy,omitempty"`
+	ReadOnlyWorkspace      bool                   `json:"readOnlyWorkspace,omitempty"`
 	SessionBindingID       *string                `json:"sessionBindingId,omitempty"`
 	WorkspaceLeaseID       *string                `json:"workspaceLeaseId,omitempty"`
 	WorkspaceReadOnly      bool                   `json:"workspaceReadOnly,omitempty"`

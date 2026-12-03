@@ -2,6 +2,8 @@ package orchestrator
 
 import (
 	"cmp"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,9 +28,24 @@ type SpawnInstanceInput struct {
 	Purpose            *protocol.InstancePurpose               `json:"purpose,omitempty"`
 	Delegation         *protocol.InstanceDelegationPolicy      `json:"delegation,omitempty"`
 	Requirements       *protocol.InstanceExecutionRequirements `json:"requirements,omitempty"`
+	ApprovalPolicy     string                                  `json:"approvalPolicy,omitempty"`
 	IdleTimeoutSeconds *int                                    `json:"idleTimeoutSeconds,omitempty"`
 	InitialTask        *protocol.InstanceInitialTask           `json:"initialTask,omitempty"`
 	Coordinator        bool                                    `json:"coordinator,omitempty"`
+}
+
+func (input *SpawnInstanceInput) UnmarshalJSON(data []byte) error {
+	type alias SpawnInstanceInput
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if decoded.Requirements != nil && decoded.Requirements.Workspace != nil {
+		decoded.Requirements.Workspace.ExplicitReadOnly = !decoded.Requirements.Workspace.Writable &&
+			rawRequirementsWorkspaceHasExplicitWritableFalse(data)
+	}
+	*input = SpawnInstanceInput(decoded)
+	return nil
 }
 
 type GetInstanceInput struct {
@@ -148,9 +165,18 @@ func (service *Service) SpawnInstance(
 		return protocol.InstanceLifecycleResult{}, invalidRequest(channelErr.Error())
 	}
 
+	requestedApprovalPolicy, approvalPolicyErr := resolveRequestedApprovalPolicy(
+		input.ApprovalPolicy,
+		instanceRequirementsApprovalPolicy(input.Requirements),
+	)
+	if approvalPolicyErr != nil {
+		return protocol.InstanceLifecycleResult{}, invalidRequest(approvalPolicyErr.Error())
+	}
+
 	sourceKey := caller.SourceKey()
 	receiptKey := sourceKey + "\x00create\x00" + threadID + "\x00" + idempotencyKey
 	digest := canonicalDigest(input)
+	legacyDigest := legacySpawnInstanceDigest(input)
 
 	var result protocol.InstanceLifecycleResult
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
@@ -159,7 +185,9 @@ func (service *Service) SpawnInstance(
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
 		}
 		if existingReceipt, found := state.InstanceReceipts[receiptKey]; found {
-			if existingReceipt.Digest != digest {
+			digestMatches := existingReceipt.Digest == digest ||
+				(existingReceipt.DigestVersion < protocol.CurrentReceiptDigestVersion && existingReceipt.Digest == legacyDigest)
+			if !digestMatches {
 				return conflictError("idempotency_conflict", "idempotencyKey was already used for a different spawn_instance request")
 			}
 			instance := state.Instances[existingReceipt.InstanceID]
@@ -233,7 +261,21 @@ func (service *Service) SpawnInstance(
 			basePurpose = mergeForkWarmContextIntoPurpose(basePurpose, sourceInstance, warmContextDigest)
 		}
 
+		if requestedApprovalPolicy != "" {
+			policyCopy := requestedApprovalPolicy
+			instanceRequirements.ApprovalPolicy = &policyCopy
+		} else if instanceRequirements.ApprovalPolicy != nil && strings.TrimSpace(*instanceRequirements.ApprovalPolicy) == "" {
+			instanceRequirements.ApprovalPolicy = nil
+		}
+
 		taskStyleRequirements := instanceRequirementsToExecutionRequirements(instanceRequirements)
+		mergedTaskRequirements := mergeProjectProfileRequirements(state, taskStyleRequirements)
+		if (instanceRequirements.ApprovalPolicy == nil || *instanceRequirements.ApprovalPolicy == "") &&
+			mergedTaskRequirements.ApprovalPolicy != "" {
+			profilePolicy := mergedTaskRequirements.ApprovalPolicy
+			instanceRequirements.ApprovalPolicy = &profilePolicy
+			taskStyleRequirements.ApprovalPolicy = profilePolicy
+		}
 		nowText := service.nowUTC()
 		expiresAt := extendLeaseTimestamp(nowText, timeoutSeconds)
 
@@ -438,6 +480,7 @@ func (service *Service) SpawnInstance(
 			IdempotencyKey:    idempotencyKey,
 			Operation:         "create",
 			Digest:            digest,
+			DigestVersion:     protocol.CurrentReceiptDigestVersion,
 			InstanceID:        spawnedInstances[0].ID,
 			InitialTaskID:     primaryTaskID,
 			InstanceIDs:       slices.Clone(createdInstanceIDs),
@@ -1353,6 +1396,113 @@ func validatePurpose(purpose *protocol.InstancePurpose) error {
 	return nil
 }
 
+func instanceRequirementsApprovalPolicy(requirements *protocol.InstanceExecutionRequirements) string {
+	if requirements == nil || requirements.ApprovalPolicy == nil {
+		return ""
+	}
+	return *requirements.ApprovalPolicy
+}
+
+type legacyInstanceWorkspaceRequirements struct {
+	Repository *string `json:"repository,omitempty"`
+	Path       *string `json:"path,omitempty"`
+	Writable   bool    `json:"writable"`
+}
+
+type legacyInstanceExecutionRequirements struct {
+	HarnessIDs             *[]string                              `json:"harnessIds,omitempty"`
+	Models                 *[]string                              `json:"models,omitempty"`
+	Transports             *[]string                              `json:"transports,omitempty"`
+	ApprovalPolicy         *string                                `json:"approvalPolicy,omitempty"`
+	OperatingSystems       *[]string                              `json:"operatingSystems,omitempty"`
+	Architectures          *[]string                              `json:"architectures,omitempty"`
+	Labels                 *[]string                              `json:"labels,omitempty"`
+	MinimumConcurrency     *int                                   `json:"minimumConcurrency,omitempty"`
+	MinimumMemoryMegabytes *int64                                 `json:"minimumMemoryMegabytes,omitempty"`
+	ProjectProfileID       *string                                `json:"projectProfileId,omitempty"`
+	Workspace              *legacyInstanceWorkspaceRequirements   `json:"workspace,omitempty"`
+	Preferences            *protocol.InstanceExecutionPreferences `json:"preferences,omitempty"`
+}
+
+func legacySpawnInstanceDigest(input SpawnInstanceInput) string {
+	var legacyRequirements *legacyInstanceExecutionRequirements
+	if input.Requirements != nil {
+		var legacyWorkspace *legacyInstanceWorkspaceRequirements
+		if input.Requirements.Workspace != nil {
+			legacyWorkspace = &legacyInstanceWorkspaceRequirements{
+				Repository: input.Requirements.Workspace.Repository,
+				Path:       input.Requirements.Workspace.Path,
+				Writable:   input.Requirements.Workspace.Writable,
+			}
+		}
+		legacyRequirements = &legacyInstanceExecutionRequirements{
+			HarnessIDs:             input.Requirements.HarnessIDs,
+			Models:                 input.Requirements.Models,
+			Transports:             input.Requirements.Transports,
+			ApprovalPolicy:         input.Requirements.ApprovalPolicy,
+			OperatingSystems:       input.Requirements.OperatingSystems,
+			Architectures:          input.Requirements.Architectures,
+			Labels:                 input.Requirements.Labels,
+			MinimumConcurrency:     input.Requirements.MinimumConcurrency,
+			MinimumMemoryMegabytes: input.Requirements.MinimumMemoryMegabytes,
+			ProjectProfileID:       input.Requirements.ProjectProfileID,
+			Workspace:              legacyWorkspace,
+			Preferences:            input.Requirements.Preferences,
+		}
+	}
+	return canonicalDigest(struct {
+		ThreadID           string                               `json:"threadId,omitempty"`
+		IdempotencyKey     string                               `json:"idempotencyKey"`
+		Handle             string                               `json:"handle,omitempty"`
+		PublicBrief        bool                                 `json:"publicBrief,omitempty"`
+		Brief              string                               `json:"brief,omitempty"`
+		Count              int                                  `json:"count,omitempty"`
+		ForkFromInstanceID string                               `json:"forkFromInstanceId,omitempty"`
+		RoomChannels       []string                             `json:"roomChannels,omitempty"`
+		Purpose            *protocol.InstancePurpose            `json:"purpose,omitempty"`
+		Delegation         *protocol.InstanceDelegationPolicy   `json:"delegation,omitempty"`
+		Requirements       *legacyInstanceExecutionRequirements `json:"requirements,omitempty"`
+		ApprovalPolicy     string                               `json:"approvalPolicy,omitempty"`
+		IdleTimeoutSeconds *int                                 `json:"idleTimeoutSeconds,omitempty"`
+		InitialTask        *protocol.InstanceInitialTask        `json:"initialTask,omitempty"`
+		Coordinator        bool                                 `json:"coordinator,omitempty"`
+	}{
+		ThreadID:           input.ThreadID,
+		IdempotencyKey:     input.IdempotencyKey,
+		Handle:             input.Handle,
+		PublicBrief:        input.PublicBrief,
+		Brief:              input.Brief,
+		Count:              input.Count,
+		ForkFromInstanceID: input.ForkFromInstanceID,
+		RoomChannels:       input.RoomChannels,
+		Purpose:            input.Purpose,
+		Delegation:         input.Delegation,
+		Requirements:       legacyRequirements,
+		ApprovalPolicy:     input.ApprovalPolicy,
+		IdleTimeoutSeconds: input.IdleTimeoutSeconds,
+		InitialTask:        input.InitialTask,
+		Coordinator:        input.Coordinator,
+	})
+}
+
+func resolveRequestedApprovalPolicy(topLevel, nested string) (string, error) {
+	trimmedTopLevel := strings.TrimSpace(topLevel)
+	trimmedNested := strings.TrimSpace(nested)
+	if trimmedTopLevel != "" && !slices.Contains(protocol.ApprovalPolicies, trimmedTopLevel) {
+		return "", fmt.Errorf("approvalPolicy %q is invalid (expected manual, auto-read-only, auto, or bypass)", trimmedTopLevel)
+	}
+	if trimmedNested != "" && !slices.Contains(protocol.ApprovalPolicies, trimmedNested) {
+		return "", fmt.Errorf("requirements.approvalPolicy %q is invalid (expected manual, auto-read-only, auto, or bypass)", trimmedNested)
+	}
+	if trimmedTopLevel != "" && trimmedNested != "" && trimmedTopLevel != trimmedNested {
+		return "", errors.New("approvalPolicy conflicts with requirements.approvalPolicy")
+	}
+	if trimmedTopLevel != "" {
+		return trimmedTopLevel, nil
+	}
+	return trimmedNested, nil
+}
+
 func instanceRequirementsToExecutionRequirements(input protocol.InstanceExecutionRequirements) protocol.ExecutionRequirements {
 	var converted protocol.ExecutionRequirements
 	if input.HarnessIDs != nil {
@@ -1363,6 +1513,9 @@ func instanceRequirementsToExecutionRequirements(input protocol.InstanceExecutio
 	}
 	if input.Transports != nil {
 		converted.Transports = slices.Clone(*input.Transports)
+	}
+	if input.ApprovalPolicy != nil {
+		converted.ApprovalPolicy = strings.TrimSpace(*input.ApprovalPolicy)
 	}
 	if input.OperatingSystems != nil {
 		converted.OperatingSystems = slices.Clone(*input.OperatingSystems)
@@ -1387,6 +1540,7 @@ func instanceRequirementsToExecutionRequirements(input protocol.InstanceExecutio
 			ws.Path = *input.Workspace.Path
 		}
 		ws.Writable = input.Workspace.Writable
+		ws.ExplicitReadOnly = input.Workspace.ExplicitReadOnly
 		converted.Workspace = &ws
 	}
 	if input.Preferences != nil {
@@ -1449,6 +1603,10 @@ func cloneInstanceExecutionRequirements(input protocol.InstanceExecutionRequirem
 		Architectures:    cloneOptionalStringSlice(input.Architectures),
 		Labels:           cloneOptionalStringSlice(input.Labels),
 	}
+	if input.ApprovalPolicy != nil {
+		value := *input.ApprovalPolicy
+		cloned.ApprovalPolicy = &value
+	}
 	if input.MinimumConcurrency != nil {
 		value := *input.MinimumConcurrency
 		cloned.MinimumConcurrency = &value
@@ -1463,7 +1621,8 @@ func cloneInstanceExecutionRequirements(input protocol.InstanceExecutionRequirem
 	}
 	if input.Workspace != nil {
 		workspaceCopy := protocol.InstanceWorkspaceRequirements{
-			Writable: input.Workspace.Writable,
+			Writable:         input.Workspace.Writable,
+			ExplicitReadOnly: input.Workspace.ExplicitReadOnly,
 		}
 		if input.Workspace.Repository != nil {
 			value := *input.Workspace.Repository

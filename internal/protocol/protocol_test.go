@@ -1804,3 +1804,142 @@ func TestResolveBuildInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
+	assert.Equal(t, protocol.ApprovalPolicyManual, protocol.NormalizeApprovalPolicy(""))
+	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, protocol.NormalizeApprovalPolicy(protocol.ApprovalPolicyAutoReadOnly))
+
+	assert.Equal(t, 0, protocol.ApprovalPolicyRank(""))
+	assert.Equal(t, 0, protocol.ApprovalPolicyRank(protocol.ApprovalPolicyManual))
+	assert.Equal(t, 1, protocol.ApprovalPolicyRank(protocol.ApprovalPolicyAutoReadOnly))
+	assert.Equal(t, 2, protocol.ApprovalPolicyRank(protocol.ApprovalPolicyAuto))
+	assert.Equal(t, 3, protocol.ApprovalPolicyRank(protocol.ApprovalPolicyBypass))
+	assert.Equal(t, -1, protocol.ApprovalPolicyRank("unknown"))
+
+	permissionCases := []struct {
+		name            string
+		hostPolicy      string
+		requestedPolicy string
+		permitted       bool
+		expectedPolicy  string
+	}{
+		{name: "manual host inherits empty request", hostPolicy: "", requestedPolicy: "", permitted: true, expectedPolicy: protocol.ApprovalPolicyManual},
+		{name: "manual host permits manual", hostPolicy: protocol.ApprovalPolicyManual, requestedPolicy: protocol.ApprovalPolicyManual, permitted: true, expectedPolicy: protocol.ApprovalPolicyManual},
+		{name: "manual host rejects auto-read-only", hostPolicy: protocol.ApprovalPolicyManual, requestedPolicy: protocol.ApprovalPolicyAutoReadOnly, permitted: false},
+		{name: "manual host rejects auto", hostPolicy: protocol.ApprovalPolicyManual, requestedPolicy: protocol.ApprovalPolicyAuto, permitted: false},
+		{name: "manual host rejects bypass", hostPolicy: protocol.ApprovalPolicyManual, requestedPolicy: protocol.ApprovalPolicyBypass, permitted: false},
+		{name: "auto-read-only host permits manual tightening", hostPolicy: protocol.ApprovalPolicyAutoReadOnly, requestedPolicy: protocol.ApprovalPolicyManual, permitted: true, expectedPolicy: protocol.ApprovalPolicyManual},
+		{name: "auto-read-only host permits auto-read-only", hostPolicy: protocol.ApprovalPolicyAutoReadOnly, requestedPolicy: protocol.ApprovalPolicyAutoReadOnly, permitted: true, expectedPolicy: protocol.ApprovalPolicyAutoReadOnly},
+		{name: "auto-read-only host rejects auto", hostPolicy: protocol.ApprovalPolicyAutoReadOnly, requestedPolicy: protocol.ApprovalPolicyAuto, permitted: false},
+		{name: "auto host inherits auto when request empty", hostPolicy: protocol.ApprovalPolicyAuto, requestedPolicy: "", permitted: true, expectedPolicy: protocol.ApprovalPolicyAuto},
+		{name: "auto host permits auto-read-only", hostPolicy: protocol.ApprovalPolicyAuto, requestedPolicy: protocol.ApprovalPolicyAutoReadOnly, permitted: true, expectedPolicy: protocol.ApprovalPolicyAutoReadOnly},
+		{name: "auto host rejects bypass escalation", hostPolicy: protocol.ApprovalPolicyAuto, requestedPolicy: protocol.ApprovalPolicyBypass, permitted: false},
+		{name: "bypass host permits all valid policies", hostPolicy: protocol.ApprovalPolicyBypass, requestedPolicy: protocol.ApprovalPolicyBypass, permitted: true, expectedPolicy: protocol.ApprovalPolicyBypass},
+		{name: "bypass host permits tightening to manual", hostPolicy: protocol.ApprovalPolicyBypass, requestedPolicy: protocol.ApprovalPolicyManual, permitted: true, expectedPolicy: protocol.ApprovalPolicyManual},
+		{name: "unknown requested policy rejected", hostPolicy: protocol.ApprovalPolicyBypass, requestedPolicy: "invalid", permitted: false},
+		{name: "unknown host policy rejected", hostPolicy: "invalid", requestedPolicy: protocol.ApprovalPolicyManual, permitted: false},
+	}
+
+	for _, testCase := range permissionCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.permitted, protocol.ApprovalPolicyPermits(testCase.hostPolicy, testCase.requestedPolicy))
+			resolvedPolicy, err := protocol.EffectiveApprovalPolicy(testCase.hostPolicy, testCase.requestedPolicy)
+			if testCase.permitted {
+				require.NoError(t, err)
+				assert.Equal(t, testCase.expectedPolicy, resolvedPolicy)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+
+	profile := protocol.HarnessProfile{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Description:                    "1.0.0",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAutoReadOnly,
+		SupportsApprovalPolicyOverride: true,
+	}
+	require.NoError(t, profile.Validate())
+
+	legacyBypassProfile := protocol.HarnessProfile{
+		ID:             protocol.HarnessCodexCLI,
+		ApprovalPolicy: protocol.ApprovalPolicyBypass,
+	}
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, ""))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyBypass))
+	assert.False(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyAuto))
+
+	updatedBypassProfile := legacyBypassProfile
+	updatedBypassProfile.SupportsApprovalPolicyOverride = true
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyAuto))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyBypass))
+
+	selection := protocol.RunTransportSelection{
+		RequestedTransport: protocol.TransportACP,
+		SelectedTransport:  protocol.TransportACP,
+		ApprovalPolicy:     protocol.ApprovalPolicyAutoReadOnly,
+	}
+	require.NoError(t, selection.Validate())
+
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.TransportSupportsApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyAutoReadOnly))
+
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, ""))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+
+	// Pre-upgrade SQLite rows persisted {"path":"/repo","writable":false} without explicitReadOnly;
+	// loading them directly into protocol domain types must NOT infer ExplicitReadOnly.
+	var preUpgradeWorkspace protocol.WorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &preUpgradeWorkspace))
+	assert.False(t, preUpgradeWorkspace.Writable)
+	assert.False(t, preUpgradeWorkspace.ExplicitReadOnly)
+	assert.False(t, preUpgradeWorkspace.IsExplicitlyReadOnly())
+
+	var preUpgradeInstanceWorkspace protocol.InstanceWorkspaceRequirements
+	require.NoError(t, json.Unmarshal([]byte(`{"path":"/repo","writable":false}`), &preUpgradeInstanceWorkspace))
+	assert.False(t, preUpgradeInstanceWorkspace.Writable)
+	assert.False(t, preUpgradeInstanceWorkspace.ExplicitReadOnly)
+	assert.False(t, preUpgradeInstanceWorkspace.IsExplicitlyReadOnly())
+
+	// ExplicitReadOnly persists faithfully across JSON round-trips (such as State.Clone), while
+	// path-only workspaces remain non-read-only.
+	repoPath := "/repo"
+	pathOnlyInstanceWorkspace := protocol.InstanceWorkspaceRequirements{Path: &repoPath}
+	marshaledPathOnly, err := json.Marshal(pathOnlyInstanceWorkspace)
+	require.NoError(t, err)
+	assert.NotContains(t, string(marshaledPathOnly), `"writable"`)
+	var roundTrippedPathOnly protocol.InstanceWorkspaceRequirements
+	require.NoError(t, json.Unmarshal(marshaledPathOnly, &roundTrippedPathOnly))
+	assert.False(t, roundTrippedPathOnly.IsExplicitlyReadOnly())
+
+	readOnlyInstanceWorkspace := protocol.InstanceWorkspaceRequirements{Path: &repoPath, ExplicitReadOnly: true}
+	assert.True(t, readOnlyInstanceWorkspace.IsExplicitlyReadOnly())
+	marshaledReadOnly, err := json.Marshal(readOnlyInstanceWorkspace)
+	require.NoError(t, err)
+	assert.Contains(t, string(marshaledReadOnly), `"explicitReadOnly":true`)
+	var roundTrippedReadOnly protocol.InstanceWorkspaceRequirements
+	require.NoError(t, json.Unmarshal(marshaledReadOnly, &roundTrippedReadOnly))
+	assert.True(t, roundTrippedReadOnly.IsExplicitlyReadOnly())
+}

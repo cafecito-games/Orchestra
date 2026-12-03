@@ -290,3 +290,102 @@ func TestMCPServerPathTraversalRevocationAndUnknownTools(t *testing.T) {
 	})
 	assert.Equal(t, http.StatusUnauthorized, revokedToolStatus)
 }
+
+func TestMCPServerApprovalPolicySchemasForDelegationTools(t *testing.T) {
+	operationContext := t.Context()
+	workspaceDirectory := t.TempDir()
+
+	var capturedMethod string
+	var capturedArguments map[string]any
+	server := New(
+		func(_ context.Context, _ string, method string, arguments json.RawMessage) (json.RawMessage, error) {
+			capturedMethod = method
+			require.NoError(t, json.Unmarshal(arguments, &capturedArguments))
+			return json.Marshal(map[string]any{
+				"instance": map[string]any{
+					"id":           "inst-1",
+					"threadId":     "thread-1",
+					"delegation":   map[string]any{"canDelegate": false},
+					"requirements": map[string]any{"approvalPolicy": "auto-read-only"},
+					"lease":        map[string]any{"idleTimeoutSeconds": 1800, "expiresAt": "2026-12-03T18:00:00Z"},
+					"status":       "provisioning",
+					"createdAt":    "2026-12-03T17:00:00Z",
+					"updatedAt":    "2026-12-03T17:00:00Z",
+				},
+				"replayed": false,
+			})
+		},
+		nil,
+	)
+	require.NoError(t, server.Start(operationContext))
+
+	configuration, err := server.Grant("run-delegator", workspaceDirectory, true)
+	require.NoError(t, err)
+	defer server.Revoke(configuration.Token)
+
+	callMCP := func(method string, parameters any) (int, map[string]any) {
+		t.Helper()
+		body, marshalErr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  method,
+			"params":  parameters,
+		})
+		require.NoError(t, marshalErr)
+		request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodPost, configuration.URL, bytes.NewReader(body))
+		require.NoError(t, requestErr)
+		request.Header.Set("Authorization", "Bearer "+configuration.Token)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		response, doErr := http.DefaultClient.Do(request)
+		require.NoError(t, doErr)
+		defer response.Body.Close()
+		var decoded map[string]any
+		require.NoError(t, json.NewDecoder(response.Body).Decode(&decoded))
+		return response.StatusCode, decoded
+	}
+
+	statusCode, listResult := callMCP("tools/list", map[string]any{})
+	require.Equal(t, http.StatusOK, statusCode)
+	listedTools := listResult["result"].(map[string]any)["tools"].([]any)
+	schemasByName := map[string]map[string]any{}
+	for _, rawTool := range listedTools {
+		toolMap := rawTool.(map[string]any)
+		schemasByName[toolMap["name"].(string)] = toolMap["inputSchema"].(map[string]any)
+	}
+
+	expectedPolicies := []any{"manual", "auto-read-only", "auto", "bypass"}
+
+	spawnProperties := schemasByName["spawn_instance"]["properties"].(map[string]any)
+	assert.Equal(t, expectedPolicies, spawnProperties["approvalPolicy"].(map[string]any)["enum"])
+	spawnRequirementProperties := spawnProperties["requirements"].(map[string]any)["properties"].(map[string]any)
+	assert.Equal(t, expectedPolicies, spawnRequirementProperties["approvalPolicy"].(map[string]any)["enum"])
+
+	submitProperties := schemasByName["submit_tasks"]["properties"].(map[string]any)
+	taskItemProperties := submitProperties["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	assert.Equal(t, expectedPolicies, taskItemProperties["approvalPolicy"].(map[string]any)["enum"])
+	taskRequirementProperties := taskItemProperties["requirements"].(map[string]any)["properties"].(map[string]any)
+	assert.Equal(t, expectedPolicies, taskRequirementProperties["approvalPolicy"].(map[string]any)["enum"])
+
+	delegateProperties := schemasByName["delegate_task"]["properties"].(map[string]any)
+	assert.Equal(t, expectedPolicies, delegateProperties["approvalPolicy"].(map[string]any)["enum"])
+
+	statusCode, callResult := callMCP("tools/call", map[string]any{
+		"name": "spawn_instance",
+		"arguments": map[string]any{
+			"idempotencyKey": "spawn-ro-1",
+			"approvalPolicy": "auto-read-only",
+			"requirements": map[string]any{
+				"harnessIds":     []string{"codex-cli"},
+				"approvalPolicy": "auto-read-only",
+				"workspace":      map[string]any{"writable": false},
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, statusCode)
+	resultMap := callResult["result"].(map[string]any)
+	assert.NotEqual(t, true, resultMap["isError"])
+	assert.Equal(t, "spawn_instance", capturedMethod)
+	assert.Equal(t, "auto-read-only", capturedArguments["approvalPolicy"])
+}
