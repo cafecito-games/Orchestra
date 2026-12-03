@@ -89,10 +89,7 @@ func (service *Service) WaitForActivity(
 		rawEventCursor = strings.TrimSpace(input.Cursor)
 	}
 
-	readerKey := caller.SourceKey()
-	if readerKey == "" {
-		readerKey = "orchestrator-client:default"
-	}
+	readerKey := eventCursorReaderKey(caller, "orchestrator-client:default")
 
 	threadID := strings.TrimSpace(input.ThreadID)
 	if caller.Kind == "run" {
@@ -151,9 +148,9 @@ func (service *Service) WaitForActivity(
 		}
 
 		if rawEventCursor != "" {
-			decodedSequence, decodeErr := protocol.DecodeEventCursor(rawEventCursor, threadID, readerKey)
+			decodedSequence, decodeErr := decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
 			if decodeErr != nil {
-				return invalidRequest(decodeErr.Error())
+				return decodeErr
 			}
 			eventBaselineSequence = decodedSequence
 		} else {
@@ -450,4 +447,83 @@ func (service *Service) WaitForActivity(
 			}
 		}
 	}
+}
+
+func eventCursorReaderKey(caller CallerIdentity, fallback string) string {
+	readerKey := caller.SourceKey()
+	if readerKey == "" || strings.HasSuffix(readerKey, ":") {
+		return fallback
+	}
+	return readerKey
+}
+
+func decodeThreadEventCursor(
+	state *store.State,
+	caller CallerIdentity,
+	threadID string,
+	rawCursor string,
+	readerKey string,
+) (int64, error) {
+	payload, err := protocol.DecodeEventCursorPayload(rawCursor, threadID)
+	if err != nil {
+		return 0, invalidRequest(err.Error())
+	}
+	if payload.ReaderKey == readerKey {
+		return payload.Sequence, nil
+	}
+	if canResumeCoordinatorEventCursor(state, caller, threadID, payload.ReaderKey) {
+		return payload.Sequence, nil
+	}
+	return 0, invalidRequest("event cursor belongs to another caller")
+}
+
+func canResumeCoordinatorEventCursor(
+	state *store.State,
+	caller CallerIdentity,
+	threadID string,
+	cursorReaderKey string,
+) bool {
+	if caller.Kind != "orchestrator-client" || caller.ClientID == "" {
+		return false
+	}
+	cursorClientID, isOrchestratorCursor := strings.CutPrefix(cursorReaderKey, "orchestrator-client:")
+	if !isOrchestratorCursor || cursorClientID == "" {
+		return false
+	}
+
+	activeAttachment, attached := state.ActiveAttachmentForThread(threadID)
+	if !attached || activeAttachment.ClientID != caller.ClientID {
+		return false
+	}
+	if caller.SessionID != "" && activeAttachment.SessionID != "" && activeAttachment.SessionID != caller.SessionID {
+		return false
+	}
+
+	var priorAttachment protocol.ThreadAttachment
+	foundPriorAttachment := false
+	for _, candidate := range state.Attachments {
+		if candidate.ThreadID != threadID || candidate.ClientID != cursorClientID {
+			continue
+		}
+		if !foundPriorAttachment ||
+			candidate.UpdatedAt > priorAttachment.UpdatedAt ||
+			(candidate.UpdatedAt == priorAttachment.UpdatedAt && candidate.ID > priorAttachment.ID) {
+			priorAttachment = candidate
+			foundPriorAttachment = true
+		}
+	}
+
+	if foundPriorAttachment {
+		if priorAttachment.GrantID != caller.GrantID {
+			return false
+		}
+		if priorAttachment.PrincipalKind != "" && caller.PrincipalKind != "" {
+			if priorAttachment.PrincipalKind != caller.PrincipalKind || priorAttachment.PrincipalID != caller.PrincipalID {
+				return false
+			}
+		}
+		return true
+	}
+
+	return caller.GrantID == "" && caller.Scope == nil
 }

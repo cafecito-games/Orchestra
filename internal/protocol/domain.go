@@ -169,6 +169,9 @@ type ThreadAttachment struct {
 	ThreadID             string `json:"threadId"`
 	ClientID             string `json:"clientId"`
 	SessionID            string `json:"sessionId"`
+	PrincipalKind        string `json:"principalKind,omitempty"`
+	PrincipalID          string `json:"principalId,omitempty"`
+	GrantID              string `json:"grantId,omitempty"`
 	Status               string `json:"status"`
 	LastHeartbeatAt      string `json:"lastHeartbeatAt"`
 	AcknowledgedSeq      int64  `json:"acknowledgedSequence"`
@@ -746,32 +749,40 @@ func EncodeEventCursor(threadID, readerKey string, sequence int64) (string, erro
 	return fmt.Sprintf("%s%s.%s", cursorPrefix, encodedPayload, hex.EncodeToString(checksum[:8])), nil
 }
 
-func DecodeEventCursor(cursor string, expectedThreadID, expectedReaderKey string) (int64, error) {
+func DecodeEventCursorPayload(cursor string, expectedThreadID string) (EventCursorPayload, error) {
 	remainder, ok := strings.CutPrefix(cursor, cursorPrefix)
 	if !ok {
-		return 0, errors.New("event cursor has an invalid prefix")
+		return EventCursorPayload{}, errors.New("event cursor has an invalid prefix")
 	}
 	encodedPayload, providedChecksum, found := strings.Cut(remainder, ".")
 	if !found || encodedPayload == "" || providedChecksum == "" {
-		return 0, errors.New("event cursor is malformed")
+		return EventCursorPayload{}, errors.New("event cursor is malformed")
 	}
 	expectedSum := sha256.Sum256([]byte(encodedPayload))
 	if providedChecksum != hex.EncodeToString(expectedSum[:8]) {
-		return 0, errors.New("event cursor checksum mismatch")
+		return EventCursorPayload{}, errors.New("event cursor checksum mismatch")
 	}
 	decodedBytes, err := base64.RawURLEncoding.DecodeString(encodedPayload)
 	if err != nil {
-		return 0, errors.New("event cursor base64 payload is malformed")
+		return EventCursorPayload{}, errors.New("event cursor base64 payload is malformed")
 	}
 	var payload EventCursorPayload
 	if err := json.Unmarshal(decodedBytes, &payload); err != nil {
-		return 0, errors.New("event cursor JSON payload is malformed")
+		return EventCursorPayload{}, errors.New("event cursor JSON payload is malformed")
 	}
 	if payload.Version != 1 || payload.Sequence < 0 {
-		return 0, errors.New("event cursor version or sequence is invalid")
+		return EventCursorPayload{}, errors.New("event cursor version or sequence is invalid")
 	}
 	if expectedThreadID != "" && payload.ThreadID != expectedThreadID {
-		return 0, errors.New("event cursor belongs to another thread")
+		return EventCursorPayload{}, errors.New("event cursor belongs to another thread")
+	}
+	return payload, nil
+}
+
+func DecodeEventCursor(cursor string, expectedThreadID, expectedReaderKey string) (int64, error) {
+	payload, err := DecodeEventCursorPayload(cursor, expectedThreadID)
+	if err != nil {
+		return 0, err
 	}
 	if expectedReaderKey != "" && payload.ReaderKey != expectedReaderKey {
 		return 0, errors.New("event cursor belongs to another caller")

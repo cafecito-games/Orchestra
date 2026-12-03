@@ -80,6 +80,7 @@ type ServiceOptions struct {
 	PongTimeout          time.Duration
 	SweepInterval        time.Duration
 	NodeUpdateTimeout    time.Duration
+	MCPSessionTimeout    time.Duration
 	ReleaseClient        *selfupdate.ReleaseClient
 	UpdateCacheDirectory string
 	Logger               *activitylog.Logger
@@ -126,6 +127,7 @@ type Service struct {
 	pongTimeout       time.Duration
 	sweepInterval     time.Duration
 	nodeUpdateTimeout time.Duration
+	mcpSessionTimeout time.Duration
 	releaseClient     *selfupdate.ReleaseClient
 	updateCache       *selfupdate.BundleCache
 	now               func() time.Time
@@ -187,6 +189,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if nodeUpdateTimeout <= 0 {
 		nodeUpdateTimeout = defaultNodeUpdateTimeout
 	}
+	mcpSessionTimeout := options.MCPSessionTimeout
+	if mcpSessionTimeout <= 0 {
+		mcpSessionTimeout = defaultMCPSessionTimeout
+	}
 	var releaseClient *selfupdate.ReleaseClient
 	var updateCache *selfupdate.BundleCache
 	if mode == ServiceModeOrchestrator {
@@ -233,6 +239,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		pongTimeout:       pongTimeout,
 		sweepInterval:     sweepInterval,
 		nodeUpdateTimeout: nodeUpdateTimeout,
+		mcpSessionTimeout: mcpSessionTimeout,
 		releaseClient:     releaseClient,
 		updateCache:       updateCache,
 		now:               nowFunction,
@@ -2570,10 +2577,7 @@ func (service *Service) WaitRoom(
 	}
 	waitMilliseconds := min(max(input.TimeoutMilliseconds, 0), protocol.MaximumWaitMilliseconds)
 
-	readerKey := caller.SourceKey()
-	if readerKey == "" {
-		readerKey = "operator:cli"
-	}
+	readerKey := eventCursorReaderKey(caller, "operator:cli")
 	rawEventCursor := strings.TrimSpace(input.EventCursor)
 	includeThreadEvents := len(input.Kinds) == 0 && !mentionFilter.active
 
@@ -2592,9 +2596,9 @@ func (service *Service) WaitRoom(
 			roomBaselineSequence = state.RoomHeads[threadID].HeadSequence
 		}
 		if rawEventCursor != "" {
-			decodedSequence, decodeErr := protocol.DecodeEventCursor(rawEventCursor, threadID, readerKey)
+			decodedSequence, decodeErr := decodeThreadEventCursor(state, caller, threadID, rawEventCursor, readerKey)
 			if decodeErr != nil {
-				return invalidRequest(decodeErr.Error())
+				return decodeErr
 			}
 			eventBaselineSequence = decodedSequence
 		} else {

@@ -207,25 +207,21 @@ func (service *Service) GetThreadEvents(
 	if limit <= 0 || limit > protocol.MaximumEventsPerWait {
 		limit = protocol.MaximumEventsPerWait
 	}
-	readerKey := caller.SourceKey()
-	if readerKey == "" {
-		readerKey = "orchestrator-client:default"
-	}
-
-	var cursorSequence int64
-	if input.Cursor != "" {
-		decoded, err := protocol.DecodeEventCursor(input.Cursor, input.ThreadID, readerKey)
-		if err != nil {
-			return ThreadEventsResponse{}, invalidRequest(err.Error())
-		}
-		cursorSequence = decoded
-	}
+	readerKey := eventCursorReaderKey(caller, "orchestrator-client:default")
 
 	var response ThreadEventsResponse
 	var acknowledgeSeq int64
 	var shouldAcknowledge bool
 
 	err := service.store.Read(func(state *store.State) error {
+		var cursorSequence int64
+		if input.Cursor != "" {
+			decoded, decodeErr := decodeThreadEventCursor(state, caller, input.ThreadID, input.Cursor, readerKey)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			cursorSequence = decoded
+		}
 		if _, exists := state.Threads[input.ThreadID]; !exists {
 			return notFound(fmt.Sprintf("thread %s does not exist", input.ThreadID))
 		}

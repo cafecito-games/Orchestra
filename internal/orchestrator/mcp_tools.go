@@ -524,6 +524,54 @@ func (service *Service) toolNames() []string {
 	return slices.Clone(protocol.OrchestratorToolNames)
 }
 
+const defaultMCPSessionTimeout = 4 * time.Hour
+
+type mcpSessionErrorWriter struct {
+	writer      http.ResponseWriter
+	wroteHeader bool
+	intercepted bool
+}
+
+func (responseWriter *mcpSessionErrorWriter) Header() http.Header {
+	return responseWriter.writer.Header()
+}
+
+func (responseWriter *mcpSessionErrorWriter) WriteHeader(statusCode int) {
+	if responseWriter.wroteHeader {
+		return
+	}
+	responseWriter.wroteHeader = true
+	contentType := strings.ToLower(strings.TrimSpace(responseWriter.writer.Header().Get("Content-Type")))
+	if statusCode == http.StatusNotFound && !strings.HasPrefix(contentType, "application/json") {
+		responseWriter.intercepted = true
+		return
+	}
+	responseWriter.writer.WriteHeader(statusCode)
+}
+
+func (responseWriter *mcpSessionErrorWriter) Write(data []byte) (int, error) {
+	if !responseWriter.wroteHeader {
+		responseWriter.WriteHeader(http.StatusOK)
+	}
+	if responseWriter.intercepted {
+		return len(data), nil
+	}
+	return responseWriter.writer.Write(data)
+}
+
+func (responseWriter *mcpSessionErrorWriter) Flush() {
+	if responseWriter.intercepted {
+		return
+	}
+	if flusher, ok := responseWriter.writer.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (responseWriter *mcpSessionErrorWriter) Unwrap() http.ResponseWriter {
+	return responseWriter.writer
+}
+
 func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	protocolServer := mcp.NewServer(
 		&mcp.Implementation{Name: "orchestra", Version: protocol.EffectiveBuildVersion()},
@@ -578,14 +626,37 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			return orchestratorMCPResult(resultBytes, err), nil
 		})
 	}
-	handler := mcp.NewStreamableHTTPHandler(
+	sessionTimeout := service.mcpSessionTimeout
+	if sessionTimeout <= 0 {
+		sessionTimeout = defaultMCPSessionTimeout
+	}
+	streamableHandler := mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return protocolServer },
 		&mcp.StreamableHTTPOptions{
 			JSONResponse:        true,
 			MaxRequestBodyBytes: 4 << 20,
-			SessionTimeout:      30 * time.Minute,
+			SessionTimeout:      sessionTimeout,
 		},
 	)
+	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if strings.TrimSpace(request.Header.Get("Mcp-Session-Id")) == "" {
+			streamableHandler.ServeHTTP(writer, request)
+			return
+		}
+		wrapped := &mcpSessionErrorWriter{writer: writer}
+		streamableHandler.ServeHTTP(wrapped, request)
+		if wrapped.intercepted {
+			writer.Header().Del("Content-Type")
+			writer.Header().Del("Content-Length")
+			writer.Header().Del("X-Content-Type-Options")
+			writeJSONError(
+				writer,
+				http.StatusNotFound,
+				"session_expired",
+				"MCP session expired or not found; re-initialize without Mcp-Session-Id",
+			)
+		}
+	})
 	closeSessions := func() {
 		for session := range protocolServer.Sessions() {
 			_ = session.Close()
@@ -777,8 +848,9 @@ func (service *Service) ExecuteOrchestratorTool(
 			return nil, attachErr
 		}
 		responseValue = map[string]any{
-			"attachment": attachment,
-			"cursor":     cursor,
+			"attachment":  attachment,
+			"cursor":      cursor,
+			"eventCursor": cursor,
 		}
 	case "detach_thread":
 		input, decodeErr := decodeToolArguments[DetachThreadInput](rawArguments)
@@ -810,7 +882,7 @@ func (service *Service) ExecuteOrchestratorTool(
 		if err = requireScopeThread(caller, input.ThreadID); err != nil {
 			return nil, err
 		}
-		responseValue, err = service.GetThreadContext(input.ThreadID)
+		responseValue, err = service.GetThreadContextForCaller(caller, input.ThreadID)
 	case "get_thread_events":
 		input, decodeErr := decodeToolArguments[GetThreadEventsInput](rawArguments)
 		if decodeErr != nil {
