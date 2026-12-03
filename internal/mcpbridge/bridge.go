@@ -1131,8 +1131,12 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 	token := bridge.configuration.Token
 	httpClient := bridge.configuration.HTTPClient
 
-	if (!bridge.configuration.EndpointExplicit || !bridge.configuration.TokenExplicit || !bridge.configuration.TLSExplicit) &&
-		strings.TrimSpace(bridge.configuration.ConnectionFilePath) != "" {
+	hasConnectionFile := strings.TrimSpace(bridge.configuration.ConnectionFilePath) != ""
+	if hasConnectionFile && !bridge.configuration.TLSExplicit {
+		httpClient = nil
+	}
+
+	if hasConnectionFile && (!bridge.configuration.EndpointExplicit || !bridge.configuration.TokenExplicit || !bridge.configuration.TLSExplicit) {
 		discovered, _, found, err := localstate.ResolveActiveConnectionState(bridge.configuration.ConnectionFilePath)
 		if err == nil && found {
 			sameEndpoint := !bridge.configuration.EndpointExplicit || localstate.EndpointsMatch(endpoint, discovered.Endpoint)
@@ -1140,12 +1144,14 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 				endpoint = discovered.Endpoint
 			}
 			if sameEndpoint {
-				if !bridge.configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
+				if !bridge.configuration.TokenExplicit {
 					token = discovered.Token
 				}
-				if !bridge.configuration.TLSExplicit && (discovered.TLSCACert != "" || discovered.TLSInsecure) {
+				if !bridge.configuration.TLSExplicit {
 					if discoveredClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0); tlsErr == nil {
 						httpClient = discoveredClient
+					} else {
+						httpClient = &http.Client{}
 					}
 				}
 			}

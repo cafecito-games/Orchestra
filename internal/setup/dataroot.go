@@ -17,31 +17,45 @@ func DefaultDataRoot() string {
 }
 
 // DefaultDataRootForEnvironment resolves the Orchestra-owned data root from a
-// supplied environment lookup when provided, falling back to DefaultDataRoot.
+// supplied environment lookup when provided, matching os.UserConfigDir platform
+// semantics and falling back to DefaultDataRoot.
 func DefaultDataRootForEnvironment(lookupEnvironment func(string) (string, bool)) string {
 	if lookupEnvironment == nil {
 		return DefaultDataRoot()
 	}
-	if xdgConfigHome, found := lookupEnvironment("XDG_CONFIG_HOME"); found && strings.TrimSpace(xdgConfigHome) != "" {
-		return filepath.Join(strings.TrimSpace(xdgConfigHome), "orchestra")
-	}
-	if runtime.GOOS == "windows" {
-		if appData, found := lookupEnvironment("APPDATA"); found && strings.TrimSpace(appData) != "" {
-			return filepath.Join(strings.TrimSpace(appData), "orchestra")
-		}
-	}
-	for _, variableName := range []string{"HOME", "USERPROFILE"} {
-		if homeDirectory, found := lookupEnvironment(variableName); found && strings.TrimSpace(homeDirectory) != "" {
-			cleanHome := strings.TrimSpace(homeDirectory)
-			switch runtime.GOOS {
-			case "darwin":
-				return filepath.Join(cleanHome, "Library", "Application Support", "orchestra")
-			case "windows":
-				return filepath.Join(cleanHome, "orchestra")
-			default:
-				return filepath.Join(cleanHome, ".config", "orchestra")
-			}
-		}
+	if resolved, ok := defaultDataRootForPlatform(runtime.GOOS, lookupEnvironment); ok {
+		return resolved
 	}
 	return DefaultDataRoot()
+}
+
+func defaultDataRootForPlatform(goos string, lookupEnvironment func(string) (string, bool)) (string, bool) {
+	if dataRoot, found := lookupEnvironment("ORCHESTRA_DATA_ROOT"); found && strings.TrimSpace(dataRoot) != "" {
+		return strings.TrimSpace(dataRoot), true
+	}
+	switch goos {
+	case "darwin":
+		if homeDirectory, found := lookupEnvironment("HOME"); found && strings.TrimSpace(homeDirectory) != "" {
+			return filepath.Join(strings.TrimSpace(homeDirectory), "Library", "Application Support", "orchestra"), true
+		}
+		return "", false
+	case "windows":
+		for _, variableName := range []string{"AppData", "APPDATA"} {
+			if appData, found := lookupEnvironment(variableName); found && strings.TrimSpace(appData) != "" {
+				return filepath.Join(strings.TrimSpace(appData), "orchestra"), true
+			}
+		}
+		if userProfile, found := lookupEnvironment("USERPROFILE"); found && strings.TrimSpace(userProfile) != "" {
+			return filepath.Join(strings.TrimSpace(userProfile), "orchestra"), true
+		}
+		return "", false
+	default:
+		if xdgConfigHome, found := lookupEnvironment("XDG_CONFIG_HOME"); found && strings.TrimSpace(xdgConfigHome) != "" {
+			return filepath.Join(strings.TrimSpace(xdgConfigHome), "orchestra"), true
+		}
+		if homeDirectory, found := lookupEnvironment("HOME"); found && strings.TrimSpace(homeDirectory) != "" {
+			return filepath.Join(strings.TrimSpace(homeDirectory), ".config", "orchestra"), true
+		}
+		return "", false
+	}
 }

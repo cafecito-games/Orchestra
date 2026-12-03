@@ -749,3 +749,86 @@ func TestBridgeAutoDiscoversAndHotReloadsConnectionFile(t *testing.T) {
 	secondCreate := readResponseByID(3)
 	assert.NotEqual(t, true, secondCreate["result"].(map[string]any)["isError"])
 }
+
+func TestBridgeReconnectDropsInsecureTLSClientWhenSwitchingToStrictRemoteMaster(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	require.NotEmpty(t, connectionFilePath)
+
+	localTLSServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer localTLSServer.Close()
+
+	// Seed local master connection.json with TLSInsecure=true so ParseConfiguration
+	// initializes configuration.HTTPClient with InsecureSkipVerify=true.
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:    localTLSServer.URL,
+		AuthMode:    "token",
+		Token:       "local-insecure-token",
+		TLSInsecure: true,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err)
+	assert.False(t, configuration.TLSExplicit)
+	require.NotNil(t, configuration.HTTPClient)
+
+	bridge := NewBridge(configuration)
+
+	initialEndpoint, initialToken, initialClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, localTLSServer.URL, initialEndpoint)
+	assert.Equal(t, "local-insecure-token", initialToken)
+	require.NotNil(t, initialClient)
+	initialTransport, ok := initialClient.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, initialTransport.TLSClientConfig)
+	assert.True(t, initialTransport.TLSClientConfig.InsecureSkipVerify)
+
+	// Stop the local insecure TLS master and advertise a remote HTTPS master
+	// with strict TLS verification (TLSInsecure=false, TLSCACert="").
+	localTLSServer.Close()
+
+	remoteSelfSignedServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer remoteSelfSignedServer.Close()
+
+	slaveConnectionPath := localstate.SlaveConnectionFilePath(connectionFilePath)
+	require.NoError(t, localstate.WriteConnectionState(slaveConnectionPath, localstate.ConnectionState{
+		Endpoint:    remoteSelfSignedServer.URL,
+		AuthMode:    "tailscale",
+		Token:       "",
+		TLSCACert:   "",
+		TLSInsecure: false,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceSlave,
+	}))
+
+	reconnectedEndpoint, reconnectedToken, reconnectedClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, remoteSelfSignedServer.URL, reconnectedEndpoint)
+	assert.Empty(t, reconnectedToken, "must not leak previous local master token to remote tailscale master")
+	require.NotNil(t, reconnectedClient)
+
+	if transport, hasTransport := reconnectedClient.Transport.(*http.Transport); hasTransport && transport != nil && transport.TLSClientConfig != nil {
+		assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+	}
+
+	// Verify the reconnected HTTP client enforces TLS certificate verification against an untrusted cert.
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, remoteSelfSignedServer.URL, nil)
+	require.NoError(t, err)
+	response, dialErr := reconnectedClient.Do(request)
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.Error(t, dialErr, "strict remote target must reject untrusted TLS certificate rather than reusing InsecureSkipVerify")
+}

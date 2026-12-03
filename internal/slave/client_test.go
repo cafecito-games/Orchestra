@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -369,6 +370,37 @@ func TestParseConfiguration_DefaultsWorkspaceRootToWorkingDirectory(t *testing.T
 	)
 	require.NoError(t, err)
 	require.Equal(t, expectedRoots, configuration.WorkspaceRoots)
+}
+
+func TestParseConfiguration_ResolvesRelativeTLSCACertPath(t *testing.T) {
+	workingDirectory := t.TempDir()
+	certificatesDirectory := filepath.Join(workingDirectory, "certs")
+	require.NoError(t, os.MkdirAll(certificatesDirectory, 0o755))
+
+	testServer := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer testServer.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: testServer.Certificate().Raw,
+	})
+	caFilePath := filepath.Join(certificatesDirectory, "ca.pem")
+	require.NoError(t, os.WriteFile(caFilePath, caPEM, 0o600))
+
+	t.Chdir(workingDirectory)
+
+	relativeCAPath := filepath.Join("certs", "ca.pem")
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--tls-ca", relativeCAPath},
+		func(string) (string, bool) { return "", false },
+	)
+	require.NoError(t, err)
+	assert.True(t, filepath.IsAbs(configuration.TLSCACert))
+	expectedAbsolutePath, err := filepath.Abs(relativeCAPath)
+	require.NoError(t, err)
+	assert.Equal(t, expectedAbsolutePath, configuration.TLSCACert)
 }
 
 func TestParseConfiguration_RequireACPAndFallbackConflict(t *testing.T) {

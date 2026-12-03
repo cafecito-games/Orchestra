@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -599,4 +600,69 @@ func createTestZipArchive(t *testing.T, entryPath string, content []byte) []byte
 	require.NoError(t, err)
 	require.NoError(t, zipWriter.Close())
 	return buffer.Bytes()
+}
+
+func TestDefaultDataRootForPlatform_MatchesOSUserConfigDirSemantics(t *testing.T) {
+	homeDirectory := filepath.Join(t.TempDir(), "home")
+	xdgConfigHome := filepath.Join(t.TempDir(), "xdg-config")
+	explicitDataRoot := filepath.Join(t.TempDir(), "explicit-data-root")
+	windowsAppData := filepath.Join(t.TempDir(), "AppData", "Roaming")
+
+	lookupFrom := func(values map[string]string) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			value, found := values[name]
+			return value, found
+		}
+	}
+
+	// macOS ignores XDG_CONFIG_HOME and matches os.UserConfigDir() ($HOME/Library/Application Support).
+	darwinRoot, ok := defaultDataRootForPlatform("darwin", lookupFrom(map[string]string{
+		"HOME":            homeDirectory,
+		"XDG_CONFIG_HOME": xdgConfigHome,
+	}))
+	require.True(t, ok)
+	assert.Equal(t, filepath.Join(homeDirectory, "Library", "Application Support", "orchestra"), darwinRoot)
+
+	// Linux honors XDG_CONFIG_HOME when set and falls back to $HOME/.config otherwise.
+	linuxXDGRoot, ok := defaultDataRootForPlatform("linux", lookupFrom(map[string]string{
+		"HOME":            homeDirectory,
+		"XDG_CONFIG_HOME": xdgConfigHome,
+	}))
+	require.True(t, ok)
+	assert.Equal(t, filepath.Join(xdgConfigHome, "orchestra"), linuxXDGRoot)
+
+	linuxHomeRoot, ok := defaultDataRootForPlatform("linux", lookupFrom(map[string]string{
+		"HOME": homeDirectory,
+	}))
+	require.True(t, ok)
+	assert.Equal(t, filepath.Join(homeDirectory, ".config", "orchestra"), linuxHomeRoot)
+
+	// Windows uses AppData before USERPROFILE.
+	windowsRoot, ok := defaultDataRootForPlatform("windows", lookupFrom(map[string]string{
+		"AppData":     windowsAppData,
+		"USERPROFILE": homeDirectory,
+	}))
+	require.True(t, ok)
+	assert.Equal(t, filepath.Join(windowsAppData, "orchestra"), windowsRoot)
+
+	// ORCHESTRA_DATA_ROOT overrides platform defaults on every OS.
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		overrideRoot, found := defaultDataRootForPlatform(goos, lookupFrom(map[string]string{
+			"ORCHESTRA_DATA_ROOT": explicitDataRoot,
+			"HOME":                homeDirectory,
+			"XDG_CONFIG_HOME":     xdgConfigHome,
+			"AppData":             windowsAppData,
+		}))
+		require.True(t, found)
+		assert.Equal(t, explicitDataRoot, overrideRoot)
+	}
+
+	// Verify DefaultDataRootForEnvironment on the current platform directly.
+	if runtime.GOOS == "darwin" {
+		resolved := DefaultDataRootForEnvironment(lookupFrom(map[string]string{
+			"HOME":            homeDirectory,
+			"XDG_CONFIG_HOME": xdgConfigHome,
+		}))
+		assert.Equal(t, filepath.Join(homeDirectory, "Library", "Application Support", "orchestra"), resolved)
+	}
 }

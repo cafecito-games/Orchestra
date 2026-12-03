@@ -2,6 +2,7 @@ package localstate_test
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -270,11 +271,38 @@ func TestResolveConnectionFilePath_XDGAndDisabledPaths(t *testing.T) {
 func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.True(t, localstate.EndpointsMatch("http://100.77.10.50:8787", "ws://100.77.10.50:8787/"))
 	assert.True(t, localstate.EndpointsMatch("https://Master.Tailnet.ts.net:8443/", "wss://master.tailnet.ts.net:8443"))
+	assert.True(t, localstate.EndpointsMatch("https://gateway.example.net/orchestra/", "wss://gateway.example.net/orchestra/control-agent"))
+	assert.True(t, localstate.EndpointsMatch("https://gateway.example.net/orchestra", "wss://gateway.example.net/orchestra/orchestrator-client/"))
+	assert.False(t, localstate.EndpointsMatch("https://gateway.example.net/orchestra", "https://gateway.example.net/other"))
 	assert.False(t, localstate.EndpointsMatch("http://127.0.0.1:8787", "http://100.77.10.50:8787"))
 	assert.False(t, localstate.EndpointsMatch("http://127.0.0.1:8787", "http://127.0.0.1:9999"))
 	assert.False(t, localstate.EndpointsMatch("", "http://127.0.0.1:8787"))
-	assert.Equal(t, "http://100.77.10.50:8787", localstate.NormalizeEndpointURL("ws://100.77.10.50:8787/control"))
+
+	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra"))
+	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
+	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("wss://gateway.example.net/orchestra/control-agent"))
+	assert.Equal(t, "http://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("ws://gateway.example.net/orchestra/orchestrator-client/"))
+	assert.Equal(t, "http://100.77.10.50:8787", localstate.NormalizeEndpointURL("ws://100.77.10.50:8787/control-agent"))
 	assert.Equal(t, "https://100.77.10.50:8443", localstate.NormalizeEndpointURL("wss://100.77.10.50:8443/"))
+}
+
+func TestWriteConnectionState_ResolvesRelativeTLSCACertToAbsolutePath(t *testing.T) {
+	connectionPath := filepath.Join(t.TempDir(), "slave-connection.json")
+	relativeCAPath := filepath.Join("certs", "custom-ca.pem")
+	expectedAbsolutePath, err := filepath.Abs(relativeCAPath)
+	require.NoError(t, err)
+
+	require.NoError(t, localstate.WriteConnectionState(connectionPath, localstate.ConnectionState{
+		Endpoint:  "https://100.77.10.50:8787",
+		TLSCACert: relativeCAPath,
+		Source:    localstate.ConnectionSourceSlave,
+	}))
+
+	loaded, found, err := localstate.ReadConnectionState(connectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.True(t, filepath.IsAbs(loaded.TLSCACert))
+	assert.Equal(t, expectedAbsolutePath, loaded.TLSCACert)
 }
 
 func TestResolveActiveConnectionState_Precedence(t *testing.T) {
@@ -312,9 +340,17 @@ func TestResolveActiveConnectionState_Precedence(t *testing.T) {
 	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
 	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
 
-	// Live local master always wins over live slave, even with an older timestamp.
+	// Live local master (alive PID AND listening TCP port) always wins over live slave, even with an older timestamp.
+	var listenConfig net.ListenConfig
+	localMasterListener, err := listenConfig.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	localMasterEndpoint := "http://" + localMasterListener.Addr().String()
+	t.Cleanup(func() {
+		_ = localMasterListener.Close()
+	})
+
 	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{
-		Endpoint:  "http://127.0.0.1:8787",
+		Endpoint:  localMasterEndpoint,
 		AuthMode:  "token",
 		Token:     "local-master-token",
 		ProcessID: currentPID,
@@ -326,9 +362,18 @@ func TestResolveActiveConnectionState_Precedence(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	assert.Equal(t, masterConnectionPath, activePath)
-	assert.Equal(t, "http://127.0.0.1:8787", active.Endpoint)
+	assert.Equal(t, localMasterEndpoint, active.Endpoint)
 	assert.Equal(t, "local-master-token", active.Token)
 	assert.Equal(t, localstate.ConnectionSourceMaster, active.Source)
+
+	// Recycled PID (PID is still alive in the OS, but the local master's port is closed) yields to live slave.
+	require.NoError(t, localMasterListener.Close())
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, slaveConnectionPath, activePath)
+	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
 
 	// Dead local master (non-running PID) yields to live slave, even if master timestamp is newer.
 	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{

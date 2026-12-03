@@ -4,6 +4,7 @@
 package localstate
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,8 @@ import (
 const (
 	ConnectionSourceMaster = "master"
 	ConnectionSourceSlave  = "slave"
+
+	localMasterDialTimeout = 200 * time.Millisecond
 )
 
 type ConnectionState struct {
@@ -100,7 +103,9 @@ func SlaveConnectionFilePath(connectionFilePath string) string {
 }
 
 // NormalizeEndpointURL converts an HTTP or WebSocket Orchestra endpoint into a
-// canonical http(s)://host[:port] URL without path, query, or trailing slash.
+// canonical http(s)://host[:port][/prefix] URL, preserving reverse-proxy path
+// prefixes while trimming trailing slashes, control WebSocket leaf suffixes,
+// query strings, and fragments.
 func NormalizeEndpointURL(rawEndpoint string) string {
 	trimmed := strings.TrimSpace(rawEndpoint)
 	if trimmed == "" {
@@ -123,7 +128,14 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 		parsed.Scheme = strings.ToLower(parsed.Scheme)
 	}
 	parsed.Host = strings.ToLower(parsed.Host)
-	parsed.Path = ""
+	cleanPath := strings.TrimRight(parsed.Path, "/")
+	for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
+		if prefix, found := strings.CutSuffix(cleanPath, leafSuffix); found {
+			cleanPath = strings.TrimRight(prefix, "/")
+			break
+		}
+	}
+	parsed.Path = cleanPath
 	parsed.RawPath = ""
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
@@ -143,6 +155,14 @@ func WriteConnectionState(filePath string, state ConnectionState) error {
 		return nil
 	}
 	trimmedPath := strings.TrimSpace(filePath)
+	if trimmedCA := strings.TrimSpace(state.TLSCACert); trimmedCA != "" {
+		if !filepath.IsAbs(trimmedCA) {
+			if absoluteCA, absErr := filepath.Abs(trimmedCA); absErr == nil {
+				trimmedCA = absoluteCA
+			}
+		}
+		state.TLSCACert = trimmedCA
+	}
 	if state.UpdatedAt == "" {
 		state.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -220,7 +240,10 @@ func ResolveActiveConnectionState(connectionFilePath string) (ConnectionState, s
 	slaveAlive := slaveState.ProcessID > 0 && IsProcessAlive(slaveState.ProcessID)
 
 	if masterAlive {
-		return masterState, trimmedMasterPath, true, nil
+		if !slaveAlive || isEndpointTCPReachable(masterState.Endpoint, localMasterDialTimeout) {
+			return masterState, trimmedMasterPath, true, nil
+		}
+		return slaveState, slavePath, true, nil
 	}
 	if slaveAlive {
 		if masterState.ProcessID > 0 {
@@ -236,6 +259,34 @@ func ResolveActiveConnectionState(connectionFilePath string) (ConnectionState, s
 		return slaveState, slavePath, true, nil
 	}
 	return masterState, trimmedMasterPath, true, nil
+}
+
+func isEndpointTCPReachable(rawEndpoint string, timeout time.Duration) bool {
+	normalized := NormalizeEndpointURL(rawEndpoint)
+	if normalized == "" {
+		return false
+	}
+	parsed, err := url.Parse(normalized)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	address := parsed.Host
+	if _, _, splitErr := net.SplitHostPort(address); splitErr != nil {
+		defaultPort := "80"
+		if strings.EqualFold(parsed.Scheme, "https") {
+			defaultPort = "443"
+		}
+		address = net.JoinHostPort(parsed.Hostname(), defaultPort)
+	}
+	dialContext, cancelDial := context.WithTimeout(context.Background(), timeout)
+	defer cancelDial()
+	dialer := &net.Dialer{Timeout: timeout}
+	connection, dialErr := dialer.DialContext(dialContext, "tcp", address)
+	if dialErr != nil {
+		return false
+	}
+	_ = connection.Close()
+	return true
 }
 
 func parseStateTimestamp(raw string) time.Time {

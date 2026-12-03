@@ -431,6 +431,11 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 	configuration.DataRoot = resolvedDataRoot
 	configuration.TLSCACert = strings.TrimSpace(tlsCACert)
+	if configuration.TLSCACert != "" && !filepath.IsAbs(configuration.TLSCACert) {
+		if absoluteCACert, absErr := filepath.Abs(configuration.TLSCACert); absErr == nil {
+			configuration.TLSCACert = absoluteCACert
+		}
+	}
 	configuration.TLSInsecure = tlsInsecure
 	if configuration.TLSCACert != "" || configuration.TLSInsecure {
 		httpClient, tlsErr := protocol.BuildHTTPClient(configuration.TLSCACert, configuration.TLSInsecure, 0)
