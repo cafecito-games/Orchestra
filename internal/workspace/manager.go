@@ -1112,7 +1112,7 @@ func (manager *Manager) LandLease(
 		dirtyResult := baseResult
 		dirtyResult.Status = protocol.WorkspaceLandingStatusDirty
 		dirtyResult.Reason = "source_operation_in_progress"
-		dirtyResult.Detail = "source checkout has an unfinished git merge, rebase, or cherry-pick"
+		dirtyResult.Detail = "source checkout has an unfinished git merge, rebase, cherry-pick, revert, or bisect"
 		return dirtyResult, nil
 	}
 
@@ -1549,16 +1549,27 @@ func parseDirtyPaths(output []byte, ignoreManagedOrchestraDirectory bool) ([]str
 	return paths, nil
 }
 
+// hasInProgressGitOperation mirrors Git's wt_status_get_state checks for active
+// repository operations. It intentionally excludes REBASE_HEAD because Git can
+// leave a stale REBASE_HEAD behind after a rebase completes or is interrupted,
+// whereas rebase-merge and rebase-apply are the authoritative rebase state
+// directories.
 func hasInProgressGitOperation(gitDirectory string) bool {
-	for _, marker := range []string{
+	for _, fileMarker := range []string{
 		"MERGE_HEAD",
 		"CHERRY_PICK_HEAD",
-		"REBASE_HEAD",
 		"REVERT_HEAD",
+		"BISECT_LOG",
+	} {
+		if information, err := os.Lstat(filepath.Join(gitDirectory, fileMarker)); err == nil && !information.IsDir() {
+			return true
+		}
+	}
+	for _, directoryMarker := range []string{
 		"rebase-merge",
 		"rebase-apply",
 	} {
-		if _, err := os.Lstat(filepath.Join(gitDirectory, marker)); err == nil {
+		if information, err := os.Lstat(filepath.Join(gitDirectory, directoryMarker)); err == nil && information.IsDir() {
 			return true
 		}
 	}
