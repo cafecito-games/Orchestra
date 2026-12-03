@@ -10,10 +10,16 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+)
+
+const (
+	ConnectionSourceMaster = "master"
+	ConnectionSourceSlave  = "slave"
 )
 
 type ConnectionState struct {
@@ -24,6 +30,7 @@ type ConnectionState struct {
 	TLSInsecure   bool   `json:"tlsInsecure,omitempty"`
 	DataDirectory string `json:"dataDir,omitempty"`
 	ProcessID     int    `json:"pid,omitempty"`
+	Source        string `json:"source,omitempty"`
 	UpdatedAt     string `json:"updatedAt"`
 }
 
@@ -32,13 +39,16 @@ func IsDisabledConnectionFilePath(value string) bool {
 	return trimmed == "" ||
 		strings.EqualFold(trimmed, "none") ||
 		strings.EqualFold(trimmed, "off") ||
-		strings.EqualFold(trimmed, "false")
+		strings.EqualFold(trimmed, "false") ||
+		trimmed == os.DevNull ||
+		strings.EqualFold(trimmed, "/dev/null") ||
+		strings.EqualFold(trimmed, "nul")
 }
 
 // ResolveConnectionFilePath returns the local connection discovery file path.
-// When a custom lookupEnvironment omits HOME, USERPROFILE, ORCHESTRA_DATA_ROOT,
-// and ORCHESTRA_CONNECTION_FILE (such as isolated unit tests), it returns ""
-// so tests never read or modify the operator's real home directory.
+// When a custom lookupEnvironment omits HOME, USERPROFILE, XDG_DATA_HOME,
+// ORCHESTRA_DATA_ROOT, and ORCHESTRA_CONNECTION_FILE (such as isolated unit tests),
+// it returns "" so tests never read or modify the operator's real home directory.
 func ResolveConnectionFilePath(lookupEnvironment func(string) (string, bool)) string {
 	useOSFallback := lookupEnvironment == nil
 	if lookupEnvironment == nil {
@@ -58,10 +68,74 @@ func ResolveConnectionFilePath(lookupEnvironment func(string) (string, bool)) st
 		return filepath.Join(expandHomePrefix(strings.TrimSpace(dataRoot), homeDirectory), "connection.json")
 	}
 
+	if xdgDataHome, found := lookupEnvironment("XDG_DATA_HOME"); found && strings.TrimSpace(xdgDataHome) != "" {
+		return filepath.Join(expandHomePrefix(strings.TrimSpace(xdgDataHome), homeDirectory), "orchestra", "connection.json")
+	}
+
 	if homeDirectory == "" {
 		return ""
 	}
 	return filepath.Join(homeDirectory, ".local", "share", "orchestra", "connection.json")
+}
+
+// SlaveConnectionFilePath returns the companion discovery file path written by
+// a connected `orchestra slave` daemon without clobbering the local master's
+// connection.json file.
+func SlaveConnectionFilePath(connectionFilePath string) string {
+	if IsDisabledConnectionFilePath(connectionFilePath) {
+		return ""
+	}
+	trimmed := strings.TrimSpace(connectionFilePath)
+	directory := filepath.Dir(trimmed)
+	baseName := filepath.Base(trimmed)
+	if strings.EqualFold(baseName, "connection.json") {
+		return filepath.Join(directory, "slave-connection.json")
+	}
+	extension := filepath.Ext(baseName)
+	if extension == "" {
+		return filepath.Join(directory, baseName+".slave.json")
+	}
+	stem := strings.TrimSuffix(baseName, extension)
+	return filepath.Join(directory, stem+".slave"+extension)
+}
+
+// NormalizeEndpointURL converts an HTTP or WebSocket Orchestra endpoint into a
+// canonical http(s)://host[:port] URL without path, query, or trailing slash.
+func NormalizeEndpointURL(rawEndpoint string) string {
+	trimmed := strings.TrimSpace(rawEndpoint)
+	if trimmed == "" {
+		return ""
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "http://" + candidate
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil || parsed.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "ws", "http":
+		parsed.Scheme = "http"
+	case "wss", "https":
+		parsed.Scheme = "https"
+	default:
+		parsed.Scheme = strings.ToLower(parsed.Scheme)
+	}
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Path = ""
+	parsed.RawPath = ""
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return strings.TrimRight(parsed.String(), "/")
+}
+
+// EndpointsMatch reports whether two Orchestra endpoints refer to the same
+// master scheme and host:port after normalizing HTTP/WebSocket schemes.
+func EndpointsMatch(firstEndpoint string, secondEndpoint string) bool {
+	normalizedFirst := NormalizeEndpointURL(firstEndpoint)
+	normalizedSecond := NormalizeEndpointURL(secondEndpoint)
+	return normalizedFirst != "" && normalizedFirst == normalizedSecond
 }
 
 func WriteConnectionState(filePath string, state ConnectionState) error {
@@ -100,10 +174,80 @@ func ReadConnectionState(filePath string) (ConnectionState, bool, error) {
 	state.AuthMode = strings.ToLower(strings.TrimSpace(state.AuthMode))
 	state.Token = strings.TrimSpace(state.Token)
 	state.TLSCACert = strings.TrimSpace(state.TLSCACert)
+	state.Source = strings.ToLower(strings.TrimSpace(state.Source))
 	if state.Endpoint == "" && state.Token == "" {
 		return ConnectionState{}, false, nil
 	}
 	return state, true, nil
+}
+
+// ResolveActiveConnectionState selects the active local discovery state between
+// the local master file (connection.json) and the companion slave discovery file
+// (slave-connection.json). A live local master always takes precedence over a
+// slave-advertised remote master; when no live local master is running, an active
+// slave's master endpoint is returned instead.
+func ResolveActiveConnectionState(connectionFilePath string) (ConnectionState, string, bool, error) {
+	if IsDisabledConnectionFilePath(connectionFilePath) {
+		return ConnectionState{}, "", false, nil
+	}
+
+	trimmedMasterPath := strings.TrimSpace(connectionFilePath)
+	masterState, hasMaster, masterErr := ReadConnectionState(trimmedMasterPath)
+	if hasMaster && masterState.Source == "" {
+		masterState.Source = ConnectionSourceMaster
+	}
+
+	slavePath := SlaveConnectionFilePath(trimmedMasterPath)
+	slaveState, hasSlave, slaveErr := ReadConnectionState(slavePath)
+	if hasSlave && slaveState.Source == "" {
+		slaveState.Source = ConnectionSourceSlave
+	}
+
+	if !hasMaster && !hasSlave {
+		if masterErr != nil {
+			return ConnectionState{}, "", false, masterErr
+		}
+		return ConnectionState{}, "", false, slaveErr
+	}
+	if hasMaster && !hasSlave {
+		return masterState, trimmedMasterPath, true, nil
+	}
+	if !hasMaster && hasSlave {
+		return slaveState, slavePath, true, nil
+	}
+
+	masterAlive := masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID)
+	slaveAlive := slaveState.ProcessID > 0 && IsProcessAlive(slaveState.ProcessID)
+
+	if masterAlive {
+		return masterState, trimmedMasterPath, true, nil
+	}
+	if slaveAlive {
+		if masterState.ProcessID > 0 {
+			return slaveState, slavePath, true, nil
+		}
+		if !parseStateTimestamp(masterState.UpdatedAt).After(parseStateTimestamp(slaveState.UpdatedAt)) {
+			return slaveState, slavePath, true, nil
+		}
+		return masterState, trimmedMasterPath, true, nil
+	}
+
+	if parseStateTimestamp(slaveState.UpdatedAt).After(parseStateTimestamp(masterState.UpdatedAt)) {
+		return slaveState, slavePath, true, nil
+	}
+	return masterState, trimmedMasterPath, true, nil
+}
+
+func parseStateTimestamp(raw string) time.Time {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
 }
 
 // EnsureMasterToken returns an explicit token when provided (seeding <dataDir>/token

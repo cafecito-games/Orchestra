@@ -30,7 +30,7 @@ func TestSystemAutonomousCoordinatorWakeMultiStageDAG(t *testing.T) {
 	listenAddress := allocateFreeLoopbackAddress(t)
 	masterBaseURL := "http://" + listenAddress
 	masterDataDir := filepath.Join(t.TempDir(), "master-data")
-	workerEnv := buildWorkerEnvironment(fakeHarnesses, "ANTHROPIC_MOCK_LOCAL=1")
+	workerEnv := buildWorkerEnvironment(t, fakeHarnesses, "ANTHROPIC_MOCK_LOCAL=1")
 
 	masterProcess := startManagedProcess(t, "coord-wake-master", binaries.orchestraPath, []string{
 		"master",

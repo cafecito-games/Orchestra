@@ -138,6 +138,7 @@ func tryResolveLocalMaster(
 		return false
 	}
 	configuration.ControlEndpoint = discovered.Endpoint
+	configuration.AuthMode = discovered.AuthMode
 	if !configuration.TokenExplicit && (discovered.Token != "" || strings.EqualFold(discovered.AuthMode, tailscaleauth.AuthModeTailscale)) {
 		configuration.Token = discovered.Token
 	}
@@ -151,6 +152,7 @@ func tryResolveLocalMaster(
 
 func applyDiscoveredMaster(configuration *slave.Configuration, chosen tailscaleauth.DiscoveredMaster) {
 	configuration.ControlEndpoint = chosen.Endpoint
+	configuration.AuthMode = chosen.AuthMode
 	if !configuration.TokenExplicit && strings.EqualFold(chosen.AuthMode, tailscaleauth.AuthModeTailscale) {
 		configuration.Token = ""
 	}

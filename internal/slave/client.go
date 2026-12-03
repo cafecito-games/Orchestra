@@ -74,6 +74,7 @@ type Client struct {
 	activityLogger     *activitylog.Logger
 	loggerMutex        sync.RWMutex
 	logger             func(string)
+	onAdmitted         func(endpoint string, token string)
 	now                func() time.Time
 
 	mcpServer *mcpserver.Server
@@ -164,6 +165,21 @@ func (client *Client) SetLogger(logger func(string)) {
 	client.loggerMutex.Lock()
 	client.logger = logger
 	client.loggerMutex.Unlock()
+}
+
+func (client *Client) SetOnAdmitted(callback func(endpoint string, token string)) {
+	client.loggerMutex.Lock()
+	client.onAdmitted = callback
+	client.loggerMutex.Unlock()
+}
+
+func (client *Client) notifyAdmitted() {
+	client.loggerMutex.RLock()
+	callback := client.onAdmitted
+	client.loggerMutex.RUnlock()
+	if callback != nil {
+		callback(client.endpoint, client.token)
+	}
 }
 
 func (client *Client) SetTarget(endpoint string, token string) {
@@ -328,6 +344,7 @@ func (client *Client) runConnection(operationContext context.Context) (bool, err
 				if err := client.completeAdmissionHandshake(connectionContext, connection); err != nil {
 					return true, err
 				}
+				client.notifyAdmitted()
 				client.logf("admitted and synced with master (node=%s)", client.node.ID)
 				client.activityLogger.Info(
 					"master",

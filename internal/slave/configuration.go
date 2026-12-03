@@ -57,7 +57,10 @@ type Configuration struct {
 	Concurrency          int
 	InstanceCapacity     int
 	Token                string
+	AuthMode             string
 	TokenExplicit        bool
+	TLSCACert            string
+	TLSInsecure          bool
 	TLSExplicit          bool
 	DataRoot             string
 	AdapterManifest      string
@@ -311,18 +314,22 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 
 	if configuration.ConnectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
 		if discovered, found, readErr := localstate.ReadConnectionState(configuration.ConnectionFilePath); readErr == nil && found {
+			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(configuration.ControlEndpoint, discovered.Endpoint)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				configuration.ControlEndpoint = strings.TrimSpace(discovered.Endpoint)
 			}
-			if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
-				configuration.Token = strings.TrimSpace(discovered.Token)
-			}
-			if !tlsExplicit {
-				if strings.TrimSpace(discovered.TLSCACert) != "" {
-					tlsCACert = strings.TrimSpace(discovered.TLSCACert)
+			if sameEndpoint {
+				if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
+					configuration.Token = strings.TrimSpace(discovered.Token)
+					configuration.AuthMode = discovered.AuthMode
 				}
-				if discovered.TLSInsecure {
-					tlsInsecure = true
+				if !tlsExplicit {
+					if strings.TrimSpace(discovered.TLSCACert) != "" {
+						tlsCACert = strings.TrimSpace(discovered.TLSCACert)
+					}
+					if discovered.TLSInsecure {
+						tlsInsecure = true
+					}
 				}
 			}
 		}
@@ -418,13 +425,15 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 	configuration.ApprovalPolicies = policies
 
-	resolvedDataRoot, err := resolveDataRootPath(configuration.DataRoot)
+	resolvedDataRoot, err := resolveDataRootPath(configuration.DataRoot, rawLookupEnvironment)
 	if err != nil {
 		return Configuration{}, err
 	}
 	configuration.DataRoot = resolvedDataRoot
-	if tlsCACert != "" || tlsInsecure {
-		httpClient, tlsErr := protocol.BuildHTTPClient(tlsCACert, tlsInsecure, 0)
+	configuration.TLSCACert = strings.TrimSpace(tlsCACert)
+	configuration.TLSInsecure = tlsInsecure
+	if configuration.TLSCACert != "" || configuration.TLSInsecure {
+		httpClient, tlsErr := protocol.BuildHTTPClient(configuration.TLSCACert, configuration.TLSInsecure, 0)
 		if tlsErr != nil {
 			return Configuration{}, tlsErr
 		}
@@ -454,7 +463,7 @@ func BuildRuntime(operationContext context.Context, configuration Configuration)
 		configuration.Kind = DefaultKind
 	}
 	if configuration.DataRoot == "" {
-		resolvedRoot, err := resolveDataRootPath("")
+		resolvedRoot, err := resolveDataRootPath("", nil)
 		if err != nil {
 			return nil, err
 		}
@@ -875,10 +884,10 @@ func VerifyWorkspaceWithinRoots(roots []string, targetDirectory string) (string,
 	return "", fmt.Errorf("workspace %s is outside this slave node's allowed roots", cleanTarget)
 }
 
-func resolveDataRootPath(configured string) (string, error) {
+func resolveDataRootPath(configured string, lookupEnvironment func(string) (string, bool)) (string, error) {
 	target := strings.TrimSpace(configured)
 	if target == "" {
-		target = setup.DefaultDataRoot()
+		target = setup.DefaultDataRootForEnvironment(lookupEnvironment)
 	}
 	return filepath.Abs(target)
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/cli"
 	"github.com/cafecito-games/Orchestra/internal/harness"
 	"github.com/cafecito-games/Orchestra/internal/localstate"
+	"github.com/cafecito-games/Orchestra/internal/mcpbridge"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/selfupdate"
@@ -37,15 +38,16 @@ import (
 )
 
 func TestCLIVersionAndHelp(t *testing.T) {
+	noEnvironment := func(string) (string, bool) { return "", false }
 	var stdout, stderr bytes.Buffer
-	exitCode := cli.Run(t.Context(), []string{"version"}, nil, &stdout, &stderr, nil)
+	exitCode := cli.Run(t.Context(), []string{"version"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "orchestra ")
 	assert.Contains(t, stdout.String(), "protocol v1")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"version", "--json"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"version", "--json"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	var versionPayload map[string]string
 	require.NoError(t, json.Unmarshal(stdout.Bytes(), &versionPayload))
@@ -55,32 +57,32 @@ func TestCLIVersionAndHelp(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"--help"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"--help"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "Runtime Modes:")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"slave", "--help"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"slave", "--help"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "--require-acp")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"relay", "--help"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"relay", "--help"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 0, exitCode)
 	assert.Contains(t, stdout.String(), "communication-only Agent Mail relay")
 	assert.NotContains(t, stdout.String(), "--workspace-root")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"slave", "--workspace-root", t.TempDir(), "--require-acp", "--acp-native-fallback", "claude-cli"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"slave", "--workspace-root", t.TempDir(), "--require-acp", "--acp-native-fallback", "claude-cli"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 2, exitCode)
 	assert.Contains(t, stderr.String(), "--require-acp cannot be combined with --acp-native-fallback")
 
 	stdout.Reset()
 	stderr.Reset()
-	exitCode = cli.Run(t.Context(), []string{"nonexistent"}, nil, &stdout, &stderr, nil)
+	exitCode = cli.Run(t.Context(), []string{"nonexistent"}, nil, &stdout, &stderr, noEnvironment)
 	assert.Equal(t, 2, exitCode)
 	assert.Contains(t, stderr.String(), "unknown subcommand")
 }
@@ -448,10 +450,11 @@ func TestCLISetupApplyAndRollback(t *testing.T) {
 }
 
 func TestCLISlaveValidation(t *testing.T) {
+	noEnvironment := func(string) (string, bool) { return "", false }
 	runCLI := func(arguments ...string) (int, string, string) {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		code := cli.Run(t.Context(), arguments, nil, &stdout, &stderr, nil)
+		code := cli.Run(t.Context(), arguments, nil, &stdout, &stderr, noEnvironment)
 		return code, stdout.String(), stderr.String()
 	}
 
@@ -1820,4 +1823,183 @@ func TestCLIRoomSubChannelsWaitAndTail(t *testing.T) {
 	}
 	assert.True(t, seenRoomMessage, "expected room_message in tail stream")
 	assert.True(t, seenThreadEvent, "expected thread_event in tail stream")
+}
+
+func TestCLISlaveRemoteDiscoveryAndLocalMasterPrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	installFakeClaudeOnPath(t)
+
+	// Start a simulated remote master (no local discovery file written on this host).
+	remoteMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "remote-master-secret-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "remote-master-state"),
+		ConnectionFilePath: "none",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = remoteMaster.Shutdown(t.Context())
+	})
+
+	// Isolate the local host's HOME and XDG_DATA_HOME into t.TempDir().
+	hostHome := t.TempDir()
+	hostXDGData := filepath.Join(t.TempDir(), "xdg-data")
+	slaveDataRoot := filepath.Join(t.TempDir(), "slave-data")
+	workspaceDirectory := t.TempDir()
+
+	hostEnvironment := map[string]string{
+		"HOME":          hostHome,
+		"XDG_DATA_HOME": hostXDGData,
+		"NO_COLOR":      "1",
+	}
+	hostLookup := func(name string) (string, bool) {
+		value, found := hostEnvironment[name]
+		return value, found
+	}
+
+	expectedMasterConnectionPath := filepath.Join(hostXDGData, "orchestra", "connection.json")
+	expectedSlaveConnectionPath := filepath.Join(hostXDGData, "orchestra", "slave-connection.json")
+
+	// Start local `orchestra slave` connected to the remote master.
+	slaveContext, cancelSlave := context.WithCancel(t.Context())
+	defer cancelSlave()
+	var slaveStdout, slaveStderr synchronizedBuffer
+	slaveDone := make(chan int, 1)
+	go func() {
+		slaveDone <- cli.Run(
+			slaveContext,
+			[]string{
+				"slave",
+				"--endpoint", remoteMaster.BaseURL,
+				"--token", remoteMaster.Token,
+				"--id", "remote-worker-host",
+				"--name", "Remote Worker Host",
+				"--workspace-root", workspaceDirectory,
+				"--data-root", slaveDataRoot,
+			},
+			nil,
+			&slaveStdout,
+			&slaveStderr,
+			hostLookup,
+		)
+	}()
+
+	// Admission writes slave-connection.json under XDG_DATA_HOME without touching connection.json.
+	require.Eventually(t, func() bool {
+		state, found, readErr := localstate.ReadConnectionState(expectedSlaveConnectionPath)
+		return readErr == nil && found && state.Endpoint == remoteMaster.BaseURL && state.Source == localstate.ConnectionSourceSlave
+	}, 10*time.Second, 25*time.Millisecond, "slave stderr:\n%s", slaveStderr.String())
+
+	_, masterStatErr := os.Stat(expectedMasterConnectionPath)
+	require.ErrorIs(t, masterStatErr, os.ErrNotExist, "slave must not create or overwrite connection.json")
+
+	runHostCLI := func(arguments ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := cli.Run(t.Context(), arguments, nil, &stdout, &stderr, hostLookup)
+		return code, stdout.String(), stderr.String()
+	}
+
+	// Zero-flag operator CLI, doctor, mcp status, and mcpbridge seamlessly discover the remote master.
+	require.Eventually(t, func() bool {
+		code, nodesOut, _ := runHostCLI("nodes", "--json")
+		return code == 0 && strings.Contains(nodesOut, `"id": "remote-worker-host"`) && strings.Contains(nodesOut, `"status": "online"`)
+	}, 10*time.Second, 50*time.Millisecond)
+
+	statusCode, statusOut, statusErr := runHostCLI("status")
+	require.Equal(t, 0, statusCode, statusErr)
+	assert.Contains(t, statusOut, "remote-worker-host")
+
+	doctorCode, doctorOut, doctorErr := runHostCLI("doctor", "--data-root", slaveDataRoot, "--json")
+	require.Equal(t, 0, doctorCode, doctorErr)
+	var doctorReport map[string]any
+	require.NoError(t, json.Unmarshal([]byte(doctorOut), &doctorReport))
+	hubConnectivity, _ := doctorReport["hubConnectivity"].(map[string]any)
+	assert.Equal(t, true, hubConnectivity["reachable"])
+	assert.Equal(t, remoteMaster.BaseURL, hubConnectivity["endpoint"])
+
+	mcpStatusCode, mcpStatusOut, mcpStatusErr := runHostCLI("mcp", "status", "--json")
+	require.Equal(t, 0, mcpStatusCode, mcpStatusErr)
+	var mcpReport struct {
+		Connection struct {
+			ConnectionFile string `json:"connectionFile"`
+			Source         string `json:"source"`
+			Discovered     bool   `json:"discovered"`
+			Endpoint       string `json:"endpoint"`
+			Reachable      bool   `json:"reachable"`
+		} `json:"connection"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(mcpStatusOut), &mcpReport))
+	assert.True(t, mcpReport.Connection.Discovered)
+	assert.Equal(t, expectedSlaveConnectionPath, mcpReport.Connection.ConnectionFile)
+	assert.Equal(t, localstate.ConnectionSourceSlave, mcpReport.Connection.Source)
+	assert.Equal(t, remoteMaster.BaseURL, mcpReport.Connection.Endpoint)
+	assert.True(t, mcpReport.Connection.Reachable)
+
+	mcpConfiguration, err := mcpbridge.ParseConfiguration(nil, hostLookup)
+	require.NoError(t, err)
+	assert.Equal(t, remoteMaster.BaseURL, mcpConfiguration.Endpoint)
+	assert.Equal(t, remoteMaster.Token, mcpConfiguration.Token)
+
+	// Start a live local master on the same host; it writes connection.json and takes precedence.
+	localMaster, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "local-master-secret-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "local-master-state"),
+		ConnectionFilePath: expectedMasterConnectionPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = localMaster.Shutdown(t.Context())
+	})
+
+	// Zero-flag status and mcpbridge now prefer the live local master (0 workers registered locally).
+	statusCode, statusOut, statusErr = runHostCLI("status")
+	require.Equal(t, 0, statusCode, statusErr)
+	assert.Contains(t, statusOut, "0 connected / 0 total")
+
+	mcpConfiguration, err = mcpbridge.ParseConfiguration(nil, hostLookup)
+	require.NoError(t, err)
+	assert.Equal(t, localMaster.BaseURL, mcpConfiguration.Endpoint)
+	assert.Equal(t, localMaster.Token, mcpConfiguration.Token)
+
+	// Explicit --endpoint targeting a different master must NOT borrow token from connection.json.
+	explicitMCPConfig, err := mcpbridge.ParseConfiguration([]string{"--endpoint", "http://100.77.10.50:8787"}, hostLookup)
+	require.NoError(t, err)
+	assert.Equal(t, "http://100.77.10.50:8787", explicitMCPConfig.Endpoint)
+	assert.Empty(t, explicitMCPConfig.Token, "must not leak local master token to a different explicit endpoint")
+
+	// Explicit --endpoint targeting remoteMaster WITH --token still succeeds cleanly without --connection-file /dev/null.
+	explicitStatusCode, explicitStatusOut, explicitStatusErr := runHostCLI(
+		"status",
+		"--endpoint", remoteMaster.BaseURL,
+		"--token", remoteMaster.Token,
+	)
+	require.Equal(t, 0, explicitStatusCode, explicitStatusErr)
+	assert.Contains(t, explicitStatusOut, "remote-worker-host")
+
+	// When the local master process is no longer alive, zero-flag CLI falls back to the running slave's remote master.
+	require.NoError(t, localMaster.Shutdown(t.Context()))
+	require.NoError(t, localstate.WriteConnectionState(expectedMasterConnectionPath, localstate.ConnectionState{
+		Endpoint:  localMaster.BaseURL,
+		AuthMode:  "token",
+		Token:     localMaster.Token,
+		ProcessID: 99999999,
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	statusCode, statusOut, statusErr = runHostCLI("status")
+	require.Equal(t, 0, statusCode, statusErr)
+	assert.Contains(t, statusOut, "remote-worker-host")
+
+	cancelSlave()
+	require.Equal(t, 0, <-slaveDone, slaveStderr.String())
 }

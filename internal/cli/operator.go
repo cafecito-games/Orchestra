@@ -119,19 +119,22 @@ func (connection operatorConnectionFlags) resolvedTarget() (string, string, stri
 	tlsExplicit := explicitFlags["tls-ca"] || explicitFlags["tls-insecure"] || connection.tlsExplicitEnvironment
 
 	if connectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
-		if discovered, found, readErr := localstate.ReadConnectionState(connectionFilePath); readErr == nil && found {
+		if discovered, _, found, readErr := localstate.ResolveActiveConnectionState(connectionFilePath); readErr == nil && found {
+			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(endpoint, discovered.Endpoint)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				endpoint = strings.TrimSpace(discovered.Endpoint)
 			}
-			if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
-				token = strings.TrimSpace(discovered.Token)
-			}
-			if !tlsExplicit {
-				if strings.TrimSpace(discovered.TLSCACert) != "" {
-					tlsCACert = strings.TrimSpace(discovered.TLSCACert)
+			if sameEndpoint {
+				if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
+					token = strings.TrimSpace(discovered.Token)
 				}
-				if discovered.TLSInsecure {
-					tlsInsecure = true
+				if !tlsExplicit {
+					if strings.TrimSpace(discovered.TLSCACert) != "" {
+						tlsCACert = strings.TrimSpace(discovered.TLSCACert)
+					}
+					if discovered.TLSInsecure {
+						tlsInsecure = true
+					}
 				}
 			}
 		}

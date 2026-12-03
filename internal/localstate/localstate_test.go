@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cafecito-games/Orchestra/internal/localstate"
@@ -211,4 +213,145 @@ trust_level = "trusted"
 	for _, entry := range afterUninstall {
 		require.False(t, entry.Configured, entry.Target)
 	}
+}
+
+func TestResolveConnectionFilePath_XDGAndDisabledPaths(t *testing.T) {
+	temporaryHome := t.TempDir()
+	xdgDataHome := filepath.Join(t.TempDir(), "xdg-data")
+	dataRoot := filepath.Join(t.TempDir(), "data-root")
+	explicitFile := filepath.Join(t.TempDir(), "custom", "my-connection.json")
+
+	// XDG_DATA_HOME overrides default ~/.local/share on all platforms.
+	xdgPath := localstate.ResolveConnectionFilePath(lookupFromMap(map[string]string{
+		"HOME":          temporaryHome,
+		"XDG_DATA_HOME": xdgDataHome,
+	}))
+	assert.Equal(t, filepath.Join(xdgDataHome, "orchestra", "connection.json"), xdgPath)
+
+	// ORCHESTRA_DATA_ROOT overrides XDG_DATA_HOME.
+	dataRootPath := localstate.ResolveConnectionFilePath(lookupFromMap(map[string]string{
+		"HOME":                temporaryHome,
+		"XDG_DATA_HOME":       xdgDataHome,
+		"ORCHESTRA_DATA_ROOT": dataRoot,
+	}))
+	assert.Equal(t, filepath.Join(dataRoot, "connection.json"), dataRootPath)
+
+	// ORCHESTRA_CONNECTION_FILE overrides ORCHESTRA_DATA_ROOT and XDG_DATA_HOME.
+	overridePath := localstate.ResolveConnectionFilePath(lookupFromMap(map[string]string{
+		"HOME":                      temporaryHome,
+		"XDG_DATA_HOME":             xdgDataHome,
+		"ORCHESTRA_DATA_ROOT":       dataRoot,
+		"ORCHESTRA_CONNECTION_FILE": explicitFile,
+	}))
+	assert.Equal(t, explicitFile, overridePath)
+
+	for _, disabledValue := range []string{"", "none", "OFF", "false", "/dev/null", os.DevNull, "NUL"} {
+		resolved := localstate.ResolveConnectionFilePath(lookupFromMap(map[string]string{
+			"HOME":                      temporaryHome,
+			"ORCHESTRA_CONNECTION_FILE": disabledValue,
+		}))
+		assert.Empty(t, resolved, "expected disabled value %q to return empty path", disabledValue)
+		assert.True(t, localstate.IsDisabledConnectionFilePath(disabledValue))
+		assert.Empty(t, localstate.SlaveConnectionFilePath(disabledValue))
+	}
+
+	assert.Equal(
+		t,
+		filepath.Join(xdgDataHome, "orchestra", "slave-connection.json"),
+		localstate.SlaveConnectionFilePath(xdgPath),
+	)
+	assert.Equal(
+		t,
+		filepath.Join(filepath.Dir(explicitFile), "my-connection.slave.json"),
+		localstate.SlaveConnectionFilePath(explicitFile),
+	)
+}
+
+func TestNormalizeAndMatchEndpoints(t *testing.T) {
+	assert.True(t, localstate.EndpointsMatch("http://100.77.10.50:8787", "ws://100.77.10.50:8787/"))
+	assert.True(t, localstate.EndpointsMatch("https://Master.Tailnet.ts.net:8443/", "wss://master.tailnet.ts.net:8443"))
+	assert.False(t, localstate.EndpointsMatch("http://127.0.0.1:8787", "http://100.77.10.50:8787"))
+	assert.False(t, localstate.EndpointsMatch("http://127.0.0.1:8787", "http://127.0.0.1:9999"))
+	assert.False(t, localstate.EndpointsMatch("", "http://127.0.0.1:8787"))
+	assert.Equal(t, "http://100.77.10.50:8787", localstate.NormalizeEndpointURL("ws://100.77.10.50:8787/control"))
+	assert.Equal(t, "https://100.77.10.50:8443", localstate.NormalizeEndpointURL("wss://100.77.10.50:8443/"))
+}
+
+func TestResolveActiveConnectionState_Precedence(t *testing.T) {
+	baseDirectory := t.TempDir()
+	masterConnectionPath := filepath.Join(baseDirectory, "connection.json")
+	slaveConnectionPath := localstate.SlaveConnectionFilePath(masterConnectionPath)
+	currentPID := os.Getpid()
+	deadPID := 99999999
+
+	// Neither file exists.
+	_, _, found, err := localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	assert.False(t, found)
+
+	// Disabled path returns not found without error.
+	_, _, found, err = localstate.ResolveActiveConnectionState("/dev/null")
+	require.NoError(t, err)
+	assert.False(t, found)
+
+	// Only slave-connection.json exists -> discovers slave's remote master.
+	earlierTime := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339Nano)
+	laterTime := time.Now().UTC().Format(time.RFC3339Nano)
+	require.NoError(t, localstate.WriteConnectionState(slaveConnectionPath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.50:8787",
+		AuthMode:  "tailscale",
+		ProcessID: currentPID,
+		Source:    localstate.ConnectionSourceSlave,
+		UpdatedAt: laterTime,
+	}))
+
+	active, activePath, found, err := localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, slaveConnectionPath, activePath)
+	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
+
+	// Live local master always wins over live slave, even with an older timestamp.
+	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{
+		Endpoint:  "http://127.0.0.1:8787",
+		AuthMode:  "token",
+		Token:     "local-master-token",
+		ProcessID: currentPID,
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: earlierTime,
+	}))
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, masterConnectionPath, activePath)
+	assert.Equal(t, "http://127.0.0.1:8787", active.Endpoint)
+	assert.Equal(t, "local-master-token", active.Token)
+	assert.Equal(t, localstate.ConnectionSourceMaster, active.Source)
+
+	// Dead local master (non-running PID) yields to live slave, even if master timestamp is newer.
+	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{
+		Endpoint:  "http://127.0.0.1:54321",
+		AuthMode:  "token",
+		Token:     "stale-local-token",
+		ProcessID: deadPID,
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: time.Now().UTC().Add(1 * time.Minute).Format(time.RFC3339Nano),
+	}))
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, slaveConnectionPath, activePath)
+	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
+
+	// If slave-connection.json is absent, master connection.json is still returned even when stopped.
+	require.NoError(t, os.Remove(slaveConnectionPath))
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, masterConnectionPath, activePath)
+	assert.Equal(t, "http://127.0.0.1:54321", active.Endpoint)
 }

@@ -13,8 +13,10 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/cafecito-games/Orchestra/internal/activitylog"
+	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/mcpbridge"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
@@ -452,6 +454,55 @@ func runSlave(
 	runtimeWorker.Client.SetLogger(func(message string) {
 		logger.Info("update", message)
 	})
+	slaveConnectionFile := localstate.SlaveConnectionFilePath(configuration.ConnectionFilePath)
+	if slaveConnectionFile != "" {
+		var advertiseMutex sync.Mutex
+		var lastAdvertisedEndpoint string
+		runtimeWorker.Client.SetOnAdmitted(func(admittedEndpoint string, admittedToken string) {
+			normalizedEndpoint := localstate.NormalizeEndpointURL(admittedEndpoint)
+			if normalizedEndpoint == "" {
+				return
+			}
+			authMode := strings.TrimSpace(configuration.AuthMode)
+			if authMode == "" {
+				if strings.TrimSpace(admittedToken) == "" {
+					authMode = tailscaleauth.AuthModeTailscale
+				} else {
+					authMode = tailscaleauth.AuthModeToken
+				}
+			}
+			writeErr := localstate.WriteConnectionState(slaveConnectionFile, localstate.ConnectionState{
+				Endpoint:    normalizedEndpoint,
+				AuthMode:    authMode,
+				Token:       admittedToken,
+				TLSCACert:   configuration.TLSCACert,
+				TLSInsecure: configuration.TLSInsecure,
+				ProcessID:   os.Getpid(),
+				Source:      localstate.ConnectionSourceSlave,
+			})
+			if writeErr != nil {
+				logger.Warn(
+					"config",
+					"failed writing slave discovery state",
+					activitylog.String("path", slaveConnectionFile),
+					activitylog.String("error", writeErr.Error()),
+				)
+				return
+			}
+			advertiseMutex.Lock()
+			changed := normalizedEndpoint != lastAdvertisedEndpoint
+			lastAdvertisedEndpoint = normalizedEndpoint
+			advertiseMutex.Unlock()
+			if changed {
+				logger.Info(
+					"config",
+					"wrote slave discovery state",
+					activitylog.String("file", slaveConnectionFile),
+					activitylog.String("endpoint", normalizedEndpoint),
+				)
+			}
+		})
+	}
 	if runErr := runtimeWorker.Client.Run(operationContext); runErr != nil && !errors.Is(runErr, context.Canceled) {
 		logger.Error("slave", "stopped with error", activitylog.String("error", runErr.Error()))
 		return 1

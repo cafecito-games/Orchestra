@@ -1891,10 +1891,11 @@ func parseServerConfiguration(
 	environmentDataDirectory := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_DATA_DIR", "ORCHESTRA_DATA_ROOT")
 	defaultDataDirectory := environmentDataDirectory
 	if defaultDataDirectory == "" {
+		defaultDataRoot := setup.DefaultDataRootForEnvironment(rawLookupEnvironment)
 		if mode == ServiceModeRelay {
-			defaultDataDirectory = filepath.Join(setup.DefaultDataRoot(), "relay")
+			defaultDataDirectory = filepath.Join(defaultDataRoot, "relay")
 		} else {
-			defaultDataDirectory = filepath.Join(setup.DefaultDataRoot(), "master")
+			defaultDataDirectory = filepath.Join(defaultDataRoot, "master")
 		}
 	}
 	defaultTLSCert := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_TLS_CERT")
@@ -2289,6 +2290,7 @@ func startRuntime(operationContext context.Context, configuration Configuration)
 			TLSInsecure:   tlsConfiguration != nil,
 			DataDirectory: configuration.DataDirectory,
 			ProcessID:     os.Getpid(),
+			Source:        localstate.ConnectionSourceMaster,
 		})
 		if writeErr != nil {
 			service.logger.Warn("config", "failed writing local connection state", activitylog.String("path", configuration.ConnectionFilePath), activitylog.String("error", writeErr.Error()))
