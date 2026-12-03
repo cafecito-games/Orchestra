@@ -428,6 +428,34 @@ func TestParseConfiguration_ExplicitTLSInsecureFalsePreventsDiscoveryOverride(t 
 	assert.False(t, configuration.TLSInsecure)
 }
 
+func TestParseConfiguration_SurvivesMissingDiscoveredCAFile(t *testing.T) {
+	workingDirectory := t.TempDir()
+	connectionPath := filepath.Join(t.TempDir(), "connection.json")
+	missingCAPath := filepath.Join(t.TempDir(), "deleted-ca.pem")
+	require.NoError(t, localstate.WriteConnectionState(connectionPath, localstate.ConnectionState{
+		Endpoint:  "https://127.0.0.1:8787",
+		Token:     "stale-discovered-token",
+		TLSCACert: missingCAPath,
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	configuration, err := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--connection-file", connectionPath},
+		func(string) (string, bool) { return "", false },
+	)
+	require.NoError(t, err, "missing discovered CA file must not abort slave startup before fallback discovery")
+	assert.False(t, configuration.TLSExplicit)
+	assert.Empty(t, configuration.TLSCACert)
+	assert.Nil(t, configuration.HTTPClient)
+
+	// Explicit --tls-ca pointing to a missing file MUST still fail fast.
+	_, explicitErr := ParseConfiguration(
+		[]string{"--workspace-root", workingDirectory, "--tls-ca", missingCAPath},
+		func(string) (string, bool) { return "", false },
+	)
+	require.Error(t, explicitErr)
+}
+
 func TestControlAgentWebSocketURL_PreservesEscapedPathPrefix(t *testing.T) {
 	testCases := []struct {
 		name     string

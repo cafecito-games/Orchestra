@@ -742,4 +742,37 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 	require.True(t, found)
 	assert.Equal(t, legacyConnectionPath, matchedPath)
 	assert.Equal(t, "live-rotated-legacy-token", matched.Token)
+
+	// Even when the stale XDG record has a recycled (alive) PID at the same endpoint, a newer live legacy master
+	// with a rotated token wins in both ResolveActiveConnectionStateWithFallback and FindMatchingConnectionState.
+	olderTime := time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339Nano)
+	newerTime := time.Now().UTC().Format(time.RFC3339Nano)
+	require.NoError(t, localstate.WriteConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  legacyEndpoint,
+		AuthMode:  "token",
+		Token:     "older-recycled-pid-xdg-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: olderTime,
+	}))
+	require.NoError(t, localstate.WriteConnectionState(legacyConnectionPath, localstate.ConnectionState{
+		Endpoint:  legacyEndpoint,
+		AuthMode:  "token",
+		Token:     "newer-rotated-legacy-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: newerTime,
+	}))
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionStateWithFallback(xdgConnectionPath, legacyConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacyConnectionPath, activePath)
+	assert.Equal(t, "newer-rotated-legacy-token", active.Token)
+
+	matched, matchedPath, found, err = localstate.FindMatchingConnectionState(xdgConnectionPath, legacyConnectionPath, legacyEndpoint)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacyConnectionPath, matchedPath)
+	assert.Equal(t, "newer-rotated-legacy-token", matched.Token)
 }

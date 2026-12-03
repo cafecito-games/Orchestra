@@ -447,6 +447,16 @@ func ResolveActiveConnectionStateWithFallback(
 	anyLiveSlave := primary.hasLiveSlave || fallback.hasLiveSlave
 	primaryHasFallback := anyLiveSlave || fallback.masterPIDAlive
 
+	preferFallbackMaster := primary.masterPIDAlive && fallback.masterPIDAlive &&
+		EndpointsMatch(primary.masterState.Endpoint, fallback.masterState.Endpoint) &&
+		parseStateTimestamp(fallback.masterState.UpdatedAt).After(parseStateTimestamp(primary.masterState.UpdatedAt))
+
+	if preferFallbackMaster {
+		if !anyLiveSlave || isOrchestraMasterHealthy(fallback.masterState, localMasterDialTimeout) {
+			return fallback.masterState, fallback.masterPath, true, nil
+		}
+	}
+
 	// 1. Live local master in primary path.
 	if primary.masterPIDAlive && (!primaryHasFallback || isOrchestraMasterHealthy(primary.masterState, localMasterDialTimeout)) {
 		return primary.masterState, primary.masterPath, true, nil
@@ -582,6 +592,7 @@ func FindMatchingConnectionState(
 		return ConnectionState{}, "", false, nil
 	}
 
+	var bestLiveMaster *discoveredSlaveCandidate
 	var liveSlaveMatch *discoveredSlaveCandidate
 	var staleMasterMatch *discoveredSlaveCandidate
 	var staleSlaveMatch *discoveredSlaveCandidate
@@ -598,9 +609,12 @@ func FindMatchingConnectionState(
 			}
 			if EndpointsMatch(targetEndpoint, masterState.Endpoint) {
 				if masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID) {
-					return masterState, location, true, nil
-				}
-				if staleMasterMatch == nil {
+					if bestLiveMaster == nil ||
+						parseStateTimestamp(masterState.UpdatedAt).After(parseStateTimestamp(bestLiveMaster.state.UpdatedAt)) {
+						match := discoveredSlaveCandidate{state: masterState, path: location}
+						bestLiveMaster = &match
+					}
+				} else if staleMasterMatch == nil {
 					match := discoveredSlaveCandidate{state: masterState, path: location}
 					staleMasterMatch = &match
 				}
@@ -631,6 +645,9 @@ func FindMatchingConnectionState(
 		}
 	}
 
+	if bestLiveMaster != nil {
+		return bestLiveMaster.state, bestLiveMaster.path, true, nil
+	}
 	if liveSlaveMatch != nil {
 		return liveSlaveMatch.state, liveSlaveMatch.path, true, nil
 	}

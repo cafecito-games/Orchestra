@@ -154,14 +154,19 @@ func tryResolveLocalMaster(
 	orderedCandidates = append(orderedCandidates, staleCandidates...)
 	for _, discovered := range orderedCandidates {
 		probeClient := configuration.HTTPClient
+		createdProbeClient := false
 		if !configuration.TLSExplicit {
 			candidateClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0)
 			if tlsErr != nil {
 				continue
 			}
 			probeClient = candidateClient
+			createdProbeClient = true
 		}
 		if _, ok := tailscaleauth.ProbeMasterHealth(operationContext, discovered.Endpoint, probeClient, localMasterProbeTimeout); !ok {
+			if createdProbeClient && probeClient != nil {
+				probeClient.CloseIdleConnections()
+			}
 			continue
 		}
 		configuration.ControlEndpoint = discovered.Endpoint

@@ -457,7 +457,12 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	if configuration.TLSCACert != "" || configuration.TLSInsecure {
 		httpClient, tlsErr := protocol.BuildHTTPClient(configuration.TLSCACert, configuration.TLSInsecure, 0)
 		if tlsErr != nil {
-			return Configuration{}, tlsErr
+			if configuration.TLSExplicit {
+				return Configuration{}, tlsErr
+			}
+			configuration.TLSCACert = ""
+			configuration.TLSInsecure = false
+			httpClient = nil
 		}
 		configuration.HTTPClient = httpClient
 	}
