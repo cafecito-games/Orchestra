@@ -428,6 +428,49 @@ func TestParseConfiguration_ExplicitTLSInsecureFalsePreventsDiscoveryOverride(t 
 	assert.False(t, configuration.TLSInsecure)
 }
 
+func TestControlAgentWebSocketURL_PreservesEscapedPathPrefix(t *testing.T) {
+	testCases := []struct {
+		name     string
+		endpoint string
+		expected string
+	}{
+		{
+			name:     "preserves %2F inside path prefix",
+			endpoint: "https://gateway.example/team%2Fblue",
+			expected: "wss://gateway.example/team%2Fblue/control-agent",
+		},
+		{
+			name:     "preserves trailing %2F without stripping it",
+			endpoint: "https://gateway.example/team%2F",
+			expected: "wss://gateway.example/team%2F/control-agent",
+		},
+		{
+			name:     "trims literal trailing slash after %2F",
+			endpoint: "https://gateway.example/team%2F/",
+			expected: "wss://gateway.example/team%2F/control-agent",
+		},
+		{
+			name:     "preserves existing /control-agent suffix with escaped prefix",
+			endpoint: "wss://gateway.example/team%2Fblue/control-agent",
+			expected: "wss://gateway.example/team%2Fblue/control-agent",
+		},
+		{
+			name:     "appends /control-agent when escaped %2Fcontrol-agent is part of segment",
+			endpoint: "wss://gateway.example/team%2Fcontrol-agent",
+			expected: "wss://gateway.example/team%2Fcontrol-agent/control-agent",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			client := &Client{endpoint: testCase.endpoint}
+			resolved, err := client.controlAgentWebSocketURL()
+			require.NoError(t, err)
+			assert.Equal(t, testCase.expected, resolved)
+		})
+	}
+}
+
 func TestParseConfiguration_RequireACPAndFallbackConflict(t *testing.T) {
 	workspaceRoot := t.TempDir()
 

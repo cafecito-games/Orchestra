@@ -2073,7 +2073,9 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	seenPathsMutex.Unlock()
 	assert.Equal(t, []string{"/orchestra/api/status"}, recordedPaths)
 
-	// 1b. Legacy CONTROL_ENDPOINT=ws://.../control-agent strips /control-agent and hits /api/status.
+	// 1b. Legacy CONTROL_ENDPOINT=ws://.../control-agent strips /control-agent, hits /api/status,
+	// AND matches connection.json to inherit the bearer token when --token is omitted.
+	const wsControlToken = "ws-control-agent-discovered-token"
 	var wsSeenPathsMutex sync.Mutex
 	var wsSeenPaths []string
 	wsControlServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -2082,6 +2084,10 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 		wsSeenPathsMutex.Unlock()
 		if request.URL.Path != "/api/status" {
 			http.NotFound(writer, request)
+			return
+		}
+		if request.Header.Get("Authorization") != "Bearer "+wsControlToken {
+			writer.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		writer.Header().Set("Content-Type", "application/json")
@@ -2093,13 +2099,25 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	}))
 	defer wsControlServer.Close()
 
+	wsHome := t.TempDir()
 	wsEndpoint := strings.Replace(wsControlServer.URL, "http://", "ws://", 1) + "/control-agent"
 	wsEnvLookup := func(name string) (string, bool) {
-		if name == "CONTROL_ENDPOINT" {
+		switch name {
+		case "HOME":
+			return wsHome, true
+		case "CONTROL_ENDPOINT":
 			return wsEndpoint, true
+		default:
+			return "", false
 		}
-		return "", false
 	}
+	require.NoError(t, localstate.WriteConnectionState(localstate.ResolveConnectionFilePath(wsEnvLookup), localstate.ConnectionState{
+		Endpoint:  wsControlServer.URL,
+		AuthMode:  "token",
+		Token:     wsControlToken,
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
 	stdout.Reset()
 	stderr.Reset()
 	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, wsEnvLookup)

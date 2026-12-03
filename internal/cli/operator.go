@@ -124,7 +124,13 @@ func (connection operatorConnectionFlags) resolvedTarget() (string, string, stri
 			fallbackConnectionFile = localstate.ResolveLegacyHomeConnectionFilePath(connection.rawLookupEnvironment)
 		}
 		if discovered, _, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(connectionFilePath, fallbackConnectionFile); readErr == nil && found {
-			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(endpoint, discovered.Endpoint)
+			comparableEndpoint := endpoint
+			if endpointExplicit {
+				if normalizedBaseURL, baseErr := resolveHTTPBaseURL(endpoint); baseErr == nil {
+					comparableEndpoint = normalizedBaseURL
+				}
+			}
+			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(comparableEndpoint, discovered.Endpoint)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				endpoint = strings.TrimSpace(discovered.Endpoint)
 			}

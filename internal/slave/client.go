@@ -919,9 +919,20 @@ func (client *Client) controlAgentWebSocketURL() (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported control endpoint scheme %q", parsedURL.Scheme)
 	}
-	if parsedURL.Path == "" || parsedURL.Path == "/" {
+	switch {
+	case parsedURL.RawPath != "":
+		if !strings.HasSuffix(parsedURL.RawPath, "/control-agent") {
+			trimmedRaw := strings.TrimRight(parsedURL.RawPath, "/")
+			removedCount := len(parsedURL.RawPath) - len(trimmedRaw)
+			parsedURL.RawPath = trimmedRaw + "/control-agent"
+			if removedCount > 0 && removedCount <= len(parsedURL.Path) {
+				parsedURL.Path = parsedURL.Path[:len(parsedURL.Path)-removedCount]
+			}
+			parsedURL.Path += "/control-agent"
+		}
+	case parsedURL.Path == "" || parsedURL.Path == "/":
 		parsedURL.Path = "/control-agent"
-	} else if !strings.HasSuffix(parsedURL.Path, "/control-agent") {
+	case !strings.HasSuffix(parsedURL.Path, "/control-agent"):
 		parsedURL.Path = strings.TrimRight(parsedURL.Path, "/") + "/control-agent"
 	}
 	return parsedURL.String(), nil
