@@ -534,8 +534,11 @@ type mcpSessionBinding struct {
 }
 
 type mcpSessionBindingEntry struct {
-	identity mcpSessionBinding
-	expired  bool
+	identity        mcpSessionBinding
+	activeRequests  int
+	expired         bool
+	timerGeneration uint64
+	idleTimer       *time.Timer
 }
 
 func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
@@ -599,7 +602,7 @@ func (responseWriter *mcpSessionErrorWriter) WriteHeader(statusCode int) {
 		return
 	}
 	if responseWriter.onSessionCreated != nil && statusCode >= 200 && statusCode < 300 {
-		if createdSessionID := strings.TrimSpace(responseWriter.writer.Header().Get("Mcp-Session-Id")); createdSessionID != "" {
+		if createdSessionID := responseWriter.writer.Header().Get("Mcp-Session-Id"); createdSessionID != "" {
 			responseWriter.onSessionCreated(createdSessionID)
 		}
 	}
@@ -695,41 +698,81 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		&mcp.StreamableHTTPOptions{
 			JSONResponse:        true,
 			MaxRequestBodyBytes: 4 << 20,
-			SessionTimeout:      sessionTimeout,
+			SessionTimeout:      0,
 		},
 	)
 	liveSessionSet := func() map[string]struct{} {
 		live := map[string]struct{}{}
 		for session := range protocolServer.Sessions() {
-			if sessionID := strings.TrimSpace(session.ID()); sessionID != "" {
+			if sessionID := session.ID(); sessionID != "" {
 				live[sessionID] = struct{}{}
 			}
 		}
 		return live
 	}
+	closeSession := func(targetSessionID string) {
+		for session := range protocolServer.Sessions() {
+			if session.ID() == targetSessionID {
+				_ = session.Close()
+				return
+			}
+		}
+	}
 
-	handler, clearBindings := wrapMCPHTTPHandler(streamableHandler, liveSessionSet)
+	handler, clearBindings := wrapMCPHTTPHandler(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
 	closeSessions := func() {
+		clearBindings()
 		for session := range protocolServer.Sessions() {
 			_ = session.Close()
 		}
-		clearBindings()
 	}
 	return handler, closeSessions
 }
 
 func wrapMCPHTTPHandler(
 	streamableHandler http.Handler,
+	sessionTimeout time.Duration,
 	liveSessionSet func() map[string]struct{},
+	closeSession func(sessionID string),
 ) (http.Handler, func()) {
-	var bindingsMutex sync.RWMutex
-	sessionBindings := map[string]mcpSessionBindingEntry{}
+	var bindingsMutex sync.Mutex
+	sessionBindings := map[string]*mcpSessionBindingEntry{}
+
+	startIdleTimerLocked := func(sessionID string, entry *mcpSessionBindingEntry) {
+		if sessionTimeout <= 0 || entry.expired || entry.activeRequests > 0 {
+			return
+		}
+		if entry.idleTimer != nil {
+			entry.idleTimer.Stop()
+		}
+		entry.timerGeneration++
+		expectedGeneration := entry.timerGeneration
+		entry.idleTimer = time.AfterFunc(sessionTimeout, func() {
+			bindingsMutex.Lock()
+			current, exists := sessionBindings[sessionID]
+			if !exists || current != entry || current.expired || current.activeRequests > 0 || current.timerGeneration != expectedGeneration {
+				bindingsMutex.Unlock()
+				return
+			}
+			current.expired = true
+			current.idleTimer = nil
+			current.timerGeneration++
+			bindingsMutex.Unlock()
+			if closeSession != nil {
+				closeSession(sessionID)
+			}
+		})
+	}
 
 	markSessionExpired := func(sessionID string) {
 		bindingsMutex.Lock()
 		if existing, exists := sessionBindings[sessionID]; exists {
 			existing.expired = true
-			sessionBindings[sessionID] = existing
+			if existing.idleTimer != nil {
+				existing.idleTimer.Stop()
+				existing.idleTimer = nil
+			}
+			existing.timerGeneration++
 		}
 		bindingsMutex.Unlock()
 	}
@@ -750,41 +793,64 @@ func wrapMCPHTTPHandler(
 
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		currentBinding := mcpSessionBindingFromContext(request.Context())
-		sessionID := strings.TrimSpace(request.Header.Get("Mcp-Session-Id"))
+		sessionID := request.Header.Get("Mcp-Session-Id")
 		if sessionID == "" {
+			var createdEntry *mcpSessionBindingEntry
+			var createdID string
 			wrapped := &mcpSessionErrorWriter{
 				writer: writer,
 				onSessionCreated: func(createdSessionID string) {
 					bindingsMutex.Lock()
 					live := liveSessionSet()
-					for existingSessionID := range sessionBindings {
-						if existingSessionID == createdSessionID {
+					for existingSessionID, existingEntry := range sessionBindings {
+						if existingSessionID == createdSessionID || existingEntry.activeRequests > 0 {
 							continue
 						}
 						if _, active := live[existingSessionID]; !active {
+							if existingEntry.idleTimer != nil {
+								existingEntry.idleTimer.Stop()
+								existingEntry.idleTimer = nil
+							}
 							delete(sessionBindings, existingSessionID)
 						}
 					}
-					sessionBindings[createdSessionID] = mcpSessionBindingEntry{
-						identity: currentBinding,
+					entry := &mcpSessionBindingEntry{
+						identity:       currentBinding,
+						activeRequests: 1,
 					}
+					sessionBindings[createdSessionID] = entry
+					createdEntry = entry
+					createdID = createdSessionID
 					bindingsMutex.Unlock()
 				},
 			}
+			defer func() {
+				if createdEntry == nil {
+					return
+				}
+				bindingsMutex.Lock()
+				createdEntry.activeRequests--
+				if createdEntry.activeRequests == 0 && !createdEntry.expired {
+					startIdleTimerLocked(createdID, createdEntry)
+				}
+				bindingsMutex.Unlock()
+			}()
 			streamableHandler.ServeHTTP(wrapped, request)
 			return
 		}
 
-		bindingsMutex.RLock()
+		var trackedEntry *mcpSessionBindingEntry
+		bindingsMutex.Lock()
 		boundEntry, hasBinding := sessionBindings[sessionID]
-		bindingsMutex.RUnlock()
 		if hasBinding && boundEntry.expired {
+			bindingsMutex.Unlock()
 			writeSessionExpired(writer, sessionID)
 			return
 		}
 		if !hasBinding || boundEntry.identity != currentBinding {
 			live := liveSessionSet()
 			if _, active := live[sessionID]; active {
+				bindingsMutex.Unlock()
 				writeJSONError(
 					writer,
 					http.StatusForbidden,
@@ -794,8 +860,36 @@ func wrapMCPHTTPHandler(
 				return
 			}
 			if hasBinding {
-				markSessionExpired(sessionID)
+				boundEntry.expired = true
+				if boundEntry.idleTimer != nil {
+					boundEntry.idleTimer.Stop()
+					boundEntry.idleTimer = nil
+				}
+				boundEntry.timerGeneration++
 			}
+			bindingsMutex.Unlock()
+		} else {
+			if request.Method == http.MethodPost {
+				boundEntry.activeRequests++
+				if boundEntry.idleTimer != nil {
+					boundEntry.idleTimer.Stop()
+					boundEntry.idleTimer = nil
+				}
+				boundEntry.timerGeneration++
+				trackedEntry = boundEntry
+			}
+			bindingsMutex.Unlock()
+		}
+
+		if trackedEntry != nil {
+			defer func() {
+				bindingsMutex.Lock()
+				trackedEntry.activeRequests--
+				if trackedEntry.activeRequests == 0 && !trackedEntry.expired {
+					startIdleTimerLocked(sessionID, trackedEntry)
+				}
+				bindingsMutex.Unlock()
+			}()
 		}
 
 		wrapped := &mcpSessionErrorWriter{
@@ -817,6 +911,14 @@ func wrapMCPHTTPHandler(
 	})
 	clearBindings := func() {
 		bindingsMutex.Lock()
+		for _, entry := range sessionBindings {
+			entry.expired = true
+			if entry.idleTimer != nil {
+				entry.idleTimer.Stop()
+				entry.idleTimer = nil
+			}
+			entry.timerGeneration++
+		}
 		clear(sessionBindings)
 		bindingsMutex.Unlock()
 	}

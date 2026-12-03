@@ -170,8 +170,49 @@ func TestStreamableHTTPSessionExpiryReturns404AndSlidesOnActivity(t *testing.T) 
 			assert.False(t, rpcResponse.Result.IsError, string(rawBody))
 		}
 
-		// Idling past MCPSessionTimeout must expire the session and return 404 Not Found, never 401.
+		// Sending a session ID with a trailing non-breaking space must return 404 without
+		// falsely marking the exact live session ID as expired.
+		mismatchedWhitespaceResponse, _, mismatchedWhitespaceBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionID+"\u00a0",
+			"",
+			80,
+			"list_threads",
+			map[string]any{},
+		)
+		require.Equal(t, http.StatusNotFound, mismatchedWhitespaceResponse.StatusCode, string(mismatchedWhitespaceBody))
+
+		exactSessionResponse, exactSessionRPC, exactSessionBody := callMCPHTTPTool(
+			t,
+			mcpEndpoint,
+			sessionID,
+			"",
+			81,
+			"list_threads",
+			map[string]any{},
+		)
+		require.Equal(t, http.StatusOK, exactSessionResponse.StatusCode, string(exactSessionBody))
+		assert.False(t, exactSessionRPC.Result.IsError, string(exactSessionBody))
+
+		// Idling past MCPSessionTimeout must expire the session and return 404 Not Found on both
+		// GET SSE and POST requests, never 401 or 200+EOF.
 		time.Sleep(200 * time.Millisecond)
+
+		expiredSSERequest, expiredSSEReqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, mcpEndpoint, nil)
+		require.NoError(t, expiredSSEReqErr)
+		expiredSSERequest.Header.Set("Accept", "text/event-stream")
+		expiredSSERequest.Header.Set("Mcp-Session-Id", sessionID)
+		expiredSSERequest.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		expiredSSEResponse, expiredSSEDoErr := http.DefaultClient.Do(expiredSSERequest)
+		require.NoError(t, expiredSSEDoErr)
+		expiredSSEBody, expiredSSEReadErr := io.ReadAll(expiredSSEResponse.Body)
+		_ = expiredSSEResponse.Body.Close()
+		require.NoError(t, expiredSSEReadErr)
+		require.Equal(t, http.StatusNotFound, expiredSSEResponse.StatusCode, string(expiredSSEBody))
+		var expiredSSEError testMCPErrorEnvelope
+		require.NoError(t, json.Unmarshal(expiredSSEBody, &expiredSSEError), string(expiredSSEBody))
+		assert.Equal(t, "session_expired", expiredSSEError.Error.Code)
 
 		expiredResponse, _, expiredBody := callMCPHTTPTool(
 			t,
@@ -1818,7 +1859,7 @@ func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T)
 				}
 			})
 
-			wrappedHandler, clearBindings := wrapMCPHTTPHandler(stubHandler, func() map[string]struct{} {
+			wrappedHandler, clearBindings := wrapMCPHTTPHandler(stubHandler, 0, func() map[string]struct{} {
 				liveMutex.Lock()
 				defer liveMutex.Unlock()
 				snapshot := make(map[string]struct{}, len(liveSessions))
@@ -1826,7 +1867,7 @@ func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T)
 					snapshot[sessionID] = struct{}{}
 				}
 				return snapshot
-			})
+			}, nil)
 			defer clearBindings()
 
 			auth := AuthContext{
