@@ -2,6 +2,7 @@ package cli
 
 import (
 	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cafecito-games/Orchestra/internal/activitylog"
 	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/tailscaleauth"
@@ -141,4 +143,51 @@ func TestOperatorConnection_CachesResolvedTargetAcrossSubsequentCalls(t *testing
 		assert.Equal(t, "http://100.77.10.50:8787", outcome.endpoint)
 		assert.Equal(t, "master-a-token", outcome.token)
 	}
+}
+
+func TestTryResolveLocalMaster_PrefersLiveLegacyMasterOverDeadXDGRecordAtSameEndpoint(t *testing.T) {
+	healthServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/healthz" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true,"service":"orchestra-master","protocolVersion":"1"}`))
+	}))
+	defer healthServer.Close()
+
+	baseDirectory := t.TempDir()
+	xdgConnectionPath := filepath.Join(baseDirectory, "xdg", "connection.json")
+	legacyConnectionPath := filepath.Join(baseDirectory, "legacy", "connection.json")
+
+	// Stopped XDG record holds an old token for the same endpoint.
+	require.NoError(t, localstate.WriteConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  healthServer.URL,
+		AuthMode:  "token",
+		Token:     "old-stopped-xdg-token",
+		ProcessID: 99999994,
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+	// Live legacy master holds the rotated token for the same endpoint.
+	require.NoError(t, localstate.WriteConnectionState(legacyConnectionPath, localstate.ConnectionState{
+		Endpoint:  healthServer.URL,
+		AuthMode:  "token",
+		Token:     "rotated-live-legacy-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	configuration := slave.Configuration{
+		ConnectionFilePath:       xdgConnectionPath,
+		LegacyConnectionFilePath: legacyConnectionPath,
+	}
+	logger := activitylog.New(activitylog.Options{
+		Writer: io.Discard,
+		Level:  activitylog.LevelQuiet,
+	})
+
+	resolved := tryResolveLocalMaster(t.Context(), &configuration, logger)
+	require.True(t, resolved)
+	assert.Equal(t, healthServer.URL, configuration.ControlEndpoint)
+	assert.Equal(t, "rotated-live-legacy-token", configuration.Token)
 }

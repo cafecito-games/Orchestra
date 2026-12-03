@@ -320,21 +320,33 @@ func NormalizeControlAgentBaseURL(rawEndpoint string) string {
 }
 
 func normalizeEndpointHost(scheme string, rawHost string) string {
-	lowerHost := strings.ToLower(strings.TrimSpace(rawHost))
-	if lowerHost == "" {
+	trimmedHost := strings.TrimSpace(rawHost)
+	if trimmedHost == "" {
 		return ""
 	}
-	host, port, splitErr := net.SplitHostPort(lowerHost)
+	host, port, splitErr := net.SplitHostPort(trimmedHost)
 	if splitErr != nil {
-		return lowerHost
-	}
-	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-		if strings.Contains(host, ":") {
-			return "[" + host + "]"
+		if strings.HasPrefix(trimmedHost, "[") && strings.HasSuffix(trimmedHost, "]") {
+			inner := trimmedHost[1 : len(trimmedHost)-1]
+			return "[" + lowercaseHostPreserveIPv6Zone(inner) + "]"
 		}
-		return host
+		return lowercaseHostPreserveIPv6Zone(trimmedHost)
 	}
-	return net.JoinHostPort(host, port)
+	normalizedHost := lowercaseHostPreserveIPv6Zone(host)
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		if strings.Contains(normalizedHost, ":") {
+			return "[" + normalizedHost + "]"
+		}
+		return normalizedHost
+	}
+	return net.JoinHostPort(normalizedHost, port)
+}
+
+func lowercaseHostPreserveIPv6Zone(host string) string {
+	if address, zone, hasZone := strings.Cut(host, "%"); hasZone {
+		return strings.ToLower(address) + "%" + zone
+	}
+	return strings.ToLower(host)
 }
 
 // EndpointsMatch reports whether two Orchestra endpoints refer to the same
@@ -570,8 +582,9 @@ func FindMatchingConnectionState(
 		return ConnectionState{}, "", false, nil
 	}
 
-	var bestStale discoveredSlaveCandidate
-	hasStale := false
+	var liveSlaveMatch *discoveredSlaveCandidate
+	var staleMasterMatch *discoveredSlaveCandidate
+	var staleSlaveMatch *discoveredSlaveCandidate
 	var firstErr error
 
 	for _, location := range locations {
@@ -584,7 +597,13 @@ func FindMatchingConnectionState(
 				masterState.Source = ConnectionSourceMaster
 			}
 			if EndpointsMatch(targetEndpoint, masterState.Endpoint) {
-				return masterState, location, true, nil
+				if masterState.ProcessID > 0 && IsProcessAlive(masterState.ProcessID) {
+					return masterState, location, true, nil
+				}
+				if staleMasterMatch == nil {
+					match := discoveredSlaveCandidate{state: masterState, path: location}
+					staleMasterMatch = &match
+				}
 			}
 		}
 
@@ -592,21 +611,34 @@ func FindMatchingConnectionState(
 		if slaveErr != nil && firstErr == nil {
 			firstErr = slaveErr
 		}
-		for _, candidate := range liveSlaves {
-			if EndpointsMatch(targetEndpoint, candidate.state.Endpoint) {
-				return candidate.state, candidate.path, true, nil
+		if liveSlaveMatch == nil {
+			for _, candidate := range liveSlaves {
+				if EndpointsMatch(targetEndpoint, candidate.state.Endpoint) {
+					match := candidate
+					liveSlaveMatch = &match
+					break
+				}
 			}
 		}
-		for _, candidate := range deadSlaves {
-			if EndpointsMatch(targetEndpoint, candidate.state.Endpoint) && !hasStale {
-				bestStale = candidate
-				hasStale = true
+		if staleSlaveMatch == nil {
+			for _, candidate := range deadSlaves {
+				if EndpointsMatch(targetEndpoint, candidate.state.Endpoint) {
+					match := candidate
+					staleSlaveMatch = &match
+					break
+				}
 			}
 		}
 	}
 
-	if hasStale {
-		return bestStale.state, bestStale.path, true, nil
+	if liveSlaveMatch != nil {
+		return liveSlaveMatch.state, liveSlaveMatch.path, true, nil
+	}
+	if staleMasterMatch != nil {
+		return staleMasterMatch.state, staleMasterMatch.path, true, nil
+	}
+	if staleSlaveMatch != nil {
+		return staleSlaveMatch.state, staleSlaveMatch.path, true, nil
 	}
 	return ConnectionState{}, "", false, firstErr
 }
@@ -715,6 +747,7 @@ func isOrchestraMasterHealthy(state ConnectionState, timeout time.Duration) bool
 	if err != nil {
 		return false
 	}
+	defer httpClient.CloseIdleConnections()
 	probeContext, cancelProbe := context.WithTimeout(context.Background(), timeout)
 	defer cancelProbe()
 
@@ -722,6 +755,7 @@ func isOrchestraMasterHealthy(state ConnectionState, timeout time.Duration) bool
 	if err != nil {
 		return false
 	}
+	request.Close = true
 	request.Header.Set("Accept", "application/json")
 
 	response, err := httpClient.Do(request)

@@ -319,6 +319,10 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "https://example.com", localstate.NormalizeEndpointURL("https://Example.COM:443/"))
 	assert.Equal(t, "http://[::1]", localstate.NormalizeEndpointURL("http://[::1]:80"))
 	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
+	assert.Equal(t, "http://[fe80::1%25LAN0]:8787", localstate.NormalizeEndpointURL("http://[FE80::1%25LAN0]:8787"))
+	assert.Equal(t, "http://[fe80::1%25LAN0]", localstate.NormalizeEndpointURL("http://[FE80::1%25LAN0]:80"))
+	assert.True(t, localstate.EndpointsMatch("http://[FE80::1%25LAN0]:80", "http://[fe80::1%25LAN0]"))
+	assert.False(t, localstate.EndpointsMatch("http://[fe80::1%25LAN0]:8787", "http://[fe80::1%25lan0]:8787"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
 	assert.Equal(t, "https://gateway.example.net/team%2Fa", localstate.NormalizeEndpointURL("https://gateway.example.net/team%2Fa/"))
 	assert.Equal(t, "https://gateway.example.net/team%2F", localstate.NormalizeEndpointURL("https://gateway.example.net/team%2F"))
@@ -715,4 +719,27 @@ func TestResolveActiveConnectionStateWithFallback_XDGUpgradeCompatibility(t *tes
 	assert.Equal(t, legacySlavePath, activePath)
 	assert.Equal(t, legacyEndpoint, active.Endpoint)
 	assert.Equal(t, "reachable-legacy-slave-token", active.Token)
+
+	// FindMatchingConnectionState prefers a live legacy master with a rotated token over a dead-PID XDG master
+	// at the exact same endpoint.
+	require.NoError(t, localstate.WriteConnectionState(xdgConnectionPath, localstate.ConnectionState{
+		Endpoint:  legacyEndpoint,
+		AuthMode:  "token",
+		Token:     "stale-dead-xdg-token",
+		ProcessID: 99999995,
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+	require.NoError(t, localstate.WriteConnectionState(legacyConnectionPath, localstate.ConnectionState{
+		Endpoint:  legacyEndpoint,
+		AuthMode:  "token",
+		Token:     "live-rotated-legacy-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	matched, matchedPath, found, err := localstate.FindMatchingConnectionState(xdgConnectionPath, legacyConnectionPath, legacyEndpoint)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, legacyConnectionPath, matchedPath)
+	assert.Equal(t, "live-rotated-legacy-token", matched.Token)
 }

@@ -132,6 +132,8 @@ func tryResolveLocalMaster(
 	if legacyPath := strings.TrimSpace(configuration.LegacyConnectionFilePath); legacyPath != "" {
 		candidatePaths = append(candidatePaths, legacyPath)
 	}
+	var liveCandidates []localstate.ConnectionState
+	var staleCandidates []localstate.ConnectionState
 	for _, candidatePath := range candidatePaths {
 		if candidatePath == "" {
 			continue
@@ -140,6 +142,17 @@ func tryResolveLocalMaster(
 		if err != nil || !found || discovered.Endpoint == "" {
 			continue
 		}
+		if discovered.ProcessID > 0 && localstate.IsProcessAlive(discovered.ProcessID) {
+			liveCandidates = append(liveCandidates, discovered)
+		} else {
+			staleCandidates = append(staleCandidates, discovered)
+		}
+	}
+
+	orderedCandidates := make([]localstate.ConnectionState, 0, len(liveCandidates)+len(staleCandidates))
+	orderedCandidates = append(orderedCandidates, liveCandidates...)
+	orderedCandidates = append(orderedCandidates, staleCandidates...)
+	for _, discovered := range orderedCandidates {
 		probeClient := configuration.HTTPClient
 		if !configuration.TLSExplicit {
 			candidateClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0)
