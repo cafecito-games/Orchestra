@@ -1518,30 +1518,31 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 			assert.False(t, ownARPC.Result.IsError, string(ownABody))
 		}
 
-		// 6. Equivalent wildcard narrowing headers (omitted RoomChannels vs X-Orchestra-Scope-Channels: *)
-		// must produce the same canonical session scope digest and succeed, while a genuinely narrower
-		// channel scope on the same session is still rejected with 403.
-		unrestrictedReadGrant, unrestrictedGrantErr := grantService.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
-			Label: "grant-unrestricted-channels",
+		// 6. Subsumed/equivalent channel scopes and per-request X-Orchestra-Scope-* narrowing
+		// on the same grant/session must succeed and enforce the current request's narrowed scope,
+		// while a different grant on the same session still receives 403 Forbidden.
+		subsumedChannelGrant, subsumedGrantErr := grantService.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label: "grant-subsumed-channels",
 			Scope: protocol.AccessGrantScope{
-				ThreadIDs:  []string{targetThread.ID},
-				Operations: []string{protocol.AccessOpRead},
+				ThreadIDs:    []string{targetThread.ID},
+				RoomChannels: []string{"ops-*", "ops-main"},
+				Operations:   []string{protocol.AccessOpRead, protocol.AccessOpPost},
 			},
 			TTLSeconds: 3600,
 		})
-		require.NoError(t, unrestrictedGrantErr)
+		require.NoError(t, subsumedGrantErr)
 
-		unrestrictedSession := initializeMCPHTTPSession(t, mcpEndpoint, unrestrictedReadGrant.Token)
+		subsumedSession := initializeMCPHTTPSession(t, mcpEndpoint, subsumedChannelGrant.Token)
 
-		postWithExtraHeaders := func(token string, sessionID string, extraHeaders map[string]string, requestID int) testMCPHTTPResult {
+		postToolWithHeaders := func(token string, sessionID string, toolName string, arguments map[string]any, extraHeaders map[string]string, requestID int) testMCPHTTPResult {
 			t.Helper()
 			encoded, marshalErr := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      requestID,
 				"method":  "tools/call",
 				"params": map[string]any{
-					"name":      "get_thread_context",
-					"arguments": map[string]any{"threadId": targetThread.ID},
+					"name":      toolName,
+					"arguments": arguments,
 				},
 			})
 			require.NoError(t, marshalErr)
@@ -1567,39 +1568,79 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 			}
 		}
 
-		wildcardResult := postWithExtraHeaders(
-			unrestrictedReadGrant.Token,
-			unrestrictedSession,
+		// Calling list_threads with subsumed channel pattern ops-* and narrowed ops=read succeeds with 200.
+		subsumedListResult := postToolWithHeaders(
+			subsumedChannelGrant.Token,
+			subsumedSession,
+			"list_threads",
+			map[string]any{},
 			map[string]string{
 				"X-Orchestra-Scope-Ops":      "read",
-				"X-Orchestra-Scope-Channels": "*",
+				"X-Orchestra-Scope-Channels": "ops-*",
 			},
 			401,
 		)
-		require.Equal(t, http.StatusOK, wildcardResult.StatusCode, string(wildcardResult.Body))
-		var wildcardRPC testMCPJSONRPCResponse
-		require.NoError(t, json.Unmarshal(wildcardResult.Body, &wildcardRPC))
-		assert.False(t, wildcardRPC.Result.IsError, string(wildcardResult.Body))
+		require.Equal(t, http.StatusOK, subsumedListResult.StatusCode, string(subsumedListResult.Body))
+		var subsumedListRPC testMCPJSONRPCResponse
+		require.NoError(t, json.Unmarshal(subsumedListResult.Body, &subsumedListRPC))
+		assert.False(t, subsumedListRPC.Result.IsError, string(subsumedListResult.Body))
 
-		narrowerResult := postWithExtraHeaders(
-			unrestrictedReadGrant.Token,
-			unrestrictedSession,
-			map[string]string{
-				"X-Orchestra-Scope-Ops":      "read",
-				"X-Orchestra-Scope-Channels": "main",
+		// Calling a write tool on the same read+post session with X-Orchestra-Scope-Ops: read
+		// MUST enforce the current request's narrowed read-only scope (forbidden).
+		narrowedWriteResult := postToolWithHeaders(
+			subsumedChannelGrant.Token,
+			subsumedSession,
+			"post_room_message",
+			map[string]any{
+				"threadId":       targetThread.ID,
+				"idempotencyKey": "narrowed-write-blocked",
+				"channel":        "ops-main",
+				"kind":           "finding",
+				"body":           "Should be rejected by per-request read-only narrowing",
 			},
-			402,
-		)
-		require.Equal(t, http.StatusForbidden, narrowerResult.StatusCode, string(narrowerResult.Body))
-
-		differentGrantWildcardResult := postWithExtraHeaders(
-			grantB.Token,
-			unrestrictedSession,
 			map[string]string{
 				"X-Orchestra-Scope-Ops": "read",
 			},
+			402,
+		)
+		require.Equal(t, http.StatusOK, narrowedWriteResult.StatusCode, string(narrowedWriteResult.Body))
+		var narrowedWriteRPC testMCPJSONRPCResponse
+		require.NoError(t, json.Unmarshal(narrowedWriteResult.Body, &narrowedWriteRPC))
+		require.True(t, narrowedWriteRPC.Result.IsError, string(narrowedWriteResult.Body))
+		require.NotEmpty(t, narrowedWriteRPC.Result.Content)
+		assert.Contains(t, narrowedWriteRPC.Result.Content[0].Text, `"code":"forbidden"`)
+
+		// Without the read-only narrowing header, the same session can still post to ops-main.
+		allowedWriteResult := postToolWithHeaders(
+			subsumedChannelGrant.Token,
+			subsumedSession,
+			"post_room_message",
+			map[string]any{
+				"threadId":       targetThread.ID,
+				"idempotencyKey": "narrowed-write-allowed",
+				"channel":        "ops-main",
+				"kind":           "finding",
+				"body":           "Allowed under session grant post scope",
+			},
+			nil,
 			403,
 		)
-		require.Equal(t, http.StatusForbidden, differentGrantWildcardResult.StatusCode, string(differentGrantWildcardResult.Body))
+		require.Equal(t, http.StatusOK, allowedWriteResult.StatusCode, string(allowedWriteResult.Body))
+		var allowedWriteRPC testMCPJSONRPCResponse
+		require.NoError(t, json.Unmarshal(allowedWriteResult.Body, &allowedWriteRPC))
+		assert.False(t, allowedWriteRPC.Result.IsError, string(allowedWriteResult.Body))
+
+		// Different grant on the same session still fails with 403 Forbidden.
+		differentGrantResult := postToolWithHeaders(
+			grantB.Token,
+			subsumedSession,
+			"list_threads",
+			map[string]any{},
+			map[string]string{
+				"X-Orchestra-Scope-Ops": "read",
+			},
+			404,
+		)
+		require.Equal(t, http.StatusForbidden, differentGrantResult.StatusCode, string(differentGrantResult.Body))
 	})
 }

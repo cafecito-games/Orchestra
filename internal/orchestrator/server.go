@@ -434,6 +434,9 @@ func (service *Service) authorizeRequest(request *http.Request) (AuthContext, bo
 	}
 
 	finalize := func(auth AuthContext) (AuthContext, bool, string) {
+		auth.hasBaseScope = true
+		auth.baseScope = cloneAccessGrantScope(auth.Scope)
+		auth.baseFullAuthority = auth.FullAuthority
 		narrowed, narrowErr := service.applyHeaderScopeNarrowing(request, auth)
 		if narrowErr != nil {
 			return AuthContext{}, false, narrowErr.Error()

@@ -20,12 +20,27 @@ type authContextKeyType struct{}
 var authContextKey = authContextKeyType{}
 
 type AuthContext struct {
-	PrincipalKind string
-	PrincipalID   string
-	VerifiedNode  string
-	GrantID       string
-	Scope         *protocol.AccessGrantScope
-	FullAuthority bool
+	PrincipalKind     string
+	PrincipalID       string
+	VerifiedNode      string
+	GrantID           string
+	Scope             *protocol.AccessGrantScope
+	FullAuthority     bool
+	hasBaseScope      bool
+	baseScope         *protocol.AccessGrantScope
+	baseFullAuthority bool
+}
+
+func cloneAccessGrantScope(scope *protocol.AccessGrantScope) *protocol.AccessGrantScope {
+	if scope == nil {
+		return nil
+	}
+	scopeCopy := protocol.AccessGrantScope{
+		ThreadIDs:    slices.Clone(scope.ThreadIDs),
+		RoomChannels: slices.Clone(scope.RoomChannels),
+		Operations:   slices.Clone(scope.Operations),
+	}
+	return &scopeCopy
 }
 
 func withAuthContext(parent context.Context, auth AuthContext) context.Context {

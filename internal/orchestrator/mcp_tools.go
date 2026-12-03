@@ -531,52 +531,6 @@ type mcpSessionBinding struct {
 	principalKind string
 	principalID   string
 	grantID       string
-	scopeDigest   string
-}
-
-func canonicalizeAccessGrantScope(scope *protocol.AccessGrantScope) *protocol.AccessGrantScope {
-	if scope == nil {
-		return nil
-	}
-	canonical := &protocol.AccessGrantScope{}
-
-	for _, rawThreadID := range scope.ThreadIDs {
-		trimmed := strings.TrimSpace(rawThreadID)
-		if trimmed != "" && !slices.Contains(canonical.ThreadIDs, trimmed) {
-			canonical.ThreadIDs = append(canonical.ThreadIDs, trimmed)
-		}
-	}
-	slices.Sort(canonical.ThreadIDs)
-
-	unrestrictedChannels := false
-	for _, rawPattern := range scope.RoomChannels {
-		pattern := strings.ToLower(strings.TrimSpace(rawPattern))
-		if pattern == "" {
-			continue
-		}
-		if pattern == protocol.AllRoomChannels {
-			unrestrictedChannels = true
-			break
-		}
-		if !slices.Contains(canonical.RoomChannels, pattern) {
-			canonical.RoomChannels = append(canonical.RoomChannels, pattern)
-		}
-	}
-	if unrestrictedChannels {
-		canonical.RoomChannels = nil
-	} else {
-		slices.Sort(canonical.RoomChannels)
-	}
-
-	for _, rawOperation := range scope.Operations {
-		operation := strings.ToLower(strings.TrimSpace(rawOperation))
-		if operation != "" && !slices.Contains(canonical.Operations, operation) {
-			canonical.Operations = append(canonical.Operations, operation)
-		}
-	}
-	slices.Sort(canonical.Operations)
-
-	return canonical
 }
 
 func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBinding {
@@ -584,16 +538,35 @@ func mcpSessionBindingFromContext(operationContext context.Context) mcpSessionBi
 	if !ok {
 		return mcpSessionBinding{}
 	}
-	scopeDigest := ""
-	if auth.Scope != nil {
-		scopeDigest = canonicalDigest(canonicalizeAccessGrantScope(auth.Scope))
-	}
 	return mcpSessionBinding{
 		principalKind: auth.PrincipalKind,
 		principalID:   auth.PrincipalID,
 		grantID:       auth.GrantID,
-		scopeDigest:   scopeDigest,
 	}
+}
+
+func effectiveMCPAuthContext(auth AuthContext, header http.Header) (AuthContext, error) {
+	effective := auth
+	if auth.hasBaseScope {
+		effective.Scope = cloneAccessGrantScope(auth.baseScope)
+		effective.FullAuthority = auth.baseFullAuthority
+	} else {
+		effective.Scope = cloneAccessGrantScope(auth.Scope)
+	}
+	if header == nil {
+		return effective, nil
+	}
+	requested, hasHeaders := parseNarrowingScopeHeaders(header)
+	if !hasHeaders {
+		return effective, nil
+	}
+	narrowed, err := protocol.NarrowAccessGrantScope(effective.Scope, *requested)
+	if err != nil {
+		return AuthContext{}, forbiddenError("scope narrowing rejected: " + err.Error())
+	}
+	effective.Scope = &narrowed
+	effective.FullAuthority = false
+	return effective, nil
 }
 
 type mcpSessionErrorWriter struct {
@@ -695,7 +668,10 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			Description: definition.Description,
 			InputSchema: definition.InputSchema,
 		}, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			caller := callerFromMCPRequest(operationContext, request)
+			caller, callerErr := callerFromMCPRequest(operationContext, request)
+			if callerErr != nil {
+				return orchestratorMCPResult(nil, callerErr), nil
+			}
 			resultBytes, err := service.ExecuteOrchestratorTool(
 				operationContext,
 				caller,
@@ -813,23 +789,31 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	return handler, closeSessions
 }
 
-func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) CallerIdentity {
+func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) (CallerIdentity, error) {
 	sessionID := "http-session"
 	if request.Session != nil && protocol.IsIdentifier(request.Session.ID()) {
 		sessionID = request.Session.ID()
 	}
+	var requestHeader http.Header
 	clientID := ""
 	if request.Extra != nil {
-		clientID = strings.TrimSpace(request.Extra.Header.Get("X-Orchestra-Client-Id"))
+		requestHeader = request.Extra.Header
+		if requestHeader != nil {
+			clientID = strings.TrimSpace(requestHeader.Get("X-Orchestra-Client-Id"))
+		}
 	}
 	if !protocol.IsIdentifier(clientID) {
 		clientID = sessionID
 	}
 	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: clientID, SessionID: sessionID}
 	if auth, ok := authContextFromContext(operationContext); ok {
-		caller = callerWithAuthContext(caller, auth)
+		effectiveAuth, err := effectiveMCPAuthContext(auth, requestHeader)
+		if err != nil {
+			return CallerIdentity{}, err
+		}
+		caller = callerWithAuthContext(caller, effectiveAuth)
 	}
-	return caller
+	return caller, nil
 }
 
 func orchestratorMCPResult(resultBytes json.RawMessage, callErr error) *mcp.CallToolResult {
