@@ -1472,6 +1472,47 @@ func findQueuedRoomWakeTaskContainingSequenceInState(
 	return matchingTaskIDs[0]
 }
 
+func allQueuedWakeSequencesSupersededInState(
+	state *store.State,
+	threadID string,
+	embeddedSequences []int64,
+	newlySupersededSequence int64,
+) bool {
+	if len(embeddedSequences) == 0 {
+		return false
+	}
+	supersededSequences := map[int64]bool{}
+	if newlySupersededSequence > 0 {
+		supersededSequences[newlySupersededSequence] = true
+	}
+	for _, entry := range state.RoomMessages[threadID] {
+		if entry.SupersedesSequence != nil && *entry.SupersedesSequence > 0 {
+			supersededSequences[*entry.SupersedesSequence] = true
+		}
+	}
+	for _, sequence := range embeddedSequences {
+		if !supersededSequences[sequence] {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveIncomingWakeSourceLeaseIDInState(
+	state *store.State,
+	caller CallerIdentity,
+	instance protocol.AgentInstance,
+	explicitSourceLeaseID string,
+) string {
+	if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, explicitSourceLeaseID); ok {
+		return strings.TrimSpace(resolvedWorkspace.SourceLeaseID)
+	}
+	if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, explicitSourceLeaseID); ok {
+		return strings.TrimSpace(preservedWorkspace.SourceLeaseID)
+	}
+	return ""
+}
+
 func findQueuedRoomWakeTaskForMessageInState(
 	state *store.State,
 	caller CallerIdentity,
@@ -1499,15 +1540,24 @@ func findQueuedRoomWakeTaskForMessageInState(
 		return cmp.Compare(left.ID, right.ID)
 	})
 
-	incomingSourceLeaseID := ""
-	if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, message.SourceLeaseID); ok {
-		incomingSourceLeaseID = strings.TrimSpace(resolvedWorkspace.SourceLeaseID)
-	}
+	incomingSourceLeaseID := resolveIncomingWakeSourceLeaseIDInState(state, caller, instance, message.SourceLeaseID)
 
 	if message.SupersedesSequence != nil && *message.SupersedesSequence > 0 {
 		for _, task := range queuedTasks {
-			if slices.Contains(roomWakeEmbeddedSequences(task), *message.SupersedesSequence) {
+			embeddedSequences := roomWakeEmbeddedSequences(task)
+			if !slices.Contains(embeddedSequences, *message.SupersedesSequence) {
+				continue
+			}
+			existingSourceLeaseID := ""
+			if task.Requirements.Workspace != nil {
+				existingSourceLeaseID = strings.TrimSpace(task.Requirements.Workspace.SourceLeaseID)
+			}
+			needsLeaseChange := incomingSourceLeaseID != "" && existingSourceLeaseID != "" && incomingSourceLeaseID != existingSourceLeaseID
+			if !needsLeaseChange {
 				return task.ID, incomingSourceLeaseID != ""
+			}
+			if allQueuedWakeSequencesSupersededInState(state, threadID, embeddedSequences, *message.SupersedesSequence) {
+				return task.ID, true
 			}
 		}
 	}
@@ -1570,6 +1620,8 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	if replaceSourceLease && task.RetainedLeaseID == "" {
 		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, effectiveSourceLeaseID); ok {
 			task.Requirements.Workspace = resolvedWorkspace
+		} else if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
+			task.Requirements.Workspace = preservedWorkspace
 		}
 	} else if task.RetainedLeaseID == "" && (task.Requirements.Workspace == nil || task.Requirements.Workspace.SourceLeaseID == "") {
 		resolvedRequirements, resolvedRetainedLeaseID := resolveRoomWakeWorkspaceInState(state, caller, instance, effectiveSourceLeaseID)
@@ -1578,6 +1630,8 @@ func appendMessageToQueuedRoomWakeTaskInState(
 			task.RetainedLeaseID = resolvedRetainedLeaseID
 		} else if resolvedRequirements.Workspace != nil && resolvedRequirements.Workspace.SourceLeaseID != "" {
 			task.Requirements = resolvedRequirements
+		} else if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
+			task.Requirements.Workspace = preservedWorkspace
 		}
 	}
 	task.UpdatedAt = nowText
@@ -1653,6 +1707,10 @@ func collectUnreadRoomMessagesForTaskInState(
 		if entry.Sequence > task.RequiredRoomSequence {
 			break
 		}
+		explicitlyNudged := slices.Contains(task.NudgedRoomSequences, entry.Sequence)
+		if entry.Wake != nil && !*entry.Wake && !explicitlyNudged {
+			continue
+		}
 		fallback = append(fallback, entry)
 		if entry.Author.InstanceID != "" && entry.Author.InstanceID == instance.ID {
 			continue
@@ -1660,7 +1718,7 @@ func collectUnreadRoomMessagesForTaskInState(
 		channel := protocol.EffectiveRoomChannel(entry.Channel)
 		parsedMentions := parsedMentionsForRoomMessage(entry)
 		isRelevant := entry.Sequence == task.RequiredRoomSequence ||
-			slices.Contains(task.NudgedRoomSequences, entry.Sequence) ||
+			explicitlyNudged ||
 			channel == protocol.DefaultRoomChannel ||
 			protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) ||
 			instanceMatchesParsedMentions(state, instance, parsedMentions)
@@ -1685,6 +1743,11 @@ func (service *Service) createUnreadRoomFollowUpWakeTaskInState(
 	nowText string,
 ) string {
 	requirements, retainedLeaseID := resolveRoomWakeWorkspaceInState(state, CallerIdentity{}, instance, effectiveSourceLeaseID)
+	if retainedLeaseID == "" && (requirements.Workspace == nil || requirements.Workspace.SourceLeaseID == "") && strings.TrimSpace(effectiveSourceLeaseID) != "" {
+		if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
+			requirements.Workspace = preservedWorkspace
+		}
+	}
 
 	maxSequence := completedTask.RequiredRoomSequence
 	var roomSequences []int64
@@ -1886,24 +1949,29 @@ func (service *Service) enqueueUnreadRoomFollowUpWakeTaskInState(
 			continue
 		}
 
-		resolvedSourceLeaseID := ""
-		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, CallerIdentity{}, instance, nil, effectiveSourceLeaseID); ok {
-			resolvedSourceLeaseID = strings.TrimSpace(resolvedWorkspace.SourceLeaseID)
-		}
+		resolvedSourceLeaseID := resolveIncomingWakeSourceLeaseIDInState(state, CallerIdentity{}, instance, effectiveSourceLeaseID)
 
 		matchedGroupIndex := -1
 		if unreadMessage.SupersedesSequence != nil && *unreadMessage.SupersedesSequence > 0 {
 			for groupIndex := range pendingGroups {
+				groupSequences := make([]int64, 0, len(pendingGroups[groupIndex].messages))
+				containsSuperseded := false
 				for _, existing := range pendingGroups[groupIndex].messages {
+					groupSequences = append(groupSequences, existing.Sequence)
 					if existing.Sequence == *unreadMessage.SupersedesSequence {
-						matchedGroupIndex = groupIndex
-						if resolvedSourceLeaseID != "" {
-							pendingGroups[groupIndex].sourceLeaseID = resolvedSourceLeaseID
-						}
-						break
+						containsSuperseded = true
 					}
 				}
-				if matchedGroupIndex >= 0 {
+				if !containsSuperseded {
+					continue
+				}
+				groupLeaseID := pendingGroups[groupIndex].sourceLeaseID
+				needsLeaseChange := resolvedSourceLeaseID != "" && groupLeaseID != "" && resolvedSourceLeaseID != groupLeaseID
+				if !needsLeaseChange || allQueuedWakeSequencesSupersededInState(state, completedTask.ThreadID, groupSequences, *unreadMessage.SupersedesSequence) {
+					matchedGroupIndex = groupIndex
+					if resolvedSourceLeaseID != "" {
+						pendingGroups[groupIndex].sourceLeaseID = resolvedSourceLeaseID
+					}
 					break
 				}
 			}

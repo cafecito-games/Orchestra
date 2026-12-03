@@ -837,6 +837,39 @@ func resolveReadOnlySourceLeaseForWakeInState(
 	return nil, false
 }
 
+func preserveUnavailableReadOnlySourceLeaseForWakeInState(
+	state *store.State,
+	instance protocol.AgentInstance,
+	explicitSourceLeaseID string,
+) (*protocol.WorkspaceRequirements, bool) {
+	trimmedSourceLeaseID := strings.TrimSpace(explicitSourceLeaseID)
+	if trimmedSourceLeaseID == "" || isInstanceWorkspaceWritable(instance) {
+		return nil, false
+	}
+	if _, hasOwnLease := latestWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+		return nil, false
+	}
+	sourceLease, exists := state.WorkspaceLeases[trimmedSourceLeaseID]
+	if exists && !protocol.IsTerminalWorkspaceLeaseStatus(sourceLease.Status) {
+		return nil, false
+	}
+	workspaceRequirements := protocol.WorkspaceRequirements{
+		SourceLeaseID: trimmedSourceLeaseID,
+		Writable:      false,
+	}
+	if instance.Requirements.Workspace != nil {
+		converted := instanceRequirementsToExecutionRequirements(instance.Requirements)
+		if converted.Workspace != nil {
+			workspaceRequirements.Repository = converted.Workspace.Repository
+			workspaceRequirements.Path = converted.Workspace.Path
+		}
+	}
+	if exists && workspaceRequirements.Repository == "" && sourceLease.Repository != "" {
+		workspaceRequirements.Repository = sourceLease.Repository
+	}
+	return &workspaceRequirements, true
+}
+
 func permanentlyUnavailableTaskLeaseReasonInState(
 	state *store.State,
 	task protocol.Task,

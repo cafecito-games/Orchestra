@@ -192,12 +192,16 @@ func prepareNativeArguments(invocation Invocation) ([]string, func(), error) {
 		} else {
 			preparedMCP = antigravityacp.PreparedMCPDirectory{Cleanup: noopCleanup}
 		}
+		antigravityMode := antigravityModeForApprovalPolicy(invocation.approvalPolicy)
+		if effectiveRun.WorkspaceReadOnly {
+			antigravityMode = antigravityacp.ModePlan
+		}
 		arguments := antigravityacp.BuildCLIArguments(
 			invocation.Workspace,
 			preparedMCP,
 			conversationID,
 			effectiveRun.Model,
-			antigravityModeForApprovalPolicy(invocation.approvalPolicy),
+			antigravityMode,
 			prompt,
 		)
 		return arguments, preparedMCP.Cleanup, nil

@@ -199,5 +199,22 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 		}, "", mcpserver.Configuration{}, policy)
 		require.NoError(t, err)
 		assert.NotContains(t, openCodeArguments, "--auto")
+
+		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
+			Run: protocol.Run{
+				HarnessID:         protocol.HarnessAntigravityCLI,
+				Prompt:            "Inspect read-only worktree",
+				WorkspaceReadOnly: true,
+			},
+			Workspace:      t.TempDir(),
+			approvalPolicy: policy,
+		})
+		require.NoError(t, err)
+		cleanup()
+		assert.Contains(t, antigravityNativeArguments, "--mode")
+		assert.Contains(t, antigravityNativeArguments, "plan")
+		assert.Contains(t, antigravityNativeArguments, "--sandbox")
+		assert.NotContains(t, antigravityNativeArguments, "accept-edits")
+		assert.NotContains(t, antigravityNativeArguments, "--dangerously-skip-permissions")
 	}
 }
