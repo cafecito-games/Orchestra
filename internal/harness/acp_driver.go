@@ -295,6 +295,9 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	if provider.Permission != nil {
 		permission = provider.Permission(invocation.approvalPolicy, permission)
 	}
+	if invocation.approvalPolicy == protocol.ApprovalPolicyAutoReadOnly {
+		permission = autoReadOnlyPermissionHandler(invocation.Run.ReadOnlyWorkspace, permission)
+	}
 	client := acp.NewClient(process.stdout, process.stdin, acp.Options{
 		RunID:                invocation.Run.ID,
 		ClientVersion:        driver.options.ClientVersion,

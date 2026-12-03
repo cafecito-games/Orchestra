@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ type SpawnInstanceInput struct {
 	Purpose            *protocol.InstancePurpose               `json:"purpose,omitempty"`
 	Delegation         *protocol.InstanceDelegationPolicy      `json:"delegation,omitempty"`
 	Requirements       *protocol.InstanceExecutionRequirements `json:"requirements,omitempty"`
+	ApprovalPolicy     string                                  `json:"approvalPolicy,omitempty"`
 	IdleTimeoutSeconds *int                                    `json:"idleTimeoutSeconds,omitempty"`
 	InitialTask        *protocol.InstanceInitialTask           `json:"initialTask,omitempty"`
 	Coordinator        bool                                    `json:"coordinator,omitempty"`
@@ -148,6 +150,14 @@ func (service *Service) SpawnInstance(
 		return protocol.InstanceLifecycleResult{}, invalidRequest(channelErr.Error())
 	}
 
+	requestedApprovalPolicy, approvalPolicyErr := resolveRequestedApprovalPolicy(
+		input.ApprovalPolicy,
+		instanceRequirementsApprovalPolicy(input.Requirements),
+	)
+	if approvalPolicyErr != nil {
+		return protocol.InstanceLifecycleResult{}, invalidRequest(approvalPolicyErr.Error())
+	}
+
 	sourceKey := caller.SourceKey()
 	receiptKey := sourceKey + "\x00create\x00" + threadID + "\x00" + idempotencyKey
 	digest := canonicalDigest(input)
@@ -231,6 +241,13 @@ func (service *Service) SpawnInstance(
 			}
 			warmContextDigest := service.buildInstanceForkWarmContext(state, sourceInstance)
 			basePurpose = mergeForkWarmContextIntoPurpose(basePurpose, sourceInstance, warmContextDigest)
+		}
+
+		if requestedApprovalPolicy != "" {
+			policyCopy := requestedApprovalPolicy
+			instanceRequirements.ApprovalPolicy = &policyCopy
+		} else if instanceRequirements.ApprovalPolicy != nil && strings.TrimSpace(*instanceRequirements.ApprovalPolicy) == "" {
+			instanceRequirements.ApprovalPolicy = nil
 		}
 
 		taskStyleRequirements := instanceRequirementsToExecutionRequirements(instanceRequirements)
@@ -1249,6 +1266,31 @@ func validatePurpose(purpose *protocol.InstancePurpose) error {
 	return nil
 }
 
+func instanceRequirementsApprovalPolicy(requirements *protocol.InstanceExecutionRequirements) string {
+	if requirements == nil || requirements.ApprovalPolicy == nil {
+		return ""
+	}
+	return *requirements.ApprovalPolicy
+}
+
+func resolveRequestedApprovalPolicy(topLevel, nested string) (string, error) {
+	trimmedTopLevel := strings.TrimSpace(topLevel)
+	trimmedNested := strings.TrimSpace(nested)
+	if trimmedTopLevel != "" && !slices.Contains(protocol.ApprovalPolicies, trimmedTopLevel) {
+		return "", fmt.Errorf("approvalPolicy %q is invalid (expected manual, auto-read-only, auto, or bypass)", trimmedTopLevel)
+	}
+	if trimmedNested != "" && !slices.Contains(protocol.ApprovalPolicies, trimmedNested) {
+		return "", fmt.Errorf("requirements.approvalPolicy %q is invalid (expected manual, auto-read-only, auto, or bypass)", trimmedNested)
+	}
+	if trimmedTopLevel != "" && trimmedNested != "" && trimmedTopLevel != trimmedNested {
+		return "", errors.New("approvalPolicy conflicts with requirements.approvalPolicy")
+	}
+	if trimmedTopLevel != "" {
+		return trimmedTopLevel, nil
+	}
+	return trimmedNested, nil
+}
+
 func instanceRequirementsToExecutionRequirements(input protocol.InstanceExecutionRequirements) protocol.ExecutionRequirements {
 	var converted protocol.ExecutionRequirements
 	if input.HarnessIDs != nil {
@@ -1259,6 +1301,9 @@ func instanceRequirementsToExecutionRequirements(input protocol.InstanceExecutio
 	}
 	if input.Transports != nil {
 		converted.Transports = slices.Clone(*input.Transports)
+	}
+	if input.ApprovalPolicy != nil {
+		converted.ApprovalPolicy = strings.TrimSpace(*input.ApprovalPolicy)
 	}
 	if input.OperatingSystems != nil {
 		converted.OperatingSystems = slices.Clone(*input.OperatingSystems)
@@ -1344,6 +1389,10 @@ func cloneInstanceExecutionRequirements(input protocol.InstanceExecutionRequirem
 		OperatingSystems: cloneOptionalStringSlice(input.OperatingSystems),
 		Architectures:    cloneOptionalStringSlice(input.Architectures),
 		Labels:           cloneOptionalStringSlice(input.Labels),
+	}
+	if input.ApprovalPolicy != nil {
+		value := *input.ApprovalPolicy
+		cloned.ApprovalPolicy = &value
 	}
 	if input.MinimumConcurrency != nil {
 		value := *input.MinimumConcurrency

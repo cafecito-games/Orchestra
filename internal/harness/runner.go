@@ -140,10 +140,14 @@ func nativeClaudePermissionMode(approvalPolicy string) string {
 }
 
 func nativeCodexSandboxArguments(approvalPolicy string) []string {
-	if approvalPolicy == protocol.ApprovalPolicyBypass {
+	switch approvalPolicy {
+	case protocol.ApprovalPolicyBypass:
 		return []string{"--dangerously-bypass-approvals-and-sandbox"}
+	case protocol.ApprovalPolicyAutoReadOnly:
+		return []string{"--sandbox", "read-only"}
+	default:
+		return []string{"--sandbox", "workspace-write"}
 	}
-	return []string{"--sandbox", "workspace-write"}
 }
 
 func isValidNativeSessionID(sessionID string) bool {

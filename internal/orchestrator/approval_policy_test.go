@@ -1,0 +1,394 @@
+package orchestrator
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cafecito-games/Orchestra/internal/protocol"
+	"github.com/cafecito-games/Orchestra/internal/store"
+)
+
+func registerTestLiveNode(
+	t *testing.T,
+	httpServer *httptest.Server,
+	service *Service,
+	nodeID string,
+	workspaceRoot string,
+	harnesses []protocol.HarnessProfile,
+) {
+	t.Helper()
+	nowText := time.Now().UTC().Format(time.RFC3339Nano)
+	instanceCapacity := 4
+	activeInstances := 0
+
+	connectMockSlaveNode(t, httpServer, service, protocol.ComputeNode{
+		ID:               nodeID,
+		Name:             nodeID,
+		Kind:             "local",
+		Platform:         "darwin-arm64",
+		Status:           "online",
+		LastSeen:         nowText,
+		Concurrency:      2,
+		InstanceCapacity: &instanceCapacity,
+		ActiveInstances:  &activeInstances,
+		WorkspaceRoots:   []string{workspaceRoot},
+		Version:          "0.3.0",
+		Harnesses:        harnesses,
+	})
+
+	_, err := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+		state.CapabilityReports[nodeID] = protocol.NodeCapabilityReport{
+			NodeID: nodeID,
+			At:     nowText,
+			Evidence: []protocol.NodeCapabilityEvidence{
+				{CapabilityID: "os", Source: "runtime", Success: true, NormalizedValue: "darwin", ObservedAt: nowText},
+				{CapabilityID: "architecture", Source: "runtime", Success: true, NormalizedValue: "arm64", ObservedAt: nowText},
+				{CapabilityID: "workspace-writable", Source: "runtime", Success: true, NormalizedValue: "true", ObservedAt: nowText},
+			},
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	httpServer := httptest.NewServer(service.Handler())
+	defer httpServer.Close()
+
+	workspaceRoot := t.TempDir()
+	registerTestLiveNode(t, httpServer, service, "node-manual", workspaceRoot, []protocol.HarnessProfile{{
+		ID:         protocol.HarnessCodexCLI,
+		Label:      "Codex",
+		Available:  true,
+		AuthMode:   "local-account",
+		Models:     []string{"gpt-5.4"},
+		Transports: []string{protocol.TransportACP},
+	}})
+	registerTestLiveNode(t, httpServer, service, "node-auto", workspaceRoot, []protocol.HarnessProfile{{
+		ID:             protocol.HarnessCodexCLI,
+		Label:          "Codex",
+		Available:      true,
+		AuthMode:       "local-account",
+		Models:         []string{"gpt-5.4"},
+		Transports:     []string{protocol.TransportACP},
+		ApprovalPolicy: protocol.ApprovalPolicyAuto,
+	}})
+
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1"}
+	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Approval Policy Thread"})
+	require.NoError(t, err)
+
+	t.Run("spawn_instance validates conflicts and invalid values", func(t *testing.T) {
+		autoValue := protocol.ApprovalPolicyAuto
+		_, conflictErr := service.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "spawn-conflict",
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				ApprovalPolicy: &autoValue,
+			},
+		})
+		require.Error(t, conflictErr)
+		assert.Contains(t, conflictErr.Error(), "conflicts")
+
+		_, invalidErr := service.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "spawn-invalid",
+			ApprovalPolicy: "root-access",
+		})
+		require.Error(t, invalidErr)
+		assert.Contains(t, invalidErr.Error(), "invalid")
+	})
+
+	t.Run("spawn_instance routes auto-read-only to auto node and rejects bypass above ceiling", func(t *testing.T) {
+		_, bypassErr := service.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "spawn-bypass-denied",
+			ApprovalPolicy: protocol.ApprovalPolicyBypass,
+		})
+		require.Error(t, bypassErr)
+		assert.Contains(t, bypassErr.Error(), "does not permit requested approvalPolicy")
+
+		spawned, spawnErr := service.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "spawn-ro-verifier",
+			ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+				Workspace:  &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+		})
+		require.NoError(t, spawnErr)
+		require.NotNil(t, spawned.Allocation)
+		assert.Equal(t, "node-auto", spawned.Allocation.NodeID)
+		require.NotNil(t, spawned.Instance.Requirements.ApprovalPolicy)
+		assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, *spawned.Instance.Requirements.ApprovalPolicy)
+
+		// Mark the spawned instance ready/active so tasks can be dispatched onto it.
+		_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+			instance := state.Instances[spawned.Instance.ID]
+			instance.Status = "ready"
+			state.Instances[instance.ID] = instance
+			allocation := state.Allocations[spawned.Allocation.ID]
+			allocation.Status = "active"
+			state.Allocations[allocation.ID] = allocation
+			return nil
+		})
+		require.NoError(t, mutateErr)
+
+		// Task pinned to auto-read-only instance cannot escalate to auto.
+		_, escalateErr := service.SubmitTasks(caller, SubmitTasksInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "submit-escalate-pinned",
+			Tasks: []SubmittedTaskSpec{{
+				Title:          "Escalate",
+				Instructions:   "Attempt escalation",
+				InstanceID:     spawned.Instance.ID,
+				ApprovalPolicy: protocol.ApprovalPolicyAuto,
+			}},
+		})
+		require.Error(t, escalateErr)
+		assert.Contains(t, escalateErr.Error(), "exceeds pinned instance")
+
+		// Task pinned to auto-read-only instance inherits approvalPolicy and read-only workspace.
+		submitted, submitErr := service.SubmitTasks(caller, SubmitTasksInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "submit-inherit-ro",
+			Tasks: []SubmittedTaskSpec{{
+				Title:        "Verify tests",
+				Instructions: "Run go test ./...",
+				InstanceID:   spawned.Instance.ID,
+			}},
+		})
+		require.NoError(t, submitErr)
+		require.Len(t, submitted.Tasks, 1)
+
+		var dispatched protocol.MasterControlMessage
+		_, dispatchErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+			task := state.Tasks[submitted.Tasks[0].ID]
+			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
+			resident, allocation, found := service.findReusableResident(state, task, effectiveRequirements)
+			require.True(t, found)
+			dispatched = service.assignTaskToResident(state, &task, &resident, &allocation, effectiveRequirements, service.nowUTC())
+			return nil
+		})
+		require.NoError(t, dispatchErr)
+		require.NotNil(t, dispatched.Run)
+		assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, dispatched.Run.ApprovalPolicy)
+		assert.True(t, dispatched.Run.ReadOnlyWorkspace)
+	})
+
+	t.Run("submit_tasks per-task tightening and bypass node manual override create approvals", func(t *testing.T) {
+		registerTestLiveNode(t, httpServer, service, "node-bypass", workspaceRoot, []protocol.HarnessProfile{{
+			ID:             protocol.HarnessCodexCLI,
+			Label:          "Codex",
+			Available:      true,
+			AuthMode:       "local-account",
+			Models:         []string{"gpt-5.4"},
+			Transports:     []string{protocol.TransportACP},
+			ApprovalPolicy: protocol.ApprovalPolicyBypass,
+		}})
+
+		spawnedBypass, spawnErr := service.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "spawn-bypass-inst",
+			ApprovalPolicy: protocol.ApprovalPolicyBypass,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+			},
+		})
+		require.NoError(t, spawnErr)
+		assert.Equal(t, "node-bypass", spawnedBypass.Allocation.NodeID)
+
+		_, mutateErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+			instance := state.Instances[spawnedBypass.Instance.ID]
+			instance.Status = "ready"
+			state.Instances[instance.ID] = instance
+			allocation := state.Allocations[spawnedBypass.Allocation.ID]
+			allocation.Status = "active"
+			state.Allocations[allocation.ID] = allocation
+			return nil
+		})
+		require.NoError(t, mutateErr)
+
+		// Tightening a task pinned to a bypass instance down to manual is allowed.
+		submittedManual, submitErr := service.SubmitTasks(caller, SubmitTasksInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "submit-tighten-manual",
+			Tasks: []SubmittedTaskSpec{{
+				Title:          "Sensitive deploy",
+				Instructions:   "Ask approval before running",
+				InstanceID:     spawnedBypass.Instance.ID,
+				ApprovalPolicy: protocol.ApprovalPolicyManual,
+			}},
+		})
+		require.NoError(t, submitErr)
+
+		var dispatched protocol.MasterControlMessage
+		_, dispatchErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+			task := state.Tasks[submittedManual.Tasks[0].ID]
+			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
+			resident, allocation, found := service.findReusableResident(state, task, effectiveRequirements)
+			require.True(t, found)
+			dispatched = service.assignTaskToResident(state, &task, &resident, &allocation, effectiveRequirements, service.nowUTC())
+			return nil
+		})
+		require.NoError(t, dispatchErr)
+		require.NotNil(t, dispatched.Run)
+		assert.Equal(t, protocol.ApprovalPolicyManual, dispatched.Run.ApprovalPolicy)
+
+		// permission.requested on a manual-tightened run on a bypass node must create a pending approval.
+		nowText := time.Now().UTC().Format(time.RFC3339Nano)
+		service.handleHarnessEvent("node-bypass", protocol.SlaveControlMessage{
+			Type:  "harness.event",
+			RunID: dispatched.Run.ID,
+			Event: &protocol.HarnessEvent{
+				Type:       "permission.requested",
+				RunID:      dispatched.Run.ID,
+				Sequence:   1,
+				At:         nowText,
+				ApprovalID: dispatched.Run.ID + "-acp-permission-1",
+				Title:      "Run deployment command",
+				Options: []protocol.ApprovalOption{
+					{ID: "allow-once", Label: "Allow once", Kind: "allow-once"},
+					{ID: "reject-once", Label: "Reject", Kind: "reject-once"},
+				},
+			},
+		})
+
+		approvals, listErr := service.ListApprovals(ListApprovalsInput{
+			ThreadID: thread.ID,
+			Status:   "pending",
+		})
+		require.NoError(t, listErr)
+		require.Len(t, approvals, 1)
+		assert.Equal(t, dispatched.Run.ID+"-acp-permission-1", approvals[0].ID)
+
+		// Verify get_thread_context mirrors pending approvals in both pendingApprovals and approvals.
+		threadContext, contextErr := service.GetThreadContext(thread.ID)
+		require.NoError(t, contextErr)
+		require.Len(t, threadContext.PendingApprovals, 1)
+		require.Len(t, threadContext.Approvals, 1)
+		assert.Equal(t, threadContext.PendingApprovals, threadContext.Approvals)
+		assert.Equal(t, approvals[0].ID, threadContext.Approvals[0].ID)
+	})
+}
+
+func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	definitions := OrchestratorToolDefinitions()
+	definitionsByName := map[string]MCPToolDefinition{}
+	for _, definition := range definitions {
+		definitionsByName[definition.Name] = definition
+	}
+
+	threadContextDefinition := definitionsByName["get_thread_context"]
+	assert.Contains(t, threadContextDefinition.Description, "pendingApprovals")
+	assert.Contains(t, threadContextDefinition.Description, "approvals")
+	require.NotNil(t, threadContextDefinition.OutputSchema)
+	threadContextProperties := threadContextDefinition.OutputSchema["properties"].(map[string]any)
+	assert.Contains(t, threadContextProperties, "pendingApprovals")
+	assert.Contains(t, threadContextProperties, "approvals")
+
+	listApprovalsDefinition := definitionsByName["list_approvals"]
+	require.NotNil(t, listApprovalsDefinition.OutputSchema)
+	listApprovalsProperties := listApprovalsDefinition.OutputSchema["properties"].(map[string]any)
+	assert.Contains(t, listApprovalsProperties, "approvals")
+
+	spawnDefinition := definitionsByName["spawn_instance"]
+	spawnProperties := spawnDefinition.InputSchema["properties"].(map[string]any)
+	assert.Equal(t, protocol.ApprovalPolicies, spawnProperties["approvalPolicy"].(map[string]any)["enum"])
+
+	submitDefinition := definitionsByName["submit_tasks"]
+	submitTaskProperties := submitDefinition.InputSchema["properties"].(map[string]any)["tasks"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	assert.Equal(t, protocol.ApprovalPolicies, submitTaskProperties["approvalPolicy"].(map[string]any)["enum"])
+
+	// Exercise get_thread_context and list_approvals over the actual MCP HTTP endpoint so OutputSchema validation runs.
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "mcp-test"}
+	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "MCP OutputSchema Test"})
+	require.NoError(t, err)
+
+	httpServer := httptest.NewServer(service.Handler())
+	defer httpServer.Close()
+
+	callMCP := func(sessionID string, method string, parameters any) (string, map[string]any) {
+		t.Helper()
+		payload, marshalErr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  method,
+			"params":  parameters,
+		})
+		require.NoError(t, marshalErr)
+		request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL+"/mcp", bytes.NewReader(payload))
+		require.NoError(t, requestErr)
+		request.Header.Set("Authorization", "Bearer secret-token")
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		if sessionID != "" {
+			request.Header.Set("Mcp-Session-Id", sessionID)
+		}
+		response, doErr := http.DefaultClient.Do(request)
+		require.NoError(t, doErr)
+		defer response.Body.Close()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		var decoded map[string]any
+		require.NoError(t, json.NewDecoder(response.Body).Decode(&decoded))
+		return response.Header.Get("Mcp-Session-Id"), decoded
+	}
+
+	sessionID, _ := callMCP("", "initialize", map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "test-client", "version": "1.0.0"},
+	})
+	require.NotEmpty(t, sessionID)
+
+	_, threadContextResponse := callMCP(sessionID, "tools/call", map[string]any{
+		"name":      "get_thread_context",
+		"arguments": map[string]any{"threadId": thread.ID},
+	})
+	contextResult := threadContextResponse["result"].(map[string]any)
+	assert.NotEqual(t, true, contextResult["isError"])
+	structuredContext := contextResult["structuredContent"].(map[string]any)
+	assert.Equal(t, []any{}, structuredContext["pendingApprovals"])
+	assert.Equal(t, []any{}, structuredContext["approvals"])
+
+	_, listResponse := callMCP(sessionID, "tools/call", map[string]any{
+		"name":      "list_approvals",
+		"arguments": map[string]any{"threadId": thread.ID},
+	})
+	listResult := listResponse["result"].(map[string]any)
+	assert.NotEqual(t, true, listResult["isError"])
+	structuredList := listResult["structuredContent"].(map[string]any)
+	assert.Equal(t, []any{}, structuredList["approvals"])
+}

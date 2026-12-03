@@ -25,6 +25,7 @@ type SubmittedTaskSpec struct {
 	MaxAttempts       int                            `json:"maxAttempts,omitempty"`
 	Dependencies      []SubmittedDependency          `json:"dependencies,omitempty"`
 	Requirements      protocol.ExecutionRequirements `json:"requirements"`
+	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
 }
@@ -50,6 +51,7 @@ type DelegateTaskInput struct {
 	MaxAttempts       int                            `json:"maxAttempts,omitempty"`
 	Dependencies      []SubmittedDependency          `json:"dependencies,omitempty"`
 	Requirements      protocol.ExecutionRequirements `json:"requirements"`
+	ApprovalPolicy    string                         `json:"approvalPolicy,omitempty"`
 	PlacementOverride *protocol.PlacementOverride    `json:"placementOverride,omitempty"`
 	InstanceID        string                         `json:"instanceId,omitempty"`
 }
@@ -349,6 +351,16 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			if executionMode == protocol.TaskExecutionModeClaimable && (placementInstanceID != "" || taskSpecification.PlacementOverride != nil) {
 				return invalidRequest(fmt.Sprintf("task[%d] claimable tasks cannot specify instanceId or placementOverride", index))
 			}
+			taskApprovalPolicy, approvalPolicyErr := resolveRequestedApprovalPolicy(
+				taskSpecification.ApprovalPolicy,
+				taskSpecification.Requirements.ApprovalPolicy,
+			)
+			if approvalPolicyErr != nil {
+				return invalidRequest(fmt.Sprintf("task[%d] %v", index, approvalPolicyErr))
+			}
+			taskRequirements := taskSpecification.Requirements
+			taskRequirements.ApprovalPolicy = taskApprovalPolicy
+
 			if placementInstanceID != "" {
 				pinnedInstance, instanceExists := state.Instances[placementInstanceID]
 				if !instanceExists || pinnedInstance.ThreadID != threadID {
@@ -357,15 +369,43 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				if protocol.IsTerminalInstanceStatus(pinnedInstance.Status) || pinnedInstance.Status == "draining" {
 					return conflictError("instance_unavailable", fmt.Sprintf("pinned instance %s is %s", placementInstanceID, pinnedInstance.Status))
 				}
-			}
-
-			if taskSpecification.Requirements.ProjectProfileID != "" {
-				if _, profileExists := state.ProjectProfiles[taskSpecification.Requirements.ProjectProfileID]; !profileExists {
-					return invalidRequest(fmt.Sprintf("task[%d] references unknown projectProfileId %q", index, taskSpecification.Requirements.ProjectProfileID))
+				effectiveTaskPolicy := mergeProjectProfileRequirements(state, taskRequirements).ApprovalPolicy
+				if effectiveTaskPolicy != "" {
+					if pinnedInstance.Requirements.ApprovalPolicy != nil && *pinnedInstance.Requirements.ApprovalPolicy != "" &&
+						!protocol.ApprovalPolicyPermits(*pinnedInstance.Requirements.ApprovalPolicy, effectiveTaskPolicy) {
+						return invalidRequest(fmt.Sprintf(
+							"task[%d] requested approvalPolicy %q exceeds pinned instance %s approvalPolicy %q",
+							index,
+							effectiveTaskPolicy,
+							placementInstanceID,
+							*pinnedInstance.Requirements.ApprovalPolicy,
+						))
+					}
+					if allocation, hasAllocation := state.ActiveAllocationForInstance(placementInstanceID); hasAllocation {
+						if node, nodeExists := state.Nodes[allocation.NodeID]; nodeExists {
+							hostPolicy := nodeHarnessApprovalPolicy(node, allocation.HarnessID)
+							if !protocol.ApprovalPolicyPermits(hostPolicy, effectiveTaskPolicy) {
+								return invalidRequest(fmt.Sprintf(
+									"task[%d] requested approvalPolicy %q exceeds node %s harness %s ceiling %q",
+									index,
+									effectiveTaskPolicy,
+									allocation.NodeID,
+									allocation.HarnessID,
+									hostPolicy,
+								))
+							}
+						}
+					}
 				}
 			}
 
-			for toolID, constraintRaw := range taskSpecification.Requirements.Toolchains {
+			if taskRequirements.ProjectProfileID != "" {
+				if _, profileExists := state.ProjectProfiles[taskRequirements.ProjectProfileID]; !profileExists {
+					return invalidRequest(fmt.Sprintf("task[%d] references unknown projectProfileId %q", index, taskRequirements.ProjectProfileID))
+				}
+			}
+
+			for toolID, constraintRaw := range taskRequirements.Toolchains {
 				if !protocol.LabelOrAcceleratorPattern.MatchString(toolID) {
 					return invalidRequest(fmt.Sprintf("task[%d] toolchain id %q is invalid", index, toolID))
 				}
@@ -392,7 +432,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 				AttemptCount:        0,
 				MaxAttempts:         maxAttempts,
 				Dependencies:        dependencies,
-				Requirements:        taskSpecification.Requirements,
+				Requirements:        taskRequirements,
 				PlacementOverride:   taskSpecification.PlacementOverride,
 				PlacementInstanceID: placementInstanceID,
 				CreatedAt:           nowText,
@@ -486,6 +526,7 @@ func (service *Service) DelegateTask(caller CallerIdentity, input DelegateTaskIn
 			MaxAttempts:       input.MaxAttempts,
 			Dependencies:      input.Dependencies,
 			Requirements:      input.Requirements,
+			ApprovalPolicy:    input.ApprovalPolicy,
 			PlacementOverride: input.PlacementOverride,
 			InstanceID:        input.InstanceID,
 		}},

@@ -1,6 +1,12 @@
 package harness
 
-import "github.com/cafecito-games/Orchestra/internal/protocol"
+import (
+	"context"
+	"errors"
+
+	"github.com/cafecito-games/Orchestra/internal/acp"
+	"github.com/cafecito-games/Orchestra/internal/protocol"
+)
 
 type ApprovalPolicies map[string]string
 
@@ -13,7 +19,7 @@ var ApprovalPolicyHarnessIDs = []string{
 
 func (policies ApprovalPolicies) For(harnessID string) string {
 	switch policy := policies[harnessID]; policy {
-	case protocol.ApprovalPolicyAuto, protocol.ApprovalPolicyBypass:
+	case protocol.ApprovalPolicyAutoReadOnly, protocol.ApprovalPolicyAuto, protocol.ApprovalPolicyBypass:
 		return policy
 	default:
 		return protocol.ApprovalPolicyManual
@@ -22,6 +28,8 @@ func (policies ApprovalPolicies) For(harnessID string) string {
 
 func ApprovalPolicyEffect(policy string) string {
 	switch policy {
+	case protocol.ApprovalPolicyAutoReadOnly:
+		return "read-only ACP permission requests and verification commands in read-only workspaces are auto-approved, while mutating requests are sent to Orchestra"
 	case protocol.ApprovalPolicyAuto:
 		return "the harness decides permission requests itself, and only requests it still escalates are sent to Orchestra"
 	case protocol.ApprovalPolicyBypass:
@@ -32,7 +40,7 @@ func ApprovalPolicyEffect(policy string) string {
 }
 
 func reportedApprovalPolicy(policy string) string {
-	if policy != protocol.ApprovalPolicyAuto && policy != protocol.ApprovalPolicyBypass {
+	if policy != protocol.ApprovalPolicyAutoReadOnly && policy != protocol.ApprovalPolicyAuto && policy != protocol.ApprovalPolicyBypass {
 		return ""
 	}
 	return policy
@@ -43,4 +51,50 @@ func AdvertiseApprovalPolicies(profiles []protocol.HarnessProfile, policies Appr
 		profiles[index].ApprovalPolicy = reportedApprovalPolicy(policies.For(profiles[index].ID))
 	}
 	return profiles
+}
+
+func isReadOnlyPermissionKind(kind string) bool {
+	switch kind {
+	case "read", "search", "think", "fetch":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMutatingPermissionKind(kind string) bool {
+	switch kind {
+	case "edit", "delete", "move":
+		return true
+	default:
+		return false
+	}
+}
+
+func autoApproveReadOnlyPermission(kind string, readOnlyWorkspace bool) bool {
+	if isMutatingPermissionKind(kind) {
+		return false
+	}
+	if isReadOnlyPermissionKind(kind) {
+		return true
+	}
+	return readOnlyWorkspace && (kind == "execute" || kind == "other" || kind == "")
+}
+
+func autoReadOnlyPermissionHandler(readOnlyWorkspace bool, fallback PermissionHandler) PermissionHandler {
+	return func(requestContext context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
+		if autoApproveReadOnlyPermission(request.Kind, readOnlyWorkspace) {
+			for _, preferredKind := range []string{"allow-once", "allow-always"} {
+				for _, option := range request.Options {
+					if option.Kind == preferredKind {
+						return acp.PermissionDecision{OptionID: option.ID}, nil
+					}
+				}
+			}
+		}
+		if fallback != nil {
+			return fallback(requestContext, request)
+		}
+		return acp.PermissionDecision{}, errors.New("permission request requires approval")
+	}
 }

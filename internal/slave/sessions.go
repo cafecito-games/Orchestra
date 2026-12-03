@@ -233,11 +233,23 @@ func (session *runSession) execute(
 	if strings.TrimSpace(session.run.Model) == "" {
 		session.run.Model = session.resident.allocation.Model
 	}
+	if session.run.ApprovalPolicy == "" &&
+		session.resident.instance.Requirements.ApprovalPolicy != nil &&
+		*session.resident.instance.Requirements.ApprovalPolicy != "" {
+		session.run.ApprovalPolicy = *session.resident.instance.Requirements.ApprovalPolicy
+	}
+	if dispatchedLease != nil && dispatchedLease.ReadOnly {
+		session.run.ReadOnlyWorkspace = true
+	}
 	if err := session.client.runner.AdmitModel(session.run.HarnessID, session.run.Model); err != nil {
 		terminalMessage = session.buildTerminalFailure(err)
 		return
 	}
 	if err := session.client.runner.Admit(session.run.HarnessID, session.run.Transport, fallbackTransport); err != nil {
+		terminalMessage = session.buildTerminalFailure(err)
+		return
+	}
+	if err := session.client.runner.AdmitApprovalPolicy(session.run.HarnessID, session.run.ApprovalPolicy); err != nil {
 		terminalMessage = session.buildTerminalFailure(err)
 		return
 	}

@@ -247,7 +247,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet.Var(&acpFallbackFlag, "acp-native-fallback", "Harness ID allowed to fall back from acp-v1 to native-cli (repeatable)")
 	flagSet.BoolVar(&configuration.RequireACP, "require-acp", defaultRequireACP, "Require verified acp-v1 readiness and disable native-cli advertisement")
 	flagSet.BoolVar(&configuration.DisableSelfUpdate, "disable-self-update", defaultDisableSelfUpdate, "Disable master-triggered remote self-updates")
-	flagSet.Var(&approvalPolicyFlag, "approval-policy", "Harness approval policy manual|auto|bypass or harness=policy (repeatable)")
+	flagSet.Var(&approvalPolicyFlag, "approval-policy", "Harness approval policy manual|auto-read-only|auto|bypass or harness=policy (repeatable)")
 
 	if err := flagSet.Parse(arguments); err != nil {
 		return Configuration{}, err
@@ -806,7 +806,7 @@ func parseApprovalPolicies(entries []string) (harness.ApprovalPolicies, error) {
 			continue
 		}
 		if !slices.Contains(protocol.ApprovalPolicies, entry) {
-			return nil, fmt.Errorf("invalid approval policy %q (expected manual, auto, bypass, or <harness>=<policy>)", entry)
+			return nil, fmt.Errorf("invalid approval policy %q (expected manual, auto-read-only, auto, bypass, or <harness>=<policy>)", entry)
 		}
 		for _, harnessID := range harness.ApprovalPolicyHarnessIDs {
 			if _, exists := policies[harnessID]; !exists {

@@ -16,9 +16,10 @@ import (
 )
 
 type MCPToolDefinition struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	InputSchema  map[string]any `json:"inputSchema"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
 }
 
 func OrchestratorToolDefinitions() []MCPToolDefinition {
@@ -111,10 +112,24 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "get_thread_context",
-			Description: "Retrieve full thread snapshot including task DAG, resident instances, runs, pending approvals, artifacts, and recent messages.",
+			Description: "Retrieve full thread snapshot including task DAG, resident instances, runs, pending approvals (returned in pendingApprovals and mirrored in approvals for consistency with list_approvals), artifacts, and recent messages.",
 			InputSchema: objectSchema(map[string]any{
 				"threadId": map[string]any{"type": "string"},
 			}, []string{"threadId"}),
+			OutputSchema: objectSchema(map[string]any{
+				"thread":           map[string]any{"type": "object"},
+				"attachment":       map[string]any{"type": "object"},
+				"tasks":            map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"instances":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"runs":             map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"pendingApprovals": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Pending approval requests for this thread."},
+				"approvals":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Alias of pendingApprovals containing the thread's pending approval requests for consistency with list_approvals."},
+				"artifacts":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"recentMessages":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+				"room":             map[string]any{"type": "object"},
+				"stall":            map[string]any{"type": "object"},
+				"eventStream":      map[string]any{"type": "object"},
+			}, []string{"thread", "tasks", "instances", "runs", "pendingApprovals", "artifacts", "recentMessages", "room", "eventStream"}),
 		},
 		{
 			Name:        "get_thread_events",
@@ -172,14 +187,25 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "submit_tasks",
-			Description: "Atomically and idempotently submit a task or DAG of tasks into a thread (executionMode: \"dispatched\" for slave scheduling or \"claimable\" for pull-based leased claiming; defaults to \"claimable\" in relay mode).",
+			Description: "Atomically and idempotently submit a task or DAG of tasks into a thread (executionMode: \"dispatched\" for slave scheduling or \"claimable\" for pull-based leased claiming; defaults to \"claimable\" in relay mode). Each task may specify approvalPolicy (manual|auto-read-only|auto|bypass) at top level or inside requirements, bounded by the target worker's configured policy ceiling.",
 			InputSchema: objectSchema(map[string]any{
 				"threadId":       map[string]any{"type": "string"},
 				"idempotencyKey": map[string]any{"type": "string"},
 				"tasks": map[string]any{
 					"type":     "array",
 					"minItems": 1,
-					"items":    map[string]any{"type": "object"},
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"approvalPolicy": map[string]any{"type": "string", "enum": protocol.ApprovalPolicies},
+							"requirements": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"approvalPolicy": map[string]any{"type": "string", "enum": protocol.ApprovalPolicies},
+								},
+							},
+						},
+					},
 				},
 			}, []string{"threadId", "idempotencyKey", "tasks"}),
 		},
@@ -300,7 +326,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "spawn_instance",
-			Description: "Provision one or more resident agent instances on capability-matched slave nodes, with optional mail handle, public room brief, sharded count, warm fork context, and roomChannels subscriptions.",
+			Description: "Provision one or more resident agent instances on capability-matched slave nodes, with optional mail handle, public room brief, sharded count, warm fork context, roomChannels subscriptions, and approvalPolicy (manual|auto-read-only|auto|bypass, bounded by the worker's configured ceiling).",
 			InputSchema: objectSchema(map[string]any{
 				"threadId":           map[string]any{"type": "string"},
 				"idempotencyKey":     map[string]any{"type": "string"},
@@ -312,7 +338,13 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				"roomChannels":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"purpose":            map[string]any{"type": "object"},
 				"delegation":         map[string]any{"type": "object"},
-				"requirements":       map[string]any{"type": "object"},
+				"approvalPolicy":     map[string]any{"type": "string", "enum": protocol.ApprovalPolicies},
+				"requirements": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"approvalPolicy": map[string]any{"type": "string", "enum": protocol.ApprovalPolicies},
+					},
+				},
 				"idleTimeoutSeconds": map[string]any{"type": "integer"},
 				"initialTask":        map[string]any{"type": "object"},
 				"coordinator":        map[string]any{"type": "boolean"},
@@ -354,11 +386,14 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "list_approvals",
-			Description: "List permission approval requests across worker runs.",
+			Description: "List permission approval requests across worker runs (returns {approvals: [...]}).",
 			InputSchema: objectSchema(map[string]any{
 				"threadId": map[string]any{"type": "string"},
 				"status":   map[string]any{"type": "string", "enum": protocol.ApprovalStatuses},
 			}, nil),
+			OutputSchema: objectSchema(map[string]any{
+				"approvals": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			}, []string{"approvals"}),
 		},
 		{
 			Name:        "resolve_approval",
@@ -564,9 +599,10 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	})
 	for _, definition := range service.toolDefinitions() {
 		protocolServer.AddTool(&mcp.Tool{
-			Name:        definition.Name,
-			Description: definition.Description,
-			InputSchema: definition.InputSchema,
+			Name:         definition.Name,
+			Description:  definition.Description,
+			InputSchema:  definition.InputSchema,
+			OutputSchema: definition.OutputSchema,
 		}, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			caller := callerFromMCPRequest(operationContext, request)
 			resultBytes, err := service.ExecuteOrchestratorTool(

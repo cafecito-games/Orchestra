@@ -60,6 +60,7 @@ type ThreadContextResponse struct {
 	Instances        []protocol.AgentInstance    `json:"instances"`
 	Runs             []protocol.Run              `json:"runs"`
 	PendingApprovals []protocol.ApprovalRequest  `json:"pendingApprovals"`
+	Approvals        []protocol.ApprovalRequest  `json:"approvals"`
 	Artifacts        []protocol.Artifact         `json:"artifacts"`
 	RecentMessages   []protocol.TaskMessage      `json:"recentMessages"`
 	Room             protocol.ThreadRoomHead     `json:"room"`
@@ -599,6 +600,7 @@ func (service *Service) GetThreadContext(threadID string) (ThreadContextResponse
 	if response.PendingApprovals == nil {
 		response.PendingApprovals = []protocol.ApprovalRequest{}
 	}
+	response.Approvals = slices.Clone(response.PendingApprovals)
 	if response.Artifacts == nil {
 		response.Artifacts = []protocol.Artifact{}
 	}

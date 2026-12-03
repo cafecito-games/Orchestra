@@ -205,6 +205,7 @@ type ExecutionRequirements struct {
 	HarnessIDs             []string               `json:"harnessIds,omitempty"`
 	Models                 []string               `json:"models,omitempty"`
 	Transports             []string               `json:"transports,omitempty"`
+	ApprovalPolicy         string                 `json:"approvalPolicy,omitempty"`
 	OperatingSystems       []string               `json:"operatingSystems,omitempty"`
 	Architectures          []string               `json:"architectures,omitempty"`
 	Labels                 []string               `json:"labels,omitempty"`
@@ -390,6 +391,7 @@ type InstanceExecutionRequirements struct {
 	HarnessIDs             *[]string                      `json:"harnessIds,omitempty"`
 	Models                 *[]string                      `json:"models,omitempty"`
 	Transports             *[]string                      `json:"transports,omitempty"`
+	ApprovalPolicy         *string                        `json:"approvalPolicy,omitempty"`
 	OperatingSystems       *[]string                      `json:"operatingSystems,omitempty"`
 	Architectures          *[]string                      `json:"architectures,omitempty"`
 	Labels                 *[]string                      `json:"labels,omitempty"`
@@ -515,6 +517,8 @@ type Run struct {
 	Transport          string                 `json:"transport"`
 	FallbackTransport  *string                `json:"fallbackTransport,omitempty"`
 	TransportSelection *RunTransportSelection `json:"transportSelection,omitempty"`
+	ApprovalPolicy     string                 `json:"approvalPolicy,omitempty"`
+	ReadOnlyWorkspace  bool                   `json:"readOnlyWorkspace,omitempty"`
 	SessionBindingID   *string                `json:"sessionBindingId,omitempty"`
 	WorkspaceLeaseID   *string                `json:"workspaceLeaseId,omitempty"`
 	ProviderSessionID  *string                `json:"providerSessionId,omitempty"`

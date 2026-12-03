@@ -246,3 +246,93 @@ done
 	assert.Equal(t, "2.5.0", provenance.Version)
 	assert.Equal(t, protocol.ACPAdapterSourceExternal, provenance.Source)
 }
+
+func TestACPDriver_CodexAutoReadOnlyWorkspaceApprovesVerificationAndEscalatesEdits(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("POSIX shell fixture")
+	}
+	temporaryDirectory := t.TempDir()
+	adapterBinary := filepath.Join(temporaryDirectory, "fake-codex-acp")
+	modeRecordPath := filepath.Join(temporaryDirectory, "recorded-mode.txt")
+
+	adapterScript := `#!/bin/sh
+echo "env:$INITIAL_AGENT_MODE" > "` + modeRecordPath + `"
+while IFS= read -r line; do
+  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}},"agentInfo":{"name":"codex-acp","version":"2.5.0"}}}\n' "$req_id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-ro","configOptions":[{"id":"mode","type":"select","currentValue":"agent","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$req_id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      echo "cfg:$line" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$req_id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute"},"options":[{"optionId":"opt-allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-once","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permResp1
+      echo "resp1:$permResp1" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
+      IFS= read -r permResp2
+      echo "resp2:$permResp2" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"verified clean"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+      ;;
+  esac
+done
+`
+	require.NoError(t, os.WriteFile(adapterBinary, []byte(adapterScript), 0o755))
+
+	acpDriver := NewACPDriver(ACPDriverOptions{
+		Adapters: map[string]ACPAdapter{
+			protocol.HarnessCodexCLI: {
+				Binary: adapterBinary,
+				ID:     "codex-acp",
+				Source: protocol.ACPAdapterSourceExternal,
+			},
+		},
+		Providers:     DefaultACPProviders(),
+		ClientVersion: "0.3.0",
+	})
+	runner := NewRunner([]protocol.HarnessProfile{{
+		ID:         protocol.HarnessCodexCLI,
+		Available:  true,
+		Transports: []string{protocol.TransportACP},
+	}}).WithACP(acpDriver).WithApprovalPolicies(ApprovalPolicies{
+		protocol.HarnessCodexCLI: protocol.ApprovalPolicyAuto,
+	})
+
+	var escalatedTitles []string
+	var startedSelection protocol.RunTransportSelection
+	result, err := runner.Execute(t.Context(), Invocation{
+		Run: protocol.Run{
+			ID:                "run-codex-ro",
+			HarnessID:         protocol.HarnessCodexCLI,
+			Transport:         protocol.TransportACP,
+			ApprovalPolicy:    protocol.ApprovalPolicyAutoReadOnly,
+			ReadOnlyWorkspace: true,
+			Prompt:            "Run go test",
+		},
+		Workspace: temporaryDirectory,
+		Started: func(selection protocol.RunTransportSelection) {
+			startedSelection = selection
+		},
+		Permission: func(_ context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
+			escalatedTitles = append(escalatedTitles, request.Title)
+			return acp.PermissionDecision{OptionID: "opt-reject-edit"}, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "verified clean", result)
+	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, startedSelection.ApprovalPolicy)
+	assert.Equal(t, []string{"write main.go"}, escalatedTitles)
+
+	recordedBytes, readErr := os.ReadFile(modeRecordPath)
+	require.NoError(t, readErr)
+	recordedText := string(recordedBytes)
+	assert.Contains(t, recordedText, "env:read-only")
+	assert.Contains(t, recordedText, `"optionId":"opt-allow-once"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-edit"`)
+}

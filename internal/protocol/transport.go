@@ -38,9 +38,10 @@ const (
 )
 
 const (
-	ApprovalPolicyManual = "manual"
-	ApprovalPolicyAuto   = "auto"
-	ApprovalPolicyBypass = "bypass"
+	ApprovalPolicyManual       = "manual"
+	ApprovalPolicyAutoReadOnly = "auto-read-only"
+	ApprovalPolicyAuto         = "auto"
+	ApprovalPolicyBypass       = "bypass"
 )
 
 const (
@@ -53,12 +54,66 @@ var (
 	HarnessIDs               = []string{HarnessClaudeCLI, HarnessCodexCLI, HarnessOpenCodeCLI, HarnessAntigravityCLI}
 	TransportFallbackReasons = []string{FallbackACPAdapterUnavailable, FallbackACPProtocolIncompatible, FallbackACPCapabilityMissing, FallbackACPMCPUnavailable}
 	ACPAdapterSources        = []string{ACPAdapterSourceSetupLedger, ACPAdapterSourceAdministrator, ACPAdapterSourceBuiltIn, ACPAdapterSourceExternal}
-	ApprovalPolicies         = []string{ApprovalPolicyManual, ApprovalPolicyAuto, ApprovalPolicyBypass}
+	ApprovalPolicies         = []string{ApprovalPolicyManual, ApprovalPolicyAutoReadOnly, ApprovalPolicyAuto, ApprovalPolicyBypass}
 	NodeKinds                = []string{"local", "home-server", "cloud"}
 	NodeStatuses             = []string{"online", "offline", "busy", "updating"}
 	NodeUpdateStatuses       = []string{"queued", "downloading", "draining", "restarting", "succeeded", "up-to-date", "skipped", "failed"}
 	AuthModes                = []string{"local-subscription", "local-account", "api", "none"}
 )
+
+// NormalizeApprovalPolicy returns the canonical policy name, defaulting empty values to manual.
+func NormalizeApprovalPolicy(policy string) string {
+	if policy == "" {
+		return ApprovalPolicyManual
+	}
+	return policy
+}
+
+// ApprovalPolicyRank returns the permissiveness rank of an approval policy, or -1 if unknown.
+func ApprovalPolicyRank(policy string) int {
+	switch NormalizeApprovalPolicy(policy) {
+	case ApprovalPolicyManual:
+		return 0
+	case ApprovalPolicyAutoReadOnly:
+		return 1
+	case ApprovalPolicyAuto:
+		return 2
+	case ApprovalPolicyBypass:
+		return 3
+	default:
+		return -1
+	}
+}
+
+// ApprovalPolicyPermits reports whether a worker host configured with hostPolicy
+// permits a run or instance requesting requestedPolicy.
+func ApprovalPolicyPermits(hostPolicy, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return ApprovalPolicyRank(hostPolicy) >= 0
+	}
+	hostRank := ApprovalPolicyRank(hostPolicy)
+	requestedRank := ApprovalPolicyRank(requestedPolicy)
+	return hostRank >= 0 && requestedRank >= 0 && requestedRank <= hostRank
+}
+
+// EffectiveApprovalPolicy resolves the approval policy for a run given the worker host ceiling
+// and an optional per-instance or per-task requested policy.
+func EffectiveApprovalPolicy(hostPolicy, requestedPolicy string) (string, error) {
+	normalizedHost := NormalizeApprovalPolicy(hostPolicy)
+	if ApprovalPolicyRank(normalizedHost) < 0 {
+		return "", fmt.Errorf("unknown host approvalPolicy %q", hostPolicy)
+	}
+	if requestedPolicy == "" {
+		return normalizedHost, nil
+	}
+	if ApprovalPolicyRank(requestedPolicy) < 0 {
+		return "", fmt.Errorf("unknown approvalPolicy %q", requestedPolicy)
+	}
+	if !ApprovalPolicyPermits(normalizedHost, requestedPolicy) {
+		return "", fmt.Errorf("requested approvalPolicy %q exceeds worker ceiling %q", requestedPolicy, normalizedHost)
+	}
+	return requestedPolicy, nil
+}
 
 type AcpPromptCapabilities struct {
 	Image           bool `json:"image"`

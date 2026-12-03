@@ -149,7 +149,6 @@ func (client *Client) handleInstanceProvision(instance *protocol.AgentInstance, 
 }
 
 func (client *Client) validateProvision(instance protocol.AgentInstance, allocation protocol.InstanceAllocation) error {
-	_ = instance
 	if allocation.NodeID != client.node.ID {
 		return fmt.Errorf("allocation targets node %s rather than %s", allocation.NodeID, client.node.ID)
 	}
@@ -164,6 +163,13 @@ func (client *Client) validateProvision(instance protocol.AgentInstance, allocat
 			return err
 		}
 		if err := client.runner.Admit(allocation.HarnessID, allocation.Transport, ""); err != nil {
+			return err
+		}
+		requestedApprovalPolicy := ""
+		if instance.Requirements.ApprovalPolicy != nil {
+			requestedApprovalPolicy = *instance.Requirements.ApprovalPolicy
+		}
+		if err := client.runner.AdmitApprovalPolicy(allocation.HarnessID, requestedApprovalPolicy); err != nil {
 			return err
 		}
 	}

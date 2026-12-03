@@ -170,6 +170,15 @@ func (runner *Runner) ApprovalPolicy(harnessID string) string {
 	return runner.approvalPolicies.For(harnessID)
 }
 
+func (runner *Runner) ResolveApprovalPolicy(harnessID, requestedPolicy string) (string, error) {
+	return protocol.EffectiveApprovalPolicy(runner.approvalPolicies.For(harnessID), requestedPolicy)
+}
+
+func (runner *Runner) AdmitApprovalPolicy(harnessID, requestedPolicy string) error {
+	_, err := runner.ResolveApprovalPolicy(harnessID, requestedPolicy)
+	return err
+}
+
 func (runner *Runner) Admit(harnessID, transport, fallbackTransport string) error {
 	switch transport {
 	case "":
@@ -236,7 +245,11 @@ func (runner *Runner) Execute(operationContext context.Context, invocation Invoc
 	if invocation.Output == nil {
 		invocation.Output = func(string) {}
 	}
-	invocation.approvalPolicy = runner.approvalPolicies.For(invocation.Run.HarnessID)
+	effectiveApprovalPolicy, err := runner.ResolveApprovalPolicy(invocation.Run.HarnessID, invocation.Run.ApprovalPolicy)
+	if err != nil {
+		return "", err
+	}
+	invocation.approvalPolicy = effectiveApprovalPolicy
 	switch invocation.Run.Transport {
 	case "", TransportNative:
 		if err := runner.nativeTransportAdmitted(invocation.Run.HarnessID); err != nil {
@@ -292,7 +305,11 @@ func (runner *Runner) fallBack(operationContext context.Context, invocation Invo
 }
 
 func (runner *Runner) beginning(invocation Invocation, selection protocol.RunTransportSelection, started *atomic.Bool) Invocation {
-	selection.ApprovalPolicy = reportedApprovalPolicy(invocation.approvalPolicy)
+	if invocation.Run.ApprovalPolicy != "" {
+		selection.ApprovalPolicy = invocation.approvalPolicy
+	} else {
+		selection.ApprovalPolicy = reportedApprovalPolicy(invocation.approvalPolicy)
+	}
 	if selection.SelectedTransport == TransportNative {
 		if profile, available := runner.profile(invocation.Run.HarnessID); available {
 			selection.HarnessVersion = protocol.ExtractNormalizedVersion(profile.Description)

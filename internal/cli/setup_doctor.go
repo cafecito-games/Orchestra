@@ -611,7 +611,7 @@ func runDoctor(
 	instanceCapacity := flagSet.Int("instance-capacity", defaultInstanceCapacity, "Resident instance capacity")
 	asJSON := flagSet.Bool("json", false, "Format readiness report as JSON")
 	var approvalPolicyValues repeatedStringValues
-	flagSet.Var(&approvalPolicyValues, "approval-policy", "Harness approval policy manual|auto|bypass or harness=policy (repeatable)")
+	flagSet.Var(&approvalPolicyValues, "approval-policy", "Harness approval policy manual|auto-read-only|auto|bypass or harness=policy (repeatable)")
 
 	if err := flagSet.Parse(arguments); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -804,12 +804,12 @@ func parseDoctorApprovalPolicies(entries []string) (harness.ApprovalPolicies, er
 				harnessID = strings.TrimSpace(harnessID)
 				policy = strings.TrimSpace(policy)
 				if !found || !slices.Contains(harness.ApprovalPolicyHarnessIDs, harnessID) || !slices.Contains(protocol.ApprovalPolicies, policy) {
-					return nil, errors.New("approval-policy must be manual|auto|bypass or harness=manual|auto|bypass")
+					return nil, errors.New("approval-policy must be manual|auto-read-only|auto|bypass or harness=manual|auto-read-only|auto|bypass")
 				}
 				policies[harnessID] = policy
 			} else {
 				if !slices.Contains(protocol.ApprovalPolicies, trimmedEntry) {
-					return nil, errors.New("approval-policy must be manual|auto|bypass or harness=manual|auto|bypass")
+					return nil, errors.New("approval-policy must be manual|auto-read-only|auto|bypass or harness=manual|auto-read-only|auto|bypass")
 				}
 				for _, harnessID := range harness.ApprovalPolicyHarnessIDs {
 					policies[harnessID] = trimmedEntry

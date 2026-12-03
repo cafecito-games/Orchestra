@@ -484,7 +484,7 @@ func (service *Service) handleHarnessEvent(nodeID string, message protocol.Slave
 		switch event.Type {
 		case "permission.requested":
 			node := state.Nodes[nodeID]
-			if nodeHasBypassPolicy(node, runRecord.HarnessID) {
+			if runHasBypassPolicy(node, runRecord) {
 				return nil
 			}
 			if _, alreadyExists := state.Approvals[event.ApprovalID]; !alreadyExists {
@@ -599,13 +599,18 @@ func (service *Service) handleHarnessEvent(nodeID string, message protocol.Slave
 	})
 }
 
-func nodeHasBypassPolicy(node protocol.ComputeNode, harnessID string) bool {
-	for _, profile := range node.Harnesses {
-		if profile.ID == harnessID && profile.ApprovalPolicy == protocol.ApprovalPolicyBypass {
-			return true
-		}
+func effectiveRunApprovalPolicy(node protocol.ComputeNode, run protocol.Run) string {
+	if run.TransportSelection != nil && run.TransportSelection.ApprovalPolicy != "" {
+		return run.TransportSelection.ApprovalPolicy
 	}
-	return false
+	if run.ApprovalPolicy != "" {
+		return run.ApprovalPolicy
+	}
+	return nodeHarnessApprovalPolicy(node, run.HarnessID)
+}
+
+func runHasBypassPolicy(node protocol.ComputeNode, run protocol.Run) bool {
+	return effectiveRunApprovalPolicy(node, run) == protocol.ApprovalPolicyBypass
 }
 
 func (service *Service) redactHarnessEvent(event protocol.HarnessEvent) protocol.HarnessEvent {
