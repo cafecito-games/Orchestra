@@ -172,7 +172,7 @@ func (service *Service) handleRunCompleted(nodeID string, message protocol.Slave
 				task.FinishedAt = nowText
 				task.UpdatedAt = nowText
 				state.Tasks[task.ID] = task
-				cancelSupersededQueuedRoomWakeTasksInState(state, task.ThreadID, runRecord.InstanceID, nowText)
+				cancelSupersededQueuedRoomWakeTasksInState(state, task.ThreadID, runRecord.InstanceID, runRecord.ID, nowText)
 				if needsUnreadRoomFollowUp {
 					if instance, hasInstance := state.Instances[runRecord.InstanceID]; hasInstance {
 						service.enqueueUnreadRoomFollowUpWakeTaskInState(state, instance, task, runRecord, nowText)
@@ -188,7 +188,7 @@ func (service *Service) handleRunCompleted(nodeID string, message protocol.Slave
 				}
 			}
 		} else {
-			cancelSupersededQueuedRoomWakeTasksInState(state, runRecord.ThreadID, runRecord.InstanceID, nowText)
+			cancelSupersededQueuedRoomWakeTasksInState(state, runRecord.ThreadID, runRecord.InstanceID, runRecord.ID, nowText)
 		}
 
 		runSnapshot := runRecord
@@ -1202,6 +1202,11 @@ func (service *Service) handleWorkspaceLeaseUpdate(nodeID string, message protoc
 
 		if update.Status == "active" || update.Status == "cleaned" || update.Status == "retained" || update.Status == "failed" {
 			confirmStatus = update.Status
+		}
+		if protocol.IsTerminalWorkspaceLeaseStatus(update.Status) {
+			mutation.OnCommit(func() {
+				service.TriggerSchedule()
+			})
 		}
 		return nil
 	})

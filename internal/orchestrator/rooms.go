@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -652,13 +653,15 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			matchedInstanceIDs := resolveMentionedThreadInstancesInState(state, threadID, callerInstanceID, parsedMentions)
 			for _, instanceID := range matchedInstanceIDs {
 				instance := state.Instances[instanceID]
-				runningTaskID, queuedWakeTaskID := findInstanceActiveTasksInThread(state, threadID, instanceID)
+				runningTaskID, _ := findInstanceActiveTasksInThread(state, threadID, instanceID)
 				explicitlyNudged := runningTaskID != "" && (input.Nudge || slices.Contains(validatedNudgeTaskIDs, runningTaskID))
-				switch {
-				case explicitlyNudged:
+				if explicitlyNudged {
 					continue
+				}
+				queuedWakeTaskID, replaceSourceLease := findQueuedRoomWakeTaskForMessageInState(state, caller, threadID, instance, message)
+				switch {
 				case queuedWakeTaskID != "":
-					appendMessageToQueuedRoomWakeTaskInState(state, caller, queuedWakeTaskID, instance, message, nowText)
+					appendMessageToQueuedRoomWakeTaskInState(state, caller, queuedWakeTaskID, instance, message, replaceSourceLease, nowText)
 					wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
 					wakeTaskIDs = append(wakeTaskIDs, queuedWakeTaskID)
 					shouldTriggerSchedule = true
@@ -1432,12 +1435,65 @@ func (service *Service) createRoomWakeTaskInState(
 	return taskID
 }
 
+func findQueuedRoomWakeTaskForMessageInState(
+	state *store.State,
+	caller CallerIdentity,
+	threadID string,
+	instance protocol.AgentInstance,
+	message protocol.RoomMessage,
+) (string, bool) {
+	var queuedTasks []protocol.Task
+	for _, task := range state.Tasks {
+		if task.ThreadID == threadID &&
+			task.Status == "ready" &&
+			task.PlacementInstanceID == instance.ID &&
+			task.Origin.Kind == "room-wake" &&
+			task.AttemptCount == 0 {
+			queuedTasks = append(queuedTasks, task)
+		}
+	}
+	if len(queuedTasks) == 0 {
+		return "", false
+	}
+	slices.SortFunc(queuedTasks, func(left, right protocol.Task) int {
+		if compared := cmp.Compare(left.CreatedAt, right.CreatedAt); compared != 0 {
+			return compared
+		}
+		return cmp.Compare(left.ID, right.ID)
+	})
+
+	incomingSourceLeaseID := ""
+	if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, message.SourceLeaseID); ok {
+		incomingSourceLeaseID = strings.TrimSpace(resolvedWorkspace.SourceLeaseID)
+	}
+
+	if message.SupersedesSequence != nil && *message.SupersedesSequence > 0 {
+		for _, task := range queuedTasks {
+			if slices.Contains(roomWakeEmbeddedSequences(task), *message.SupersedesSequence) {
+				return task.ID, incomingSourceLeaseID != ""
+			}
+		}
+	}
+
+	for _, task := range queuedTasks {
+		existingSourceLeaseID := ""
+		if task.Requirements.Workspace != nil {
+			existingSourceLeaseID = strings.TrimSpace(task.Requirements.Workspace.SourceLeaseID)
+		}
+		if incomingSourceLeaseID == "" || existingSourceLeaseID == "" || existingSourceLeaseID == incomingSourceLeaseID {
+			return task.ID, false
+		}
+	}
+	return "", false
+}
+
 func appendMessageToQueuedRoomWakeTaskInState(
 	state *store.State,
 	caller CallerIdentity,
 	taskID string,
 	instance protocol.AgentInstance,
 	message protocol.RoomMessage,
+	replaceSourceLease bool,
 	nowText string,
 ) {
 	task, exists := state.Tasks[taskID]
@@ -1446,16 +1502,36 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	}
 	channel := protocol.EffectiveRoomChannel(message.Channel)
 	authorLabel := formatRoomAuthorLabel(message.Author)
+	maxSequence := message.Sequence
+	if previousSequence, ok := parseRoomWakeSubmissionSequence(task.Origin.SubmissionID); ok && previousSequence > maxSequence {
+		maxSequence = previousSequence
+	}
 	task.Title = protocol.TruncateUTF8Head(
-		fmt.Sprintf("Room messages through #%d (latest %s/%s from %s)", message.Sequence, channel, message.Kind, authorLabel),
+		fmt.Sprintf("Room messages through #%d (latest %s/%s from %s)", maxSequence, channel, message.Kind, authorLabel),
 		240,
 	)
-	if previousSequence, ok := parseRoomWakeSubmissionSequence(task.Origin.SubmissionID); !ok || message.Sequence > previousSequence {
-		task.Origin.SubmissionID = fmt.Sprintf("room-seq-%d", message.Sequence)
-	}
+	task.Origin.SubmissionID = fmt.Sprintf("room-seq-%d", maxSequence)
+
 	combined := task.Instructions + "\n" + formatRoomWakeMessageBlock(message)
+	if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) {
+		channelHintMarker := fmt.Sprintf("`channel: %q`", channel)
+		if !strings.Contains(combined, channelHintMarker) {
+			combined += fmt.Sprintf(
+				"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
+				task.LastReadRoomSequence,
+				channel,
+				message.Sequence,
+				channel,
+			)
+		}
+	}
 	task.Instructions = protocol.TruncateUTF8Head(combined, protocol.PromptMaximumBytes)
-	if task.RetainedLeaseID == "" && (task.Requirements.Workspace == nil || task.Requirements.Workspace.SourceLeaseID == "") {
+
+	if replaceSourceLease && task.RetainedLeaseID == "" {
+		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, message.SourceLeaseID); ok {
+			task.Requirements.Workspace = resolvedWorkspace
+		}
+	} else if task.RetainedLeaseID == "" && (task.Requirements.Workspace == nil || task.Requirements.Workspace.SourceLeaseID == "") {
 		resolvedRequirements, resolvedRetainedLeaseID := resolveRoomWakeWorkspaceInState(state, caller, instance, message.SourceLeaseID)
 		if resolvedRetainedLeaseID != "" {
 			task.Requirements = resolvedRequirements
@@ -1466,6 +1542,37 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	}
 	task.UpdatedAt = nowText
 	state.Tasks[taskID] = task
+}
+
+func roomWakeEmbeddedSequences(task protocol.Task) []int64 {
+	var sequences []int64
+	const headerPrefix = "--- Room #"
+	const headerSuffix = " ---"
+	for line := range strings.SplitSeq(task.Instructions, "\n") {
+		trimmed := strings.TrimSpace(line)
+		remainder, hasPrefix := strings.CutPrefix(trimmed, headerPrefix)
+		if !hasPrefix {
+			continue
+		}
+		sequenceText, hasSuffix := strings.CutSuffix(remainder, headerSuffix)
+		if !hasSuffix || sequenceText == "" {
+			continue
+		}
+		parsedSequence, err := strconv.ParseInt(sequenceText, 10, 64)
+		if err != nil || parsedSequence <= 0 {
+			continue
+		}
+		if !slices.Contains(sequences, parsedSequence) {
+			sequences = append(sequences, parsedSequence)
+		}
+	}
+	if len(sequences) == 0 {
+		if submissionSequence, ok := parseRoomWakeSubmissionSequence(task.Origin.SubmissionID); ok {
+			sequences = append(sequences, submissionSequence)
+		}
+	}
+	slices.Sort(sequences)
+	return sequences
 }
 
 func parseRoomWakeSubmissionSequence(submissionID string) (int64, bool) {
@@ -1549,10 +1656,14 @@ func (service *Service) enqueueUnreadRoomFollowUpWakeTaskInState(
 	_, queuedWakeTaskID := findInstanceActiveTasksInThread(state, completedTask.ThreadID, instance.ID)
 	if queuedWakeTaskID != "" {
 		queuedTask := state.Tasks[queuedWakeTaskID]
-		existingSequence, _ := parseRoomWakeSubmissionSequence(queuedTask.Origin.SubmissionID)
+		embeddedSequences := map[int64]bool{}
+		for _, sequence := range roomWakeEmbeddedSequences(queuedTask) {
+			embeddedSequences[sequence] = true
+		}
 		for _, unreadMessage := range unreadMessages {
-			if unreadMessage.Sequence > existingSequence {
-				appendMessageToQueuedRoomWakeTaskInState(state, CallerIdentity{}, queuedWakeTaskID, instance, unreadMessage, nowText)
+			if !embeddedSequences[unreadMessage.Sequence] {
+				appendMessageToQueuedRoomWakeTaskInState(state, CallerIdentity{}, queuedWakeTaskID, instance, unreadMessage, false, nowText)
+				embeddedSequences[unreadMessage.Sequence] = true
 			}
 		}
 		queuedTask = state.Tasks[queuedWakeTaskID]
@@ -1673,10 +1784,19 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 	state *store.State,
 	threadID string,
 	instanceID string,
+	completedRunID string,
 	nowText string,
 ) {
-	instance, exists := state.Instances[instanceID]
-	if !exists || instance.ThreadID != threadID {
+	if completedRunID == "" {
+		return
+	}
+	repliedSequences := map[int64]bool{}
+	for _, entry := range state.RoomMessages[threadID] {
+		if entry.Author.RunID == completedRunID && entry.ReplyToSequence != nil && *entry.ReplyToSequence > 0 {
+			repliedSequences[*entry.ReplyToSequence] = true
+		}
+	}
+	if len(repliedSequences) == 0 {
 		return
 	}
 	for taskID, task := range state.Tasks {
@@ -1687,13 +1807,20 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 			task.AttemptCount != 0 {
 			continue
 		}
-		wakeSequence, ok := parseRoomWakeSubmissionSequence(task.Origin.SubmissionID)
-		if !ok {
+		embeddedSequences := roomWakeEmbeddedSequences(task)
+		if len(embeddedSequences) == 0 {
 			continue
 		}
-		if instance.LastReadRoomSequence >= wakeSequence && instance.LastPostRoomSequence >= wakeSequence {
+		allReplied := true
+		for _, sequence := range embeddedSequences {
+			if !repliedSequences[sequence] {
+				allReplied = false
+				break
+			}
+		}
+		if allReplied {
 			task.Status = "cancelled"
-			task.Summary = fmt.Sprintf("already read and answered room #%d during prior run", wakeSequence)
+			task.Summary = fmt.Sprintf("directly replied to room #%d during prior run", embeddedSequences[len(embeddedSequences)-1])
 			task.UpdatedAt = nowText
 			task.FinishedAt = nowText
 			state.Tasks[taskID] = task

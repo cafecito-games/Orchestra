@@ -22,21 +22,22 @@ const (
 	DefaultRoomReadLimit      = 100
 	MaximumRoomReadLimit      = 200
 
-	MinimumInstanceIdleTimeoutSeconds = 60
-	DefaultInstanceIdleTimeoutSeconds = 1800
-	MaximumInstanceIdleTimeoutSeconds = 86400
-	InstanceNameMaximumBytes          = 256
-	InstanceSummaryMaximumBytes       = 2000
-	InstanceInstructionsMaximumBytes  = 65536
-	InstanceIdempotencyKeyBytes       = 128
-	InstanceWorkspaceMaximumBytes     = 4096
-	InstanceCollectionEntries         = 1024
-	InstanceRequirementEntries        = 64
-	InstanceCountMaximum              = 65535
-	TaskBlockerKindNeedsInput         = "needs_input"
-	TaskBlockerKindAwaitingDecision   = "awaiting_decision"
-	TaskBlockerKindExternalDependency = "external_dependency"
-	TaskBlockerKindDependency         = "dependency"
+	MinimumInstanceIdleTimeoutSeconds        = 60
+	DefaultInstanceIdleTimeoutSeconds        = 1800
+	MaximumInstanceIdleTimeoutSeconds        = 86400
+	InstanceNameMaximumBytes                 = 256
+	InstanceSummaryMaximumBytes              = 2000
+	InstanceInstructionsMaximumBytes         = 65536
+	InstanceIdempotencyKeyBytes              = 128
+	InstanceWorkspaceMaximumBytes            = 4096
+	InstanceCollectionEntries                = 1024
+	InstanceRequirementEntries               = 64
+	InstanceCountMaximum                     = 65535
+	TaskBlockerKindNeedsInput                = "needs_input"
+	TaskBlockerKindAwaitingDecision          = "awaiting_decision"
+	TaskBlockerKindExternalDependency        = "external_dependency"
+	TaskBlockerKindDependency                = "dependency"
+	TaskBlockerKindWorkspaceLeaseUnavailable = "workspace_lease_unavailable"
 
 	TaskExecutionModeDispatched = "dispatched"
 	TaskExecutionModeClaimable  = "claimable"
@@ -47,11 +48,17 @@ const (
 )
 
 var (
-	ThreadStatuses              = []string{"open", "resolved"}
-	TaskStatuses                = []string{"pending", "ready", "running", "blocked", "completed", "failed", "cancelled"}
-	TerminalTaskStatuses        = []string{"completed", "failed", "cancelled"}
-	TaskExecutionModes          = []string{TaskExecutionModeDispatched, TaskExecutionModeClaimable}
-	TaskBlockerKinds            = []string{TaskBlockerKindNeedsInput, TaskBlockerKindAwaitingDecision, TaskBlockerKindExternalDependency, TaskBlockerKindDependency}
+	ThreadStatuses       = []string{"open", "resolved"}
+	TaskStatuses         = []string{"pending", "ready", "running", "blocked", "completed", "failed", "cancelled"}
+	TerminalTaskStatuses = []string{"completed", "failed", "cancelled"}
+	TaskExecutionModes   = []string{TaskExecutionModeDispatched, TaskExecutionModeClaimable}
+	TaskBlockerKinds     = []string{
+		TaskBlockerKindNeedsInput,
+		TaskBlockerKindAwaitingDecision,
+		TaskBlockerKindExternalDependency,
+		TaskBlockerKindDependency,
+		TaskBlockerKindWorkspaceLeaseUnavailable,
+	}
 	DependencyPolicies          = []string{"require-success", "allow-failure"}
 	RunStatuses                 = []string{"queued", "running", "completed", "failed", "cancelled"}
 	InstanceStatuses            = []string{"requested", "provisioning", "ready", "busy", "idle", "draining", "released", "failed"}
@@ -517,6 +524,7 @@ type Run struct {
 	TransportSelection *RunTransportSelection `json:"transportSelection,omitempty"`
 	SessionBindingID   *string                `json:"sessionBindingId,omitempty"`
 	WorkspaceLeaseID   *string                `json:"workspaceLeaseId,omitempty"`
+	WorkspaceReadOnly  bool                   `json:"workspaceReadOnly,omitempty"`
 	ProviderSessionID  *string                `json:"providerSessionId,omitempty"`
 }
 

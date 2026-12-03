@@ -304,6 +304,11 @@ func (service *Service) LandWorkspaceLease(
 				},
 				OccurredAt: nowText,
 			})
+			if sanitizedResult.Cleaned {
+				mutation.OnCommit(func() {
+					service.TriggerSchedule()
+				})
+			}
 			return nil
 		}
 
@@ -776,19 +781,9 @@ func resolveRoomWakeWorkspaceInState(
 	}
 
 	if !isInstanceWorkspaceWritable(instance) {
-		trimmedSourceLeaseID := strings.TrimSpace(explicitSourceLeaseID)
-		if trimmedSourceLeaseID != "" {
-			if sourceLease, exists := state.WorkspaceLeases[trimmedSourceLeaseID]; exists {
-				if resolvedWorkspace, ok := tryResolveReadOnlySourceLeaseForInstanceInState(state, instance, declaredWorkspace, sourceLease); ok {
-					requirements.Workspace = resolvedWorkspace
-					return requirements, ""
-				}
-			}
-		} else if authorLease, hasAuthorLease := latestInspectableAuthorWorktreeLeaseForCallerInState(state, instance.ThreadID, caller); hasAuthorLease {
-			if resolvedWorkspace, ok := tryResolveReadOnlySourceLeaseForInstanceInState(state, instance, declaredWorkspace, authorLease); ok {
-				requirements.Workspace = resolvedWorkspace
-				return requirements, ""
-			}
+		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, declaredWorkspace, explicitSourceLeaseID); ok {
+			requirements.Workspace = resolvedWorkspace
+			return requirements, ""
 		}
 	}
 
@@ -807,4 +802,73 @@ func resolveRoomWakeWorkspaceInState(
 		requirements.Workspace = &workspaceCopy
 	}
 	return requirements, ""
+}
+
+func resolveReadOnlySourceLeaseForWakeInState(
+	state *store.State,
+	caller CallerIdentity,
+	instance protocol.AgentInstance,
+	declaredWorkspace *protocol.WorkspaceRequirements,
+	explicitSourceLeaseID string,
+) (*protocol.WorkspaceRequirements, bool) {
+	if isInstanceWorkspaceWritable(instance) {
+		return nil, false
+	}
+	if _, hasOwnLease := latestWorktreeLeaseForInstanceInState(state, instance.ThreadID, instance.ID, true); hasOwnLease {
+		return nil, false
+	}
+	if declaredWorkspace == nil && instance.Requirements.Workspace != nil {
+		converted := instanceRequirementsToExecutionRequirements(instance.Requirements)
+		if converted.Workspace != nil {
+			workspaceCopy := *converted.Workspace
+			declaredWorkspace = &workspaceCopy
+		}
+	}
+	trimmedSourceLeaseID := strings.TrimSpace(explicitSourceLeaseID)
+	if trimmedSourceLeaseID != "" {
+		if sourceLease, exists := state.WorkspaceLeases[trimmedSourceLeaseID]; exists {
+			return tryResolveReadOnlySourceLeaseForInstanceInState(state, instance, declaredWorkspace, sourceLease)
+		}
+		return nil, false
+	}
+	if authorLease, hasAuthorLease := latestInspectableAuthorWorktreeLeaseForCallerInState(state, instance.ThreadID, caller); hasAuthorLease {
+		return tryResolveReadOnlySourceLeaseForInstanceInState(state, instance, declaredWorkspace, authorLease)
+	}
+	return nil, false
+}
+
+func permanentlyUnavailableTaskLeaseReasonInState(
+	state *store.State,
+	task protocol.Task,
+	requirements protocol.ExecutionRequirements,
+) string {
+	if requirements.Workspace != nil {
+		sourceLeaseID := strings.TrimSpace(requirements.Workspace.SourceLeaseID)
+		if sourceLeaseID != "" {
+			sourceLease, exists := state.WorkspaceLeases[sourceLeaseID]
+			if !exists {
+				return fmt.Sprintf("source workspace lease %s no longer exists", sourceLeaseID)
+			}
+			if sourceLease.ThreadID != task.ThreadID {
+				return fmt.Sprintf("source workspace lease %s belongs to another thread", sourceLeaseID)
+			}
+			if sourceLease.ReadOnly || sourceLease.SourceLeaseID != "" {
+				return fmt.Sprintf("source workspace lease %s is a read-only inspector lease", sourceLeaseID)
+			}
+			if protocol.IsTerminalWorkspaceLeaseStatus(sourceLease.Status) {
+				return fmt.Sprintf("source workspace lease %s is %s and no longer available", sourceLeaseID, sourceLease.Status)
+			}
+		}
+	}
+	retainedLeaseID := strings.TrimSpace(task.RetainedLeaseID)
+	if retainedLeaseID != "" {
+		retainedLease, exists := state.WorkspaceLeases[retainedLeaseID]
+		if !exists {
+			return fmt.Sprintf("retained workspace lease %s no longer exists", retainedLeaseID)
+		}
+		if protocol.IsTerminalWorkspaceLeaseStatus(retainedLease.Status) {
+			return fmt.Sprintf("retained workspace lease %s is %s and no longer available", retainedLeaseID, retainedLease.Status)
+		}
+	}
+	return ""
 }

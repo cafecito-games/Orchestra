@@ -302,6 +302,20 @@ func (service *Service) scheduleReadyTasks() {
 			}
 
 			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
+			if unavailableReason := permanentlyUnavailableTaskLeaseReasonInState(state, task, effectiveRequirements); unavailableReason != "" {
+				task.Status = "blocked"
+				task.BlockerKind = protocol.TaskBlockerKindWorkspaceLeaseUnavailable
+				task.BlockerReason = unavailableReason
+				task.PlacementDiagnostic = nil
+				task.UpdatedAt = nowText
+				state.Tasks[task.ID] = task
+				recomputeThreadTaskReadiness(state, task.ThreadID, nowText)
+				if thread, hasThread := state.Threads[task.ThreadID]; hasThread && !isCoordinatorOwnedTask(thread, task) {
+					summary := fmt.Sprintf("Task %q (%s) became blocked: %s", task.Title, task.ID, unavailableReason)
+					service.scheduleCoordinatorWakeInState(state, mutation, task.ThreadID, "task.blocked", summary, "", 0, nowText)
+				}
+				continue
+			}
 			effectiveOverride := task.PlacementOverride
 			if retainedLease, hasRetained := retainedWorkspaceLeaseForTask(state, task); hasRetained {
 				if effectiveOverride == nil {
@@ -752,26 +766,27 @@ func (service *Service) assignTaskToResident(
 	}
 
 	runRecord := protocol.Run{
-		ID:               runID,
-		ThreadID:         task.ThreadID,
-		InstanceID:       instance.ID,
-		AllocationID:     allocation.ID,
-		NodeID:           allocation.NodeID,
-		HarnessID:        allocation.HarnessID,
-		Model:            allocation.Model,
-		Workspace:        workspacePath,
-		Prompt:           prompt,
-		Status:           "queued",
-		Output:           "",
-		Depth:            depth,
-		ParentRunID:      parentRunID,
-		DispatchedAt:     &nowText,
-		CreatedAt:        nowText,
-		TaskID:           &taskID,
-		Attempt:          &attempt,
-		Transport:        allocation.Transport,
-		SessionBindingID: bindingIDPtr,
-		WorkspaceLeaseID: leaseIDPtr,
+		ID:                runID,
+		ThreadID:          task.ThreadID,
+		InstanceID:        instance.ID,
+		AllocationID:      allocation.ID,
+		NodeID:            allocation.NodeID,
+		HarnessID:         allocation.HarnessID,
+		Model:             allocation.Model,
+		Workspace:         workspacePath,
+		Prompt:            prompt,
+		Status:            "queued",
+		Output:            "",
+		Depth:             depth,
+		ParentRunID:       parentRunID,
+		DispatchedAt:      &nowText,
+		CreatedAt:         nowText,
+		TaskID:            &taskID,
+		Attempt:           &attempt,
+		Transport:         allocation.Transport,
+		SessionBindingID:  bindingIDPtr,
+		WorkspaceLeaseID:  leaseIDPtr,
+		WorkspaceReadOnly: leaseGrantPtr != nil && leaseGrantPtr.ReadOnly,
 	}
 	state.Runs[runID] = runRecord
 

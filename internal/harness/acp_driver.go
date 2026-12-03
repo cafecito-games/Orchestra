@@ -285,7 +285,11 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		return "", err
 	}
 	secrets := []string{invocation.MCP.Token}
-	process, err := driver.start(invocation.Run.HarnessID, adapter, provider, invocation.approvalPolicy, workingDirectory, secrets)
+	startApprovalPolicy := invocation.approvalPolicy
+	if invocation.Run.WorkspaceReadOnly && invocation.Run.HarnessID == protocol.HarnessCodexCLI {
+		startApprovalPolicy = protocol.ApprovalPolicyManual
+	}
+	process, err := driver.start(invocation.Run.HarnessID, adapter, provider, startApprovalPolicy, workingDirectory, secrets)
 	if err != nil {
 		return "", err
 	}

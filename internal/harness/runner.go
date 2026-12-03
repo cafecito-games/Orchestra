@@ -139,7 +139,10 @@ func nativeClaudePermissionMode(approvalPolicy string) string {
 	return "auto"
 }
 
-func nativeCodexSandboxArguments(approvalPolicy string) []string {
+func nativeCodexSandboxArguments(approvalPolicy string, readOnly bool) []string {
+	if readOnly {
+		return []string{"--sandbox", "read-only"}
+	}
 	if approvalPolicy == protocol.ApprovalPolicyBypass {
 		return []string{"--dangerously-bypass-approvals-and-sandbox"}
 	}
@@ -254,7 +257,7 @@ func harnessArgumentsForSession(
 	case protocol.HarnessCodexCLI:
 		// Orchestra confines execution beneath canonicalized workspace roots, which may be
 		// parent multi-repository directories rather than a single Git checkout.
-		arguments := append([]string{"exec", "--json", "--skip-git-repo-check"}, nativeCodexSandboxArguments(approvalPolicy)...)
+		arguments := append([]string{"exec", "--json", "--skip-git-repo-check"}, nativeCodexSandboxArguments(approvalPolicy, run.WorkspaceReadOnly)...)
 		if run.Model != "" && run.Model != "default" {
 			arguments = append(arguments, "--model", run.Model)
 		}

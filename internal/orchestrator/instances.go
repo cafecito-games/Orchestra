@@ -1255,10 +1255,15 @@ func threadHasActiveWorkInState(state *store.State, threadID string) bool {
 			continue
 		}
 		switch task.Status {
-		case "running", "ready":
+		case "running":
 			return true
+		case "ready":
+			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
+			if permanentlyUnavailableTaskLeaseReasonInState(state, task, effectiveRequirements) == "" {
+				return true
+			}
 		case "pending":
-			if !isPendingTaskWaitingOnBlockedDependency(state, task) {
+			if isPendingTaskActivelyWaiting(state, task, map[string]bool{}) {
 				return true
 			}
 		}
@@ -1274,24 +1279,48 @@ func threadHasActiveWorkInState(state *store.State, threadID string) bool {
 	return false
 }
 
-func isPendingTaskWaitingOnBlockedDependency(state *store.State, task protocol.Task) bool {
-	if len(task.Dependencies) == 0 {
+func isPendingTaskActivelyWaiting(state *store.State, task protocol.Task, visited map[string]bool) bool {
+	if visited[task.ID] {
 		return false
 	}
-	hasBlockedOrTerminalUnsatisfied := false
+	visited[task.ID] = true
+	defer delete(visited, task.ID)
+
+	if len(task.Dependencies) == 0 {
+		return true
+	}
 	for _, dependency := range task.Dependencies {
 		dependencyTask, exists := state.Tasks[dependency.TaskID]
 		if !exists {
-			return true
-		}
-		switch dependencyTask.Status {
-		case "running", "ready":
 			return false
+		}
+		if dependency.Policy == "allow-failure" {
+			if protocol.IsTerminalTaskStatus(dependencyTask.Status) {
+				continue
+			}
+		} else if dependencyTask.Status == "completed" {
+			continue
+		}
+
+		switch dependencyTask.Status {
+		case "running":
+			continue
+		case "ready":
+			effectiveRequirements := mergeProjectProfileRequirements(state, dependencyTask.Requirements)
+			if permanentlyUnavailableTaskLeaseReasonInState(state, dependencyTask, effectiveRequirements) != "" {
+				return false
+			}
+		case "pending":
+			if !isPendingTaskActivelyWaiting(state, dependencyTask, visited) {
+				return false
+			}
 		case "blocked", "failed", "cancelled":
-			hasBlockedOrTerminalUnsatisfied = true
+			return false
+		default:
+			return false
 		}
 	}
-	return hasBlockedOrTerminalUnsatisfied
+	return true
 }
 
 func extendLeaseTimestamp(nowText string, timeoutSeconds int) string {
