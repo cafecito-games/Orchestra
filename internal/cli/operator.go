@@ -288,11 +288,25 @@ func resolveHTTPBaseURL(rawEndpoint string) (string, error) {
 		return "", errors.New("endpoint is not a valid URL")
 	}
 	switch parsed.Scheme {
-	case "ws", "wss", "http", "https":
+	case "ws", "wss":
+		for _, leafSuffix := range []string{"/control-agent", "/orchestrator-client"} {
+			if parsed.RawPath != "" {
+				if rawPrefix, found := strings.CutSuffix(parsed.RawPath, leafSuffix); found {
+					parsed.RawPath = rawPrefix
+					parsed.Path = strings.TrimSuffix(parsed.Path, leafSuffix)
+					break
+				}
+			} else if prefix, found := strings.CutSuffix(parsed.Path, leafSuffix); found {
+				parsed.Path = prefix
+				break
+			}
+		}
+		return localstate.NormalizeEndpointURL(parsed.String()), nil
+	case "http", "https":
+		return localstate.NormalizeEndpointURL(trimmed), nil
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsed.Scheme)
 	}
-	return localstate.NormalizeEndpointURL(trimmed), nil
 }
 
 func runStatus(

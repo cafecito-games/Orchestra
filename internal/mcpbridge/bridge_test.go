@@ -939,6 +939,12 @@ func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
 			expected: "https://gateway.example/team%2Fa/api/artifacts/art-6/content",
 		},
 		{
+			name:     "preserves trailing %2F in base path without stripping it",
+			endpoint: "https://gateway.example/team%2F",
+			target:   "/api/artifacts/art-7/content",
+			expected: "https://gateway.example/team%2F/api/artifacts/art-7/content",
+		},
+		{
 			name:     "absolute target URL unchanged",
 			endpoint: "https://gateway.example/orchestra",
 			target:   "https://storage.example/upload/art-5",
@@ -953,6 +959,15 @@ func TestResolveHTTPURLFromEndpoint_PreservesReverseProxyPrefix(t *testing.T) {
 			assert.Equal(t, testCase.expected, resolved)
 		})
 	}
+
+	// Verify orchestratorClientWebSocketURLFromEndpoint preserves percent-escaped prefixes.
+	wsEscaped, err := orchestratorClientWebSocketURLFromEndpoint("https://gateway.example/team%2Fa")
+	require.NoError(t, err)
+	assert.Equal(t, "wss://gateway.example/team%2Fa/orchestrator-client", wsEscaped)
+
+	wsTrailingEscaped, err := orchestratorClientWebSocketURLFromEndpoint("https://gateway.example/team%2F/")
+	require.NoError(t, err)
+	assert.Equal(t, "wss://gateway.example/team%2F/orchestrator-client", wsTrailingEscaped)
 }
 
 func TestInvokePostArtifact_PinsTargetSessionAcrossFailover(t *testing.T) {

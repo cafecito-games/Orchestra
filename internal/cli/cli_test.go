@@ -2073,6 +2073,44 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	seenPathsMutex.Unlock()
 	assert.Equal(t, []string{"/orchestra/api/status"}, recordedPaths)
 
+	// 1b. Legacy CONTROL_ENDPOINT=ws://.../control-agent strips /control-agent and hits /api/status.
+	var wsSeenPathsMutex sync.Mutex
+	var wsSeenPaths []string
+	wsControlServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		wsSeenPathsMutex.Lock()
+		wsSeenPaths = append(wsSeenPaths, request.URL.Path)
+		wsSeenPathsMutex.Unlock()
+		if request.URL.Path != "/api/status" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(protocol.StatusResponse{
+			Version:         "1.2.4",
+			ProtocolVersion: protocol.ProtocolVersion,
+			StartedAt:       protocol.NowTimestamp(),
+		})
+	}))
+	defer wsControlServer.Close()
+
+	wsEndpoint := strings.Replace(wsControlServer.URL, "http://", "ws://", 1) + "/control-agent"
+	wsEnvLookup := func(name string) (string, bool) {
+		if name == "CONTROL_ENDPOINT" {
+			return wsEndpoint, true
+		}
+		return "", false
+	}
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status"}, nil, &stdout, &stderr, wsEnvLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master 1.2.4")
+	wsControlServer.Close()
+	wsSeenPathsMutex.Lock()
+	wsRecordedPaths := slices.Clone(wsSeenPaths)
+	wsSeenPathsMutex.Unlock()
+	assert.Equal(t, []string{"/api/status"}, wsRecordedPaths)
+
 	// 2. Operator with XDG_DATA_HOME set discovers a live base-version master at ~/.local/share/orchestra/connection.json.
 	upgradeHome := t.TempDir()
 	upgradeXDGData := filepath.Join(t.TempDir(), "upgrade-xdg")

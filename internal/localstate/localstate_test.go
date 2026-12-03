@@ -321,6 +321,8 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "http://[::1]:8787", localstate.NormalizeEndpointURL("http://[::1]:8787"))
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestra/"))
 	assert.Equal(t, "https://gateway.example.net/team%2Fa", localstate.NormalizeEndpointURL("https://gateway.example.net/team%2Fa/"))
+	assert.Equal(t, "https://gateway.example.net/team%2F", localstate.NormalizeEndpointURL("https://gateway.example.net/team%2F"))
+	assert.Equal(t, "https://gateway.example.net/team%2F", localstate.NormalizeEndpointURL("https://gateway.example.net/team%2F/"))
 	assert.False(t, localstate.EndpointsMatch("https://gateway.example.net/team%2Fa", "https://gateway.example.net/team/a"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeEndpointURL("https://gateway.example.net/orchestrator-client"))
 	assert.Equal(t, "https://gateway.example.net/control-agent", localstate.NormalizeEndpointURL("https://gateway.example.net/control-agent/"))
@@ -333,6 +335,7 @@ func TestNormalizeAndMatchEndpoints(t *testing.T) {
 	assert.Equal(t, "https://gateway.example.net/orchestra", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/orchestra/control-agent"))
 	assert.Equal(t, "https://gateway.example.net/orchestra/control-agent", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestra/control-agent/"))
 	assert.Equal(t, "https://gateway.example.net/team%2Fa", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2Fa/control-agent"))
+	assert.Equal(t, "https://gateway.example.net/team%2F", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2F/control-agent"))
 	assert.NotEqual(t, "https://gateway.example.net/team/a", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2Fa/control-agent"))
 	assert.Equal(t, "https://gateway.example.net/team%2Fcontrol-agent", localstate.NormalizeControlAgentBaseURL("wss://gateway.example.net/team%2Fcontrol-agent"))
 	assert.Equal(t, "https://gateway.example.net/orchestrator-client", localstate.NormalizeControlAgentBaseURL("https://gateway.example.net/orchestrator-client"))
@@ -451,6 +454,33 @@ func TestResolveActiveConnectionState_Precedence(t *testing.T) {
 		ProcessID: currentPID,
 		Source:    localstate.ConnectionSourceMaster,
 		UpdatedAt: time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339Nano),
+	}))
+
+	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, slaveConnectionPath, activePath)
+	assert.Equal(t, "http://100.77.10.50:8787", active.Endpoint)
+	assert.Equal(t, localstate.ConnectionSourceSlave, active.Source)
+
+	// A local orchestra-relay (which does not serve master /api/status) must NOT mask a live slave's remote master.
+	localRelayServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/healthz" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true,"service":"orchestra-relay","protocolVersion":"1"}`))
+	}))
+	defer localRelayServer.Close()
+
+	require.NoError(t, localstate.WriteConnectionState(masterConnectionPath, localstate.ConnectionState{
+		Endpoint:  localRelayServer.URL,
+		AuthMode:  "token",
+		Token:     "local-relay-token",
+		ProcessID: currentPID,
+		Source:    localstate.ConnectionSourceMaster,
+		UpdatedAt: time.Now().UTC().Add(3 * time.Minute).Format(time.RFC3339Nano),
 	}))
 
 	active, activePath, found, err = localstate.ResolveActiveConnectionState(masterConnectionPath)

@@ -1225,7 +1225,17 @@ func orchestratorClientWebSocketURLFromEndpoint(endpoint string) (string, error)
 	default:
 		return "", fmt.Errorf("unsupported endpoint scheme %q", parsedURL.Scheme)
 	}
-	parsedURL.Path = strings.TrimRight(parsedURL.Path, "/") + "/orchestrator-client"
+	if parsedURL.RawPath != "" {
+		trimmedRaw := strings.TrimRight(parsedURL.RawPath, "/")
+		removedCount := len(parsedURL.RawPath) - len(trimmedRaw)
+		parsedURL.RawPath = trimmedRaw + "/orchestrator-client"
+		if removedCount > 0 && removedCount <= len(parsedURL.Path) {
+			parsedURL.Path = parsedURL.Path[:len(parsedURL.Path)-removedCount]
+		}
+		parsedURL.Path += "/orchestrator-client"
+	} else {
+		parsedURL.Path = strings.TrimRight(parsedURL.Path, "/") + "/orchestrator-client"
+	}
 	return parsedURL.String(), nil
 }
 
@@ -1252,11 +1262,22 @@ func resolveHTTPURLFromEndpoint(endpoint string, relativeOrAbsolute string) (str
 	}
 	if parsedTarget.Scheme == "" && parsedTarget.Host == "" && strings.HasPrefix(parsedTarget.Path, "/") {
 		basePrefix := strings.TrimRight(parsedBase.Path, "/")
+		rawBasePrefix := ""
+		if parsedBase.RawPath != "" {
+			rawBasePrefix = strings.TrimRight(parsedBase.RawPath, "/")
+			removedCount := len(parsedBase.RawPath) - len(rawBasePrefix)
+			basePrefix = parsedBase.Path
+			if removedCount > 0 && removedCount <= len(basePrefix) {
+				basePrefix = basePrefix[:len(basePrefix)-removedCount]
+			}
+		}
 		if basePrefix != "" {
 			targetCopy := *parsedTarget
 			targetCopy.Path = basePrefix + parsedTarget.Path
-			if parsedBase.RawPath != "" || parsedTarget.RawPath != "" {
-				rawBasePrefix := strings.TrimRight(parsedBase.EscapedPath(), "/")
+			if rawBasePrefix != "" || parsedTarget.RawPath != "" {
+				if rawBasePrefix == "" {
+					rawBasePrefix = strings.TrimRight(parsedBase.EscapedPath(), "/")
+				}
 				targetCopy.RawPath = rawBasePrefix + parsedTarget.EscapedPath()
 			} else {
 				targetCopy.RawPath = ""

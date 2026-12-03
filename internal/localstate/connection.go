@@ -265,15 +265,25 @@ func NormalizeEndpointURL(rawEndpoint string) string {
 		parsed.Scheme = strings.ToLower(parsed.Scheme)
 	}
 	parsed.Host = normalizeEndpointHost(parsed.Scheme, parsed.Host)
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	if parsed.RawPath != "" {
-		parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
-	}
+	trimLiteralTrailingSlashes(parsed)
 	parsed.ForceQuery = false
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	parsed.RawFragment = ""
 	return strings.TrimRight(parsed.String(), "/")
+}
+
+func trimLiteralTrailingSlashes(parsed *url.URL) {
+	if parsed.RawPath != "" {
+		trimmedRaw := strings.TrimRight(parsed.RawPath, "/")
+		removedCount := len(parsed.RawPath) - len(trimmedRaw)
+		parsed.RawPath = trimmedRaw
+		if removedCount > 0 && removedCount <= len(parsed.Path) {
+			parsed.Path = parsed.Path[:len(parsed.Path)-removedCount]
+		}
+		return
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
 }
 
 // NormalizeControlAgentBaseURL normalizes a slave control-agent endpoint into
@@ -662,7 +672,7 @@ func isOrchestraMasterHealthy(state ConnectionState, timeout time.Duration) bool
 	if !health.OK || strings.TrimSpace(health.ProtocolVersion) == "" {
 		return false
 	}
-	return health.Service == "orchestra-master" || health.Service == "orchestra-relay"
+	return health.Service == "orchestra-master"
 }
 
 func parseStateTimestamp(raw string) time.Time {
