@@ -2068,13 +2068,20 @@ func TestSystemAgentRoomsJSONLMirrorAndEndOfTurnNudgeFollowUp(t *testing.T) {
 			Tasks []protocol.Task `json:"tasks"`
 		}
 		mcpSession.callTool(t, "get_thread_context", map[string]any{"threadId": threadID}, &threadContext)
-		completed := 0
+		alphaDone := false
+		betaDone := false
+		followUpDone := false
 		for _, candidate := range threadContext.Tasks {
-			if (candidate.ID == alphaTaskID || candidate.ID == betaTaskID) && candidate.Status == "completed" {
-				completed++
+			switch {
+			case candidate.ID == alphaTaskID && candidate.Status == "completed":
+				alphaDone = true
+			case candidate.ID == betaTaskID && candidate.Status == "completed":
+				betaDone = true
+			case candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == alphaTaskID && candidate.Status == "completed":
+				followUpDone = true
 			}
 		}
-		return completed == 2
+		return alphaDone && betaDone && followUpDone
 	}, 20*time.Second, 100*time.Millisecond, "master:\n%s\nworker:\n%s", masterProcess.logs(), workerProcess.logs())
 
 	var detail protocol.ThreadDetailResponse
@@ -2082,23 +2089,35 @@ func TestSystemAgentRoomsJSONLMirrorAndEndOfTurnNudgeFollowUp(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(detailOutput), &detail))
 
 	var alphaRuns []protocol.Run
+	var alphaFollowUpTaskID string
+	for _, candidate := range detail.Tasks {
+		if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == alphaTaskID {
+			alphaFollowUpTaskID = candidate.ID
+			break
+		}
+	}
+	require.NotEmpty(t, alphaFollowUpTaskID, "expected lightweight room-wake follow-up task after alpha completed with unread nudge")
+
+	var followUpRuns []protocol.Run
 	for _, runCandidate := range detail.Runs {
 		if runCandidate.TaskID != nil && *runCandidate.TaskID == alphaTaskID {
 			alphaRuns = append(alphaRuns, runCandidate)
 		}
+		if runCandidate.TaskID != nil && *runCandidate.TaskID == alphaFollowUpTaskID {
+			followUpRuns = append(followUpRuns, runCandidate)
+		}
 	}
-	require.Len(t, alphaRuns, 2, "alpha should have run initial turn + single nudge follow-up turn")
+	require.Len(t, alphaRuns, 1, "alpha original task should complete cleanly without re-running from scratch")
+	require.Len(t, followUpRuns, 1, "alpha unread nudge should be delivered via a single lightweight room-wake turn")
 	require.NotNil(t, alphaRuns[0].ProviderSessionID)
-	require.NotNil(t, alphaRuns[1].ProviderSessionID)
-	require.Equal(t, *alphaRuns[0].ProviderSessionID, *alphaRuns[1].ProviderSessionID, "nudge follow-up should resume exact ACP session")
-	require.Contains(t, alphaRuns[1].Output, "alpha-followup")
+	require.NotNil(t, followUpRuns[0].ProviderSessionID)
+	require.Equal(t, *alphaRuns[0].ProviderSessionID, *followUpRuns[0].ProviderSessionID, "room-wake follow-up should resume exact ACP session")
+	require.Contains(t, followUpRuns[0].Prompt, "Include X-Trace-ID in /v1/items responses")
+	require.Contains(t, followUpRuns[0].Prompt, "Do NOT re-run")
 
 	for _, candidate := range detail.Tasks {
 		if candidate.ID == betaTaskID {
 			require.Equal(t, "Read sibling contract=api-version and guidance=trace-header", candidate.Summary)
-		}
-		if candidate.ID == alphaTaskID {
-			require.Equal(t, "Reconciled contract after reading operator nudge", candidate.Summary)
 		}
 	}
 

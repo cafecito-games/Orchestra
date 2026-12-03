@@ -610,6 +610,8 @@ type RoomMessage struct {
 	Blocks             []StructuredBlock `json:"blocks,omitempty"`
 	Labels             map[string]string `json:"labels,omitempty"`
 	Mentions           []string          `json:"mentions,omitempty"`
+	SourceLeaseID      string            `json:"sourceLeaseId,omitempty"`
+	Wake               *bool             `json:"wake,omitempty"`
 	ReplyToSequence    *int64            `json:"replyToSequence,omitempty"`
 	SupersedesSequence *int64            `json:"supersedesSequence,omitempty"`
 	ArtifactIDs        []string          `json:"artifactIds,omitempty"`

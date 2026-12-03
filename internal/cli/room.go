@@ -87,7 +87,7 @@ func printRoomUsage(output io.Writer) {
 	fmt.Fprintf(output, `Usage: orchestra room <subcommand> [flags]
 
 Subcommands:
-  post   <thread-id> <body> [--channel <name>] [--kind guidance] [--topic ...] [--mention <target>...] [--reply-to <seq>] [--supersedes <seq>] [--no-wake] [--nudge] [--task <id>...] [--idempotency-key ...]
+  post   <thread-id> <body> [--channel <name>] [--kind guidance] [--topic ...] [--mention <target>...] [--source-lease <lease-id>] [--reply-to <seq>] [--supersedes <seq>] [--no-wake] [--nudge] [--task <id>...] [--idempotency-key ...]
   nudge  <thread-id> [--task <id>...] [--idempotency-key ...]
   read   <thread-id> [--channel <name|*>] [--after <seq>] [--limit <n>] [--kind <k>...]
   wait   <thread-id> [--after <seq>] [--cursor <cursor>] [--channel <name|*>] [--kind <k>...] [--mentions <target>] [--timeout <duration>] [--limit <n>]
@@ -117,6 +117,7 @@ func runRoomPost(
 	expectedChannelSeq := flagSet.Int64("expected-channel-seq", -1, "Optional expected channel head sequence guard")
 	replyToSequence := flagSet.Int64("reply-to", 0, "Optional room message sequence number being replied to")
 	supersedesSequence := flagSet.Int64("supersedes", 0, "Optional room message sequence number being superseded")
+	sourceLeaseID := flagSet.String("source-lease", "", "Optional writable git-worktree lease ID to mount read-only for woken verifiers")
 	noWake := flagSet.Bool("no-wake", false, "Post without waking mentioned resident instances")
 	nudge := flagSet.Bool("nudge", false, "Nudge non-terminal tasks in the thread (or --task targets) to read the room before completing")
 	idempotencyKey := flagSet.String("idempotency-key", "", "Optional idempotency key")
@@ -170,6 +171,7 @@ func runRoomPost(
 		Body:           body,
 		Labels:         parsedLabels,
 		Mentions:       mentions.values,
+		SourceLeaseID:  strings.TrimSpace(*sourceLeaseID),
 		Nudge:          *nudge && len(taskIDs.values) == 0,
 		NudgeTaskIDs:   taskIDs.values,
 	}

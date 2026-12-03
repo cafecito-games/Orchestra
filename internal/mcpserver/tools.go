@@ -175,7 +175,7 @@ var definitions = map[string]toolDefinition{
 	},
 	"post_room_message": {
 		title:       "Post room message",
-		description: "Append a structured blackboard entry (finding, contract, decision, gotcha, guidance, question, or answer) to the current thread's room.",
+		description: "Append a structured blackboard entry (finding, contract, decision, gotcha, guidance, question, or answer) to the current thread's room. Set wake=false for passive @handle/@#channel/@all cross-references, and optionally pass sourceLeaseId to mount a worktree read-only for woken verifiers.",
 		input:       postRoomMessageInputSchema(false),
 		output: resultSchema(schema{
 			"threadId": text(), "room": anyObject(), "message": anyObject(),
@@ -553,7 +553,8 @@ func postRoomMessageInputSchema(canDelegate bool) schema {
 		"expectedHeadSequence":    schema{"type": "integer", "minimum": 0},
 		"expectedChannelSequence": schema{"type": "integer", "minimum": 0},
 		"mentions":                list(text()),
-		"wake":                    boolean(),
+		"sourceLeaseId":           schema{"type": "string", "description": "Optional writable git-worktree lease ID in this thread to mount read-only when waking mentioned read-only verifier instances."},
+		"wake":                    schema{"type": "boolean", "description": "Whether @mentions wake resident instances (defaults to true; set false for passive cross-references that must not wake or nudge)."},
 		"replyToSequence":         schema{"type": "integer", "minimum": 1},
 		"supersedesSequence":      schema{"type": "integer", "minimum": 1},
 		"artifactIds":             list(text()),

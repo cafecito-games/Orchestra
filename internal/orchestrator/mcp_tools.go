@@ -140,7 +140,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "post_room_message",
-			Description: "Post an append-only blackboard entry to a thread's room, optionally attaching labels, guarding with expectedHeadSequence/expectedChannelSequence, mentioning @handles/@#channels/@all, or nudging active tasks.",
+			Description: "Post an append-only blackboard entry to a thread's room, optionally attaching labels, guarding with expectedHeadSequence/expectedChannelSequence, mentioning @handles/@#channels/@all (set wake=false for passive cross-references that should not wake idle instances or nudge active tasks), propagating a read-only sourceLeaseId to woken verifiers, or nudging active tasks.",
 			InputSchema: objectSchema(map[string]any{
 				"threadId":                map[string]any{"type": "string"},
 				"idempotencyKey":          map[string]any{"type": "string"},
@@ -153,7 +153,8 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				"expectedHeadSequence":    map[string]any{"type": "integer", "minimum": 0},
 				"expectedChannelSequence": map[string]any{"type": "integer", "minimum": 0},
 				"mentions":                map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"wake":                    map[string]any{"type": "boolean"},
+				"sourceLeaseId":           map[string]any{"type": "string", "description": "Optional writable git-worktree lease ID in this thread to mount read-only when waking mentioned read-only verifier instances."},
+				"wake":                    map[string]any{"type": "boolean", "description": "Whether @mentions wake resident instances (defaults to true; set false for passive cross-references that must not wake or nudge)."},
 				"replyToSequence":         map[string]any{"type": "integer", "minimum": 1},
 				"supersedesSequence":      map[string]any{"type": "integer", "minimum": 1},
 				"artifactIds":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -313,7 +314,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				"purpose":            map[string]any{"type": "object"},
 				"delegation":         map[string]any{"type": "object"},
 				"requirements":       map[string]any{"type": "object"},
-				"idleTimeoutSeconds": map[string]any{"type": "integer"},
+				"idleTimeoutSeconds": map[string]any{"type": "integer", "minimum": protocol.MinimumInstanceIdleTimeoutSeconds, "maximum": protocol.MaximumInstanceIdleTimeoutSeconds},
 				"initialTask":        map[string]any{"type": "object"},
 				"coordinator":        map[string]any{"type": "boolean"},
 			}, []string{"threadId", "idempotencyKey"}),
@@ -340,7 +341,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 			InputSchema: objectSchema(map[string]any{
 				"instanceId":         map[string]any{"type": "string"},
 				"idempotencyKey":     map[string]any{"type": "string"},
-				"idleTimeoutSeconds": map[string]any{"type": "integer"},
+				"idleTimeoutSeconds": map[string]any{"type": "integer", "minimum": protocol.MinimumInstanceIdleTimeoutSeconds, "maximum": protocol.MaximumInstanceIdleTimeoutSeconds},
 			}, []string{"instanceId", "idempotencyKey"}),
 		},
 		{
