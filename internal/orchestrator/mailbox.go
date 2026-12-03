@@ -264,6 +264,9 @@ func (service *Service) GetThreadEvents(
 		if !hasMore && stream.Head > lastScannedSequence {
 			lastScannedSequence = stream.Head
 		}
+		if lastScannedSequence > stream.Head {
+			lastScannedSequence = stream.Head
+		}
 
 		nextCursor, cursorErr := service.encodeThreadEventCursor(input.ThreadID, caller, readerKey, lastScannedSequence)
 		if cursorErr != nil {
@@ -330,11 +333,16 @@ func (service *Service) WaitForTaskEvents(
 	readerKey := eventCursorReaderKey(caller, "run:default")
 	var cursorSequence int64
 	if input.Cursor != "" {
-		decoded, err := service.decodeThreadEventCursor(nil, caller, caller.ThreadID, input.Cursor, readerKey)
-		if err != nil {
+		if err := service.store.Read(func(state *store.State) error {
+			decoded, decodeErr := service.decodeThreadEventCursor(state, caller, caller.ThreadID, input.Cursor, readerKey)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			cursorSequence = decoded
+			return nil
+		}); err != nil {
 			return ThreadEventsResponse{}, err
 		}
-		cursorSequence = decoded
 	}
 
 	eventChannel, unsubscribe := service.store.SubscribeEvents()
@@ -398,6 +406,9 @@ func (service *Service) WaitForTaskEvents(
 				filtered = append(filtered, entry)
 			}
 			if !hasMore && stream.Head > lastScanned {
+				lastScanned = stream.Head
+			}
+			if lastScanned > stream.Head {
 				lastScanned = stream.Head
 			}
 

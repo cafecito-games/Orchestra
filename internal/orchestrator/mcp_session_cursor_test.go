@@ -1736,6 +1736,45 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("unsigned legacy cursor with future sequence beyond stream head is rejected and never promoted", func(t *testing.T) {
+		futureLegacyCursor, encodeErr := protocol.EncodeEventCursor(threadAlpha.ID, aliceSessionOne.SourceKey(), 100)
+		require.NoError(t, encodeErr)
+
+		_, eventsErr := service.GetThreadEvents(aliceSessionOne, GetThreadEventsInput{
+			ThreadID: threadAlpha.ID,
+			Cursor:   futureLegacyCursor,
+		})
+		assertOperationErrorCodeValue(t, eventsErr, "invalid_request")
+		assert.Contains(t, eventsErr.Error(), "exceeds thread event stream head")
+
+		_, waitErr := service.WaitForActivity(t.Context(), aliceSessionOne, WaitForActivityInput{
+			ThreadID:            threadAlpha.ID,
+			EventCursor:         futureLegacyCursor,
+			TimeoutMilliseconds: 0,
+		})
+		assertOperationErrorCodeValue(t, waitErr, "invalid_request")
+		assert.Contains(t, waitErr.Error(), "exceeds thread event stream head")
+
+		cliCaller := CallerIdentity{Kind: "operator", OperatorID: "cli"}
+		futureCLICursor, cliEncodeErr := protocol.EncodeEventCursor(threadAlpha.ID, cliCaller.SourceKey(), 100)
+		require.NoError(t, cliEncodeErr)
+		_, roomWaitErr := service.WaitRoom(t.Context(), cliCaller, WaitRoomInput{
+			ThreadID:            threadAlpha.ID,
+			EventCursor:         futureCLICursor,
+			TimeoutMilliseconds: 0,
+		})
+		assertOperationErrorCodeValue(t, roomWaitErr, "invalid_request")
+		assert.Contains(t, roomWaitErr.Error(), "exceeds thread event stream head")
+
+		futureRunCursor, runEncodeErr := protocol.EncodeEventCursor(threadAlpha.ID, workerRunOne.SourceKey(), 100)
+		require.NoError(t, runEncodeErr)
+		_, taskEventsErr := service.WaitForTaskEvents(t.Context(), workerRunOne, WaitForTaskEventsInput{
+			Cursor: futureRunCursor,
+		})
+		assertOperationErrorCodeValue(t, taskEventsErr, "invalid_request")
+		assert.Contains(t, taskEventsErr.Error(), "exceeds thread event stream head")
+	})
 }
 
 func TestWrapMCPHTTPHandler_UnwrittenPOSTOnClosedSessionReturns404(t *testing.T) {

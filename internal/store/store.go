@@ -571,9 +571,61 @@ ON CONFLICT(thread_id) DO UPDATE SET
 		}
 	}
 
+	// Keep internal secrets out of serialized diff tracking so Mutate never overwrites or deletes them.
+	delete(serialized, collectionInternalSecrets)
 	store.state = loaded
 	store.serialized = serialized
 	return nil
+}
+
+func (store *Store) EnsureCursorSigningKey(candidateHex string) (string, error) {
+	encodedCandidate, err := json.Marshal(candidateHex)
+	if err != nil {
+		return "", fmt.Errorf("encode cursor signing key: %w", err)
+	}
+
+	store.mutex.Lock()
+	defer store.mutex.Unlock()
+
+	operationContext := context.Background()
+	transaction, err := store.database.BeginTx(operationContext, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin cursor signing key transaction: %w", err)
+	}
+	defer func() {
+		_ = transaction.Rollback()
+	}()
+
+	if _, err := transaction.ExecContext(
+		operationContext,
+		`INSERT OR IGNORE INTO kv_records (collection, record_id, payload_json) VALUES (?, ?, ?)`,
+		collectionInternalSecrets,
+		recordCursorSigningKey,
+		string(encodedCandidate),
+	); err != nil {
+		return "", fmt.Errorf("insert cursor signing key: %w", err)
+	}
+
+	var storedPayload string
+	if err := transaction.QueryRowContext(
+		operationContext,
+		`SELECT payload_json FROM kv_records WHERE collection = ? AND record_id = ?`,
+		collectionInternalSecrets,
+		recordCursorSigningKey,
+	).Scan(&storedPayload); err != nil {
+		return "", fmt.Errorf("select cursor signing key: %w", err)
+	}
+
+	if err := transaction.Commit(); err != nil {
+		return "", fmt.Errorf("commit cursor signing key transaction: %w", err)
+	}
+
+	var winningHex string
+	if err := json.Unmarshal([]byte(storedPayload), &winningHex); err != nil {
+		return "", fmt.Errorf("decode cursor signing key: %w", err)
+	}
+	store.state.CursorSigningKey = winningHex
+	return winningHex, nil
 }
 
 func (store *Store) commitDiff(
@@ -869,15 +921,6 @@ func serializeCollections(state *State) (map[string]map[string]string, error) {
 	}
 	if result[collectionSchedules], err = serializeMap(state.Schedules); err != nil {
 		return nil, err
-	}
-	if state.CursorSigningKey != "" {
-		encodedKey, encodeErr := json.Marshal(state.CursorSigningKey)
-		if encodeErr != nil {
-			return nil, encodeErr
-		}
-		result[collectionInternalSecrets] = map[string]string{
-			recordCursorSigningKey: string(encodedKey),
-		}
 	}
 	return result, nil
 }

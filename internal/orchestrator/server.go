@@ -314,36 +314,19 @@ func NewService(options ServiceOptions) (*Service, error) {
 }
 
 func loadOrCreateCursorSigningKey(openedStore *store.Store) ([]byte, error) {
-	var persistedHex string
-	if err := openedStore.Read(func(state *store.State) error {
-		persistedHex = strings.TrimSpace(state.CursorSigningKey)
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("read cursor signing key: %w", err)
+	generated := make([]byte, 32)
+	if _, randErr := rand.Read(generated); randErr != nil {
+		return nil, fmt.Errorf("generate cursor signing key: %w", randErr)
 	}
-	if decoded, err := hex.DecodeString(persistedHex); err == nil && len(decoded) == 32 {
-		return decoded, nil
+	winningHex, err := openedStore.EnsureCursorSigningKey(hex.EncodeToString(generated))
+	if err != nil {
+		return nil, err
 	}
-
-	var resolvedKey []byte
-	if _, err := openedStore.Mutate(func(state *store.State, _ *store.Mutation) error {
-		if existingHex := strings.TrimSpace(state.CursorSigningKey); existingHex != "" {
-			if decoded, decodeErr := hex.DecodeString(existingHex); decodeErr == nil && len(decoded) == 32 {
-				resolvedKey = decoded
-				return nil
-			}
-		}
-		generated := make([]byte, 32)
-		if _, randErr := rand.Read(generated); randErr != nil {
-			return fmt.Errorf("generate cursor signing key: %w", randErr)
-		}
-		state.CursorSigningKey = hex.EncodeToString(generated)
-		resolvedKey = generated
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("persist cursor signing key: %w", err)
+	decoded, decodeErr := hex.DecodeString(strings.TrimSpace(winningHex))
+	if decodeErr != nil || len(decoded) != 32 {
+		return nil, errors.New("persisted cursor signing key is invalid")
 	}
-	return resolvedKey, nil
+	return decoded, nil
 }
 
 func (service *Service) Close() {
@@ -2745,6 +2728,9 @@ func (service *Service) WaitRoom(
 				snapshot.Events = append(snapshot.Events, eventCopy)
 			}
 			if !hasMoreEvents && stream.Head > lastScanned {
+				lastScanned = stream.Head
+			}
+			if lastScanned > stream.Head {
 				lastScanned = stream.Head
 			}
 			nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)

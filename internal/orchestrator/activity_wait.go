@@ -290,6 +290,9 @@ func (service *Service) WaitForActivity(
 				if !hasMoreEvents && stream.Head > lastScanned {
 					lastScanned = stream.Head
 				}
+				if lastScanned > stream.Head {
+					lastScanned = stream.Head
+				}
 
 				nextCursor, cursorErr := service.encodeThreadEventCursor(threadID, caller, readerKey, lastScanned)
 				if cursorErr != nil {
@@ -522,14 +525,20 @@ func (service *Service) decodeThreadEventCursor(
 	}
 
 	// Legacy unsigned tev1 cursors never carry authority claims and cannot be
-	// handed off across sessions; accept only exact same-readerKey continuity.
+	// handed off across sessions; accept only exact same-readerKey continuity
+	// within the thread's committed event stream head.
 	if payloadHasAuthority(payload) {
 		return 0, invalidRequest("event cursor belongs to another caller")
 	}
-	if payload.ReaderKey == readerKey {
-		return payload.Sequence, nil
+	if payload.ReaderKey != readerKey {
+		return 0, invalidRequest("event cursor belongs to another caller")
 	}
-	return 0, invalidRequest("event cursor belongs to another caller")
+	if state != nil {
+		if _, exists := state.Threads[threadID]; exists && payload.Sequence > state.EventStreams[threadID].Head {
+			return 0, invalidRequest("event cursor sequence exceeds thread event stream head")
+		}
+	}
+	return payload.Sequence, nil
 }
 
 func canResumeCoordinatorEventCursor(
