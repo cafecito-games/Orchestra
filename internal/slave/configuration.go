@@ -318,30 +318,35 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 
 	if configuration.ConnectionFilePath != "" && (!endpointExplicit || !tokenExplicit || !tlsExplicit) {
-		discovered, found, readErr := localstate.ReadConnectionState(configuration.ConnectionFilePath)
-		if (readErr != nil || !found) && configuration.LegacyConnectionFilePath != "" {
-			discovered, found, readErr = localstate.ReadConnectionState(configuration.LegacyConnectionFilePath)
+		var discovered localstate.ConnectionState
+		var found bool
+		var readErr error
+		if endpointExplicit {
+			discovered, _, found, readErr = localstate.FindMatchingConnectionState(
+				configuration.ConnectionFilePath,
+				configuration.LegacyConnectionFilePath,
+				localstate.NormalizeControlAgentBaseURL(configuration.ControlEndpoint),
+			)
+		} else {
+			discovered, found, readErr = localstate.ReadConnectionState(configuration.ConnectionFilePath)
+			if (readErr != nil || !found) && configuration.LegacyConnectionFilePath != "" {
+				discovered, found, readErr = localstate.ReadConnectionState(configuration.LegacyConnectionFilePath)
+			}
 		}
 		if readErr == nil && found {
-			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(
-				localstate.NormalizeControlAgentBaseURL(configuration.ControlEndpoint),
-				discovered.Endpoint,
-			)
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				configuration.ControlEndpoint = strings.TrimSpace(discovered.Endpoint)
 			}
-			if sameEndpoint {
-				if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
-					configuration.Token = strings.TrimSpace(discovered.Token)
-					configuration.AuthMode = discovered.AuthMode
+			if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
+				configuration.Token = strings.TrimSpace(discovered.Token)
+				configuration.AuthMode = discovered.AuthMode
+			}
+			if !tlsExplicit {
+				if strings.TrimSpace(discovered.TLSCACert) != "" {
+					tlsCACert = strings.TrimSpace(discovered.TLSCACert)
 				}
-				if !tlsExplicit {
-					if strings.TrimSpace(discovered.TLSCACert) != "" {
-						tlsCACert = strings.TrimSpace(discovered.TLSCACert)
-					}
-					if discovered.TLSInsecure {
-						tlsInsecure = true
-					}
+				if discovered.TLSInsecure {
+					tlsInsecure = true
 				}
 			}
 		}

@@ -544,16 +544,81 @@ func selectStaleLocationState(snapshot connectionLocationSnapshot) (ConnectionSt
 	return ConnectionState{}, "", false
 }
 
+// FindMatchingConnectionState searches connectionFilePath (and an optional
+// distinct fallbackConnectionFilePath) for a master or slave discovery record
+// whose Endpoint matches targetEndpoint, preferring live records in the primary
+// location before legacy fallback and stale records.
+func FindMatchingConnectionState(
+	connectionFilePath string,
+	fallbackConnectionFilePath string,
+	targetEndpoint string,
+) (ConnectionState, string, bool, error) {
+	if strings.TrimSpace(targetEndpoint) == "" {
+		return ConnectionState{}, "", false, nil
+	}
+	var locations []string
+	if !IsDisabledConnectionFilePath(connectionFilePath) {
+		locations = append(locations, strings.TrimSpace(connectionFilePath))
+	}
+	if !IsDisabledConnectionFilePath(fallbackConnectionFilePath) {
+		trimmedFallback := strings.TrimSpace(fallbackConnectionFilePath)
+		if len(locations) == 0 || filepath.Clean(locations[0]) != filepath.Clean(trimmedFallback) {
+			locations = append(locations, trimmedFallback)
+		}
+	}
+	if len(locations) == 0 {
+		return ConnectionState{}, "", false, nil
+	}
+
+	var bestStale discoveredSlaveCandidate
+	hasStale := false
+	var firstErr error
+
+	for _, location := range locations {
+		masterState, hasMaster, masterErr := ReadConnectionState(location)
+		if masterErr != nil && firstErr == nil {
+			firstErr = masterErr
+		}
+		if hasMaster {
+			if masterState.Source == "" {
+				masterState.Source = ConnectionSourceMaster
+			}
+			if EndpointsMatch(targetEndpoint, masterState.Endpoint) {
+				return masterState, location, true, nil
+			}
+		}
+
+		liveSlaves, deadSlaves, slaveErr := collectSlaveCandidates(location)
+		if slaveErr != nil && firstErr == nil {
+			firstErr = slaveErr
+		}
+		for _, candidate := range liveSlaves {
+			if EndpointsMatch(targetEndpoint, candidate.state.Endpoint) {
+				return candidate.state, candidate.path, true, nil
+			}
+		}
+		for _, candidate := range deadSlaves {
+			if EndpointsMatch(targetEndpoint, candidate.state.Endpoint) && !hasStale {
+				bestStale = candidate
+				hasStale = true
+			}
+		}
+	}
+
+	if hasStale {
+		return bestStale.state, bestStale.path, true, nil
+	}
+	return ConnectionState{}, "", false, firstErr
+}
+
 type discoveredSlaveCandidate struct {
 	state ConnectionState
 	path  string
 }
 
-func selectBestSlaveConnectionState(connectionFilePath string) (
-	bestLive discoveredSlaveCandidate,
-	hasLive bool,
-	bestDead discoveredSlaveCandidate,
-	hasDead bool,
+func collectSlaveCandidates(connectionFilePath string) (
+	liveCandidates []discoveredSlaveCandidate,
+	deadCandidates []discoveredSlaveCandidate,
 	firstErr error,
 ) {
 	var candidatePaths []string
@@ -572,16 +637,6 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 		candidatePaths = append(candidatePaths, legacySlavePath)
 	}
 
-	isNewerCandidate := func(candidate discoveredSlaveCandidate, current discoveredSlaveCandidate) bool {
-		candidateTime := parseStateTimestamp(candidate.state.UpdatedAt)
-		currentTime := parseStateTimestamp(current.state.UpdatedAt)
-		if candidateTime.Equal(currentTime) {
-			return candidate.path < current.path
-		}
-		return candidateTime.After(currentTime)
-	}
-
-	var liveCandidates []discoveredSlaveCandidate
 	for _, candidatePath := range candidatePaths {
 		state, found, err := ReadConnectionState(candidatePath)
 		if err != nil {
@@ -599,25 +654,46 @@ func selectBestSlaveConnectionState(connectionFilePath string) (
 		candidate := discoveredSlaveCandidate{state: state, path: candidatePath}
 		if state.ProcessID > 0 && IsProcessAlive(state.ProcessID) {
 			liveCandidates = append(liveCandidates, candidate)
-		} else if !hasDead || isNewerCandidate(candidate, bestDead) {
-			bestDead = candidate
-			hasDead = true
+		} else {
+			deadCandidates = append(deadCandidates, candidate)
 		}
+	}
+
+	sortNewestFirst := func(candidates []discoveredSlaveCandidate) {
+		slices.SortFunc(candidates, func(first discoveredSlaveCandidate, second discoveredSlaveCandidate) int {
+			firstTime := parseStateTimestamp(first.state.UpdatedAt)
+			secondTime := parseStateTimestamp(second.state.UpdatedAt)
+			if firstTime.After(secondTime) {
+				return -1
+			}
+			if secondTime.After(firstTime) {
+				return 1
+			}
+			return strings.Compare(first.path, second.path)
+		})
+	}
+	sortNewestFirst(liveCandidates)
+	sortNewestFirst(deadCandidates)
+	return liveCandidates, deadCandidates, firstErr
+}
+
+func selectBestSlaveConnectionState(connectionFilePath string) (
+	bestLive discoveredSlaveCandidate,
+	hasLive bool,
+	bestDead discoveredSlaveCandidate,
+	hasDead bool,
+	firstErr error,
+) {
+	liveCandidates, deadCandidates, firstErr := collectSlaveCandidates(connectionFilePath)
+	if len(deadCandidates) > 0 {
+		bestDead = deadCandidates[0]
+		hasDead = true
 	}
 
 	if len(liveCandidates) == 1 {
 		bestLive = liveCandidates[0]
 		hasLive = true
 	} else if len(liveCandidates) > 1 {
-		slices.SortFunc(liveCandidates, func(first discoveredSlaveCandidate, second discoveredSlaveCandidate) int {
-			if isNewerCandidate(first, second) {
-				return -1
-			}
-			if isNewerCandidate(second, first) {
-				return 1
-			}
-			return 0
-		})
 		bestLive = liveCandidates[0]
 		hasLive = true
 		for _, candidate := range liveCandidates {

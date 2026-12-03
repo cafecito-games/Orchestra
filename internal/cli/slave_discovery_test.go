@@ -1,11 +1,18 @@
 package cli
 
 import (
+	"flag"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/tailscaleauth"
 )
@@ -56,4 +63,82 @@ func TestApplyDiscoveredMaster_ClearsStaleTokenAndTLSOnEndpointSwitch(t *testing
 	assert.Equal(t, "explicit-shared-token", explicitConfiguration.Token)
 	assert.Equal(t, "/tmp/explicit-ca.pem", explicitConfiguration.TLSCACert)
 	assert.Equal(t, explicitClient, explicitConfiguration.HTTPClient)
+}
+
+func TestOperatorConnection_CachesResolvedTargetAcrossSubsequentCalls(t *testing.T) {
+	homeDirectory := t.TempDir()
+	xdgDataHome := filepath.Join(t.TempDir(), "xdg-data")
+	lookupEnvironment := func(name string) (string, bool) {
+		switch name {
+		case "HOME":
+			return homeDirectory, true
+		case "XDG_DATA_HOME":
+			return xdgDataHome, true
+		default:
+			return "", false
+		}
+	}
+
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	_, err := localstate.WriteSlaveConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:  "http://100.77.10.50:8787",
+		AuthMode:  "token",
+		Token:     "master-a-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	flagSet := flag.NewFlagSet("orchestra task run", flag.ContinueOnError)
+	connection := registerOperatorFlags(flagSet, lookupEnvironment)
+	require.NoError(t, flagSet.Parse(nil))
+
+	firstEndpoint, firstToken, _, _, err := connection.resolvedTarget()
+	require.NoError(t, err)
+	assert.Equal(t, "http://100.77.10.50:8787", firstEndpoint)
+	assert.Equal(t, "master-a-token", firstToken)
+
+	// Start a healthy local Master B and publish it to connection.json while the CLI invocation is in flight.
+	masterBServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/healthz" {
+			http.NotFound(writer, request)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true,"service":"orchestra-master","protocolVersion":"1"}`))
+	}))
+	defer masterBServer.Close()
+
+	require.NoError(t, localstate.WriteConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:  masterBServer.URL,
+		AuthMode:  "token",
+		Token:     "master-b-token",
+		ProcessID: os.Getpid(),
+		Source:    localstate.ConnectionSourceMaster,
+	}))
+
+	// Concurrent subsequent calls (such as task run renewal + settlement) MUST remain pinned to Master A.
+	type resolvedOutcome struct {
+		endpoint string
+		token    string
+		err      error
+	}
+	outcomes := make([]resolvedOutcome, 8)
+	var waitGroup sync.WaitGroup
+	for index := range outcomes {
+		waitGroup.Go(func() {
+			endpoint, token, _, _, resolveErr := connection.resolvedTarget()
+			outcomes[index] = resolvedOutcome{
+				endpoint: endpoint,
+				token:    token,
+				err:      resolveErr,
+			}
+		})
+	}
+	waitGroup.Wait()
+	for _, outcome := range outcomes {
+		require.NoError(t, outcome.err)
+		assert.Equal(t, "http://100.77.10.50:8787", outcome.endpoint)
+		assert.Equal(t, "master-a-token", outcome.token)
+	}
 }

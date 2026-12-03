@@ -151,28 +151,34 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 
 	if configuration.ConnectionFilePath != "" && (!configuration.EndpointExplicit || !configuration.TokenExplicit || !configuration.TLSExplicit) {
-		if discoveredState, _, hasDiscoveredState, readErr := localstate.ResolveActiveConnectionStateWithFallback(
-			configuration.ConnectionFilePath,
-			configuration.LegacyConnectionFilePath,
-		); readErr == nil && hasDiscoveredState {
-			sameEndpoint := !configuration.EndpointExplicit || localstate.EndpointsMatch(
+		var discoveredState localstate.ConnectionState
+		var hasDiscoveredState bool
+		var readErr error
+		if configuration.EndpointExplicit {
+			discoveredState, _, hasDiscoveredState, readErr = localstate.FindMatchingConnectionState(
+				configuration.ConnectionFilePath,
+				configuration.LegacyConnectionFilePath,
 				configuration.Endpoint,
-				discoveredState.Endpoint,
 			)
+		} else {
+			discoveredState, _, hasDiscoveredState, readErr = localstate.ResolveActiveConnectionStateWithFallback(
+				configuration.ConnectionFilePath,
+				configuration.LegacyConnectionFilePath,
+			)
+		}
+		if readErr == nil && hasDiscoveredState {
 			if !configuration.EndpointExplicit && discoveredState.Endpoint != "" {
 				configuration.Endpoint = discoveredState.Endpoint
 			}
-			if sameEndpoint {
-				if !configuration.TokenExplicit && (discoveredState.Token != "" || strings.EqualFold(discoveredState.AuthMode, "tailscale")) {
-					configuration.Token = discoveredState.Token
+			if !configuration.TokenExplicit && (discoveredState.Token != "" || strings.EqualFold(discoveredState.AuthMode, "tailscale")) {
+				configuration.Token = discoveredState.Token
+			}
+			if !configuration.TLSExplicit {
+				if discoveredState.TLSCACert != "" {
+					tlsCACert = discoveredState.TLSCACert
 				}
-				if !configuration.TLSExplicit {
-					if discoveredState.TLSCACert != "" {
-						tlsCACert = discoveredState.TLSCACert
-					}
-					if discoveredState.TLSInsecure {
-						tlsInsecure = discoveredState.TLSInsecure
-					}
+				if discoveredState.TLSInsecure {
+					tlsInsecure = discoveredState.TLSInsecure
 				}
 			}
 		}
@@ -1173,33 +1179,46 @@ func (bridge *Bridge) resolveConnectionTarget() (string, string, *http.Client) {
 	httpClient := bridge.configuration.HTTPClient
 
 	hasConnectionFile := strings.TrimSpace(bridge.configuration.ConnectionFilePath) != ""
-	if hasConnectionFile && !bridge.configuration.TLSExplicit {
-		httpClient = nil
+	if hasConnectionFile {
+		if !bridge.configuration.EndpointExplicit {
+			endpoint = slave.DefaultEndpoint
+		}
+		if !bridge.configuration.TokenExplicit {
+			token = ""
+		}
+		if !bridge.configuration.TLSExplicit {
+			httpClient = &http.Client{}
+		}
 	}
 
 	if hasConnectionFile && (!bridge.configuration.EndpointExplicit || !bridge.configuration.TokenExplicit || !bridge.configuration.TLSExplicit) {
-		discovered, _, found, err := localstate.ResolveActiveConnectionStateWithFallback(
-			bridge.configuration.ConnectionFilePath,
-			bridge.configuration.LegacyConnectionFilePath,
-		)
-		if err == nil && found {
-			sameEndpoint := !bridge.configuration.EndpointExplicit || localstate.EndpointsMatch(
+		var discovered localstate.ConnectionState
+		var found bool
+		var err error
+		if bridge.configuration.EndpointExplicit {
+			discovered, _, found, err = localstate.FindMatchingConnectionState(
+				bridge.configuration.ConnectionFilePath,
+				bridge.configuration.LegacyConnectionFilePath,
 				endpoint,
-				discovered.Endpoint,
 			)
+		} else {
+			discovered, _, found, err = localstate.ResolveActiveConnectionStateWithFallback(
+				bridge.configuration.ConnectionFilePath,
+				bridge.configuration.LegacyConnectionFilePath,
+			)
+		}
+		if err == nil && found {
 			if !bridge.configuration.EndpointExplicit && discovered.Endpoint != "" {
 				endpoint = discovered.Endpoint
 			}
-			if sameEndpoint {
-				if !bridge.configuration.TokenExplicit {
-					token = discovered.Token
-				}
-				if !bridge.configuration.TLSExplicit {
-					if discoveredClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0); tlsErr == nil {
-						httpClient = discoveredClient
-					} else {
-						httpClient = &http.Client{}
-					}
+			if !bridge.configuration.TokenExplicit {
+				token = discovered.Token
+			}
+			if !bridge.configuration.TLSExplicit {
+				if discoveredClient, tlsErr := protocol.BuildHTTPClient(discovered.TLSCACert, discovered.TLSInsecure, 0); tlsErr == nil {
+					httpClient = discoveredClient
+				} else {
+					httpClient = &http.Client{}
 				}
 			}
 		}

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -23,10 +24,20 @@ import (
 
 const operatorRequestTimeout = 30 * time.Second
 
+type cachedOperatorTarget struct {
+	once        sync.Once
+	endpoint    string
+	token       string
+	tlsCACert   string
+	tlsInsecure bool
+	err         error
+}
+
 type operatorConnectionFlags struct {
 	flagSet                 *flag.FlagSet
 	rawLookupEnvironment    func(string) (string, bool)
 	profileApplied          *bool
+	resolvedState           *cachedOperatorTarget
 	endpointFromEnvironment string
 	tokenFromEnvironment    string
 	tlsExplicitEnvironment  bool
@@ -68,6 +79,7 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 		flagSet:                 flagSet,
 		rawLookupEnvironment:    lookupEnvironment,
 		profileApplied:          &applied,
+		resolvedState:           &cachedOperatorTarget{},
 		endpointFromEnvironment: endpointFromEnvironment,
 		tokenFromEnvironment:    tokenFromEnvironment,
 		tlsExplicitEnvironment:  defaultTLSCACert != "" || tlsInsecureFromEnvironment != "",
@@ -83,6 +95,24 @@ func registerOperatorFlags(flagSet *flag.FlagSet, lookupEnvironment func(string)
 }
 
 func (connection operatorConnectionFlags) resolvedTarget() (string, string, string, bool, error) {
+	if connection.resolvedState == nil {
+		return connection.computeResolvedTarget()
+	}
+	connection.resolvedState.once.Do(func() {
+		connection.resolvedState.endpoint,
+			connection.resolvedState.token,
+			connection.resolvedState.tlsCACert,
+			connection.resolvedState.tlsInsecure,
+			connection.resolvedState.err = connection.computeResolvedTarget()
+	})
+	return connection.resolvedState.endpoint,
+		connection.resolvedState.token,
+		connection.resolvedState.tlsCACert,
+		connection.resolvedState.tlsInsecure,
+		connection.resolvedState.err
+}
+
+func (connection operatorConnectionFlags) computeResolvedTarget() (string, string, string, bool, error) {
 	if connection.flagSet != nil && connection.profileApplied != nil && !*connection.profileApplied {
 		cliFlags := map[string]bool{}
 		connection.flagSet.Visit(func(visited *flag.Flag) {
@@ -123,28 +153,31 @@ func (connection operatorConnectionFlags) resolvedTarget() (string, string, stri
 		if !explicitFlags["connection-file"] {
 			fallbackConnectionFile = localstate.ResolveLegacyHomeConnectionFilePath(connection.rawLookupEnvironment)
 		}
-		if discovered, _, found, readErr := localstate.ResolveActiveConnectionStateWithFallback(connectionFilePath, fallbackConnectionFile); readErr == nil && found {
+		var discovered localstate.ConnectionState
+		var found bool
+		var readErr error
+		if endpointExplicit {
 			comparableEndpoint := endpoint
-			if endpointExplicit {
-				if normalizedBaseURL, baseErr := resolveHTTPBaseURL(endpoint); baseErr == nil {
-					comparableEndpoint = normalizedBaseURL
-				}
+			if normalizedBaseURL, baseErr := resolveHTTPBaseURL(endpoint); baseErr == nil {
+				comparableEndpoint = normalizedBaseURL
 			}
-			sameEndpoint := !endpointExplicit || localstate.EndpointsMatch(comparableEndpoint, discovered.Endpoint)
+			discovered, _, found, readErr = localstate.FindMatchingConnectionState(connectionFilePath, fallbackConnectionFile, comparableEndpoint)
+		} else {
+			discovered, _, found, readErr = localstate.ResolveActiveConnectionStateWithFallback(connectionFilePath, fallbackConnectionFile)
+		}
+		if readErr == nil && found {
 			if !endpointExplicit && strings.TrimSpace(discovered.Endpoint) != "" {
 				endpoint = strings.TrimSpace(discovered.Endpoint)
 			}
-			if sameEndpoint {
-				if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
-					token = strings.TrimSpace(discovered.Token)
+			if !tokenExplicit && (strings.TrimSpace(discovered.Token) != "" || strings.EqualFold(discovered.AuthMode, "tailscale")) {
+				token = strings.TrimSpace(discovered.Token)
+			}
+			if !tlsExplicit {
+				if strings.TrimSpace(discovered.TLSCACert) != "" {
+					tlsCACert = strings.TrimSpace(discovered.TLSCACert)
 				}
-				if !tlsExplicit {
-					if strings.TrimSpace(discovered.TLSCACert) != "" {
-						tlsCACert = strings.TrimSpace(discovered.TLSCACert)
-					}
-					if discovered.TLSInsecure {
-						tlsInsecure = true
-					}
+				if discovered.TLSInsecure {
+					tlsInsecure = true
 				}
 			}
 		}

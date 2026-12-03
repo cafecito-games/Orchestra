@@ -22,6 +22,7 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
+	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/store"
 )
 
@@ -1104,4 +1105,46 @@ func TestInvokePostArtifact_PinsTargetSessionAcrossFailover(t *testing.T) {
 	cancelBridge()
 	<-loopDone
 	assert.Equal(t, int32(0), masterBUploads.Load(), "Master B must never receive Master A's upload grant or artifact")
+}
+
+func TestBridgeDropsWithdrawnSlaveEndpointAndTokenOnReconnect(t *testing.T) {
+	temporaryHome := t.TempDir()
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	connectionFilePath := localstate.ResolveConnectionFilePath(lookupEnvironment)
+	require.NotEmpty(t, connectionFilePath)
+
+	_, err := localstate.WriteSlaveConnectionState(connectionFilePath, localstate.ConnectionState{
+		Endpoint:    "https://100.77.10.50:8787",
+		AuthMode:    "token",
+		Token:       "withdrawn-slave-token",
+		TLSInsecure: true,
+		ProcessID:   os.Getpid(),
+		Source:      localstate.ConnectionSourceSlave,
+	})
+	require.NoError(t, err)
+
+	configuration, err := ParseConfiguration(nil, lookupEnvironment)
+	require.NoError(t, err)
+	bridge := NewBridge(configuration)
+
+	initialEndpoint, initialToken, initialClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, "https://100.77.10.50:8787", initialEndpoint)
+	assert.Equal(t, "withdrawn-slave-token", initialToken)
+	require.NotNil(t, initialClient)
+
+	// Slave disconnects and removes its discovery record.
+	require.NoError(t, localstate.RemoveSlaveConnectionState(connectionFilePath, os.Getpid()))
+
+	afterEndpoint, afterToken, afterClient := bridge.resolveConnectionTarget()
+	assert.Equal(t, slave.DefaultEndpoint, afterEndpoint, "must drop withdrawn remote slave endpoint")
+	assert.Empty(t, afterToken, "must drop withdrawn remote slave bearer token")
+	require.NotNil(t, afterClient)
+	if transport, ok := afterClient.Transport.(*http.Transport); ok && transport != nil && transport.TLSClientConfig != nil {
+		assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
+	}
 }

@@ -2175,6 +2175,34 @@ func TestCLIOperatorReverseProxyPrefixAndXDGUpgradeFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEqual(t, legacyMaster.BaseURL, explicitMCPConfig.Endpoint)
 	assert.Empty(t, explicitMCPConfig.Token)
+
+	// 3. When a DIFFERENT Master B is live under XDG_DATA_HOME, passing --endpoint <legacyMasterA>
+	// without --token still discovers legacyMasterA's credentials via FindMatchingConnectionState.
+	xdgMasterPath := filepath.Join(upgradeXDGData, "orchestra", "connection.json")
+	xdgMasterB, err := orchestrator.StartMaster(t.Context(), orchestrator.Configuration{
+		ListenAddress:      "127.0.0.1:0",
+		ListenExplicit:     true,
+		AuthMode:           "token",
+		Token:              "xdg-master-b-token",
+		TokenExplicit:      true,
+		DataDirectory:      filepath.Join(t.TempDir(), "xdg-master-b-state"),
+		ConnectionFilePath: xdgMasterPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = xdgMasterB.Shutdown(t.Context())
+	})
+
+	stdout.Reset()
+	stderr.Reset()
+	exitCode = cli.Run(t.Context(), []string{"status", "--endpoint", legacyMaster.BaseURL}, nil, &stdout, &stderr, upgradeLookup)
+	require.Equal(t, 0, exitCode, stderr.String())
+	assert.Contains(t, stdout.String(), "Orchestra Master")
+
+	matchedMCPConfig, err := mcpbridge.ParseConfiguration([]string{"--endpoint", legacyMaster.BaseURL}, upgradeLookup)
+	require.NoError(t, err)
+	assert.Equal(t, legacyMaster.BaseURL, matchedMCPConfig.Endpoint)
+	assert.Equal(t, legacyMaster.Token, matchedMCPConfig.Token)
 }
 
 func TestCLIOperatorTLSInsecureFalseOverridesDiscoveredInsecure(t *testing.T) {
