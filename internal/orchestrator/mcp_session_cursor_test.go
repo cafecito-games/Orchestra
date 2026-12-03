@@ -538,6 +538,7 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 		map[string]any{
 			"threadId":            threadID,
 			"eventCursor":         savedCursor,
+			"eventTypes":          []string{"room.message_posted"},
 			"timeoutMilliseconds": 200,
 		},
 	)
@@ -564,6 +565,7 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 		"wait_for_activity",
 		map[string]any{
 			"eventCursor":         savedCursor,
+			"eventTypes":          []string{"room.message_posted"},
 			"timeoutMilliseconds": 0,
 		},
 	)
@@ -585,6 +587,7 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 		map[string]any{
 			"threadId": threadID,
 			"cursor":   savedCursor,
+			"types":    []string{"room.message_posted"},
 		},
 	)
 	require.Equal(t, http.StatusOK, eventsResponse.StatusCode, string(eventsBody))
@@ -614,6 +617,7 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 		map[string]any{
 			"threadId":            threadID,
 			"eventCursor":         resumedWait.EventCursor,
+			"eventTypes":          []string{"room.message_posted"},
 			"timeoutMilliseconds": 200,
 		},
 	)
@@ -914,5 +918,98 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		})
 		require.NoError(t, resumeGrantErr)
 		assert.NotEmpty(t, resumedGrant.EventCursor)
+	})
+
+	t.Run("distinct client IDs ending with colon keep distinct reader keys and cannot reuse each other's cursors", func(t *testing.T) {
+		alphaColonCaller := CallerIdentity{
+			Kind:      "orchestrator-client",
+			ClientID:  "alpha:",
+			SessionID: "sess-alpha-colon",
+		}
+		betaColonCaller := CallerIdentity{
+			Kind:      "orchestrator-client",
+			ClientID:  "beta:",
+			SessionID: "sess-beta-colon",
+		}
+
+		alphaReaderKey := eventCursorReaderKey(alphaColonCaller, "orchestrator-client:default")
+		betaReaderKey := eventCursorReaderKey(betaColonCaller, "orchestrator-client:default")
+		assert.Equal(t, "orchestrator-client:alpha:", alphaReaderKey)
+		assert.Equal(t, "orchestrator-client:beta:", betaReaderKey)
+		assert.NotEqual(t, alphaReaderKey, betaReaderKey)
+
+		alphaWait, alphaWaitErr := service.WaitForActivity(t.Context(), alphaColonCaller, WaitForActivityInput{
+			ThreadID:            threadAlpha.ID,
+			TimeoutMilliseconds: 0,
+		})
+		require.NoError(t, alphaWaitErr)
+		require.NotEmpty(t, alphaWait.EventCursor)
+
+		decodedPayload, decodeErr := protocol.DecodeEventCursorPayload(alphaWait.EventCursor, threadAlpha.ID)
+		require.NoError(t, decodeErr)
+		assert.Equal(t, "orchestrator-client:alpha:", decodedPayload.ReaderKey)
+
+		// Unattached beta: session must be rejected when passing alpha:'s cursor.
+		_, betaWaitErr := service.WaitForActivity(t.Context(), betaColonCaller, WaitForActivityInput{
+			ThreadID:            threadAlpha.ID,
+			EventCursor:         alphaWait.EventCursor,
+			TimeoutMilliseconds: 0,
+		})
+		assertOperationErrorCodeValue(t, betaWaitErr, "invalid_request")
+		assert.Contains(t, betaWaitErr.Error(), "another caller")
+
+		_, betaEventsErr := service.GetThreadEvents(betaColonCaller, GetThreadEventsInput{
+			ThreadID: threadAlpha.ID,
+			Cursor:   alphaWait.EventCursor,
+		})
+		assertOperationErrorCodeValue(t, betaEventsErr, "invalid_request")
+		assert.Contains(t, betaEventsErr.Error(), "another caller")
+	})
+
+	t.Run("authenticated Tailscale caller cannot resume cursor from pre-upgrade attachment missing principal metadata", func(t *testing.T) {
+		legacyThread, _, legacyErr := service.CreateThread(aliceSessionOne, CreateThreadInput{
+			Title:  "Pre-Upgrade Legacy Attachment Thread",
+			Attach: false,
+		})
+		require.NoError(t, legacyErr)
+
+		// Simulate a pre-upgrade persisted attachment record without PrincipalKind/PrincipalID.
+		legacyClientID := "sess-legacy-alice"
+		mutateStore(t, openedStore, func(state *store.State, _ *store.Mutation) error {
+			state.Attachments["attach-legacy-1"] = protocol.ThreadAttachment{
+				ID:              "attach-legacy-1",
+				ThreadID:        legacyThread.ID,
+				ClientID:        legacyClientID,
+				SessionID:       legacyClientID,
+				Status:          "attached",
+				LastHeartbeatAt: nowText,
+				CreatedAt:       nowText,
+				UpdatedAt:       nowText,
+			}
+			return nil
+		})
+
+		legacyCursor, encodeErr := protocol.EncodeEventCursor(legacyThread.ID, "orchestrator-client:"+legacyClientID, 0)
+		require.NoError(t, encodeErr)
+
+		// Bob (an authenticated Tailscale user) attaches to the thread, displacing the pre-upgrade attachment.
+		_, _, bobAttachErr := service.AttachThread(bobSession, AttachThreadInput{ThreadID: legacyThread.ID})
+		require.NoError(t, bobAttachErr)
+
+		// Fail-closed: Bob must NOT be allowed to resume the pre-upgrade attachment's cursor.
+		_, bobWaitErr := service.WaitForActivity(t.Context(), bobSession, WaitForActivityInput{
+			ThreadID:            legacyThread.ID,
+			EventCursor:         legacyCursor,
+			TimeoutMilliseconds: 0,
+		})
+		assertOperationErrorCodeValue(t, bobWaitErr, "invalid_request")
+		assert.Contains(t, bobWaitErr.Error(), "another caller")
+
+		_, bobEventsErr := service.GetThreadEvents(bobSession, GetThreadEventsInput{
+			ThreadID: legacyThread.ID,
+			Cursor:   legacyCursor,
+		})
+		assertOperationErrorCodeValue(t, bobEventsErr, "invalid_request")
+		assert.Contains(t, bobEventsErr.Error(), "another caller")
 	})
 }

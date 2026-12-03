@@ -450,11 +450,28 @@ func (service *Service) WaitForActivity(
 }
 
 func eventCursorReaderKey(caller CallerIdentity, fallback string) string {
-	readerKey := caller.SourceKey()
-	if readerKey == "" || strings.HasSuffix(readerKey, ":") {
-		return fallback
+	switch caller.Kind {
+	case "orchestrator-client":
+		if caller.ClientID == "" {
+			return fallback
+		}
+		return "orchestrator-client:" + caller.ClientID
+	case "run":
+		if caller.RunID == "" {
+			return fallback
+		}
+		return "run:" + caller.RunID
+	case "operator":
+		if caller.OperatorID != "" {
+			return "operator:" + caller.OperatorID
+		}
+		return "operator:cli"
+	default:
+		if caller.Kind == "" {
+			return fallback
+		}
+		return caller.Kind
 	}
-	return readerKey
 }
 
 func decodeThreadEventCursor(
@@ -517,13 +534,16 @@ func canResumeCoordinatorEventCursor(
 		if priorAttachment.GrantID != caller.GrantID {
 			return false
 		}
-		if priorAttachment.PrincipalKind != "" && caller.PrincipalKind != "" {
-			if priorAttachment.PrincipalKind != caller.PrincipalKind || priorAttachment.PrincipalID != caller.PrincipalID {
-				return false
-			}
+		if priorAttachment.PrincipalKind != caller.PrincipalKind || priorAttachment.PrincipalID != caller.PrincipalID {
+			return false
 		}
 		return true
 	}
 
-	return caller.GrantID == "" && caller.Scope == nil
+	if caller.GrantID != "" || caller.Scope != nil {
+		return false
+	}
+	return caller.PrincipalKind == "" ||
+		caller.PrincipalKind == protocol.PrincipalKindLocal ||
+		caller.PrincipalKind == protocol.PrincipalKindToken
 }

@@ -246,13 +246,6 @@ func (service *Service) AttachThread(
 			if existing.ClientID == clientID && existing.SessionID == sessionID {
 				existing.LastHeartbeatAt = nowText
 				existing.UpdatedAt = nowText
-				if existing.PrincipalKind == "" {
-					existing.PrincipalKind = caller.PrincipalKind
-					existing.PrincipalID = caller.PrincipalID
-				}
-				if existing.GrantID == "" {
-					existing.GrantID = caller.GrantID
-				}
 				state.Attachments[attachmentID] = existing
 				attached = existing
 				stream := state.EventStreams[input.ThreadID]
