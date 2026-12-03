@@ -537,6 +537,7 @@ type mcpSessionBindingEntry struct {
 	identity        mcpSessionBinding
 	activeRequests  int
 	expired         bool
+	closing         bool
 	timerGeneration uint64
 	idleTimer       *time.Timer
 }
@@ -832,9 +833,17 @@ func wrapMCPHTTPHandler(
 			current.expired = true
 			current.idleTimer = nil
 			current.timerGeneration++
+			if closeSession != nil {
+				current.closing = true
+			}
 			bindingsMutex.Unlock()
 			if closeSession != nil {
 				closeSession(sessionID)
+				bindingsMutex.Lock()
+				if existing, ok := sessionBindings[sessionID]; ok && existing == current {
+					existing.closing = false
+				}
+				bindingsMutex.Unlock()
 			}
 		})
 	}
@@ -851,6 +860,9 @@ func wrapMCPHTTPHandler(
 		live := liveSessionSet()
 		for existingSessionID, existingEntry := range sessionBindings {
 			if existingSessionID == createdSessionID || existingEntry.activeRequests > 0 {
+				continue
+			}
+			if existingEntry.closing {
 				continue
 			}
 			if _, active := live[existingSessionID]; !active {
@@ -884,6 +896,7 @@ func wrapMCPHTTPHandler(
 		if sessionID == "" {
 			return
 		}
+		var targetEntry *mcpSessionBindingEntry
 		bindingsMutex.Lock()
 		if entry, exists := sessionBindings[sessionID]; exists {
 			if entry.activeRequests > 0 {
@@ -895,14 +908,26 @@ func wrapMCPHTTPHandler(
 				entry.idleTimer = nil
 			}
 			entry.timerGeneration++
+			targetEntry = entry
 		} else {
-			sessionBindings[sessionID] = &mcpSessionBindingEntry{
+			targetEntry = &mcpSessionBindingEntry{
 				expired: true,
 			}
+			sessionBindings[sessionID] = targetEntry
+		}
+		if closeSession != nil {
+			targetEntry.closing = true
 		}
 		bindingsMutex.Unlock()
 		if closeSession != nil {
-			go closeSession(sessionID)
+			go func() {
+				closeSession(sessionID)
+				bindingsMutex.Lock()
+				if existing, exists := sessionBindings[sessionID]; exists && existing == targetEntry {
+					existing.closing = false
+				}
+				bindingsMutex.Unlock()
+			}()
 		}
 	}
 
@@ -994,18 +1019,19 @@ func wrapMCPHTTPHandler(
 				boundEntry.timerGeneration++
 			}
 			bindingsMutex.Unlock()
-		} else {
-			if request.Method == http.MethodPost {
-				boundEntry.activeRequests++
-				if boundEntry.idleTimer != nil {
-					boundEntry.idleTimer.Stop()
-					boundEntry.idleTimer = nil
-				}
-				boundEntry.timerGeneration++
-				trackedEntry = boundEntry
-			}
-			bindingsMutex.Unlock()
+			writeSessionExpired(writer, sessionID)
+			return
 		}
+		if request.Method == http.MethodPost {
+			boundEntry.activeRequests++
+			if boundEntry.idleTimer != nil {
+				boundEntry.idleTimer.Stop()
+				boundEntry.idleTimer = nil
+			}
+			boundEntry.timerGeneration++
+			trackedEntry = boundEntry
+		}
+		bindingsMutex.Unlock()
 
 		if trackedEntry != nil {
 			defer func() {

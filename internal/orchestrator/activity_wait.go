@@ -200,11 +200,8 @@ func (service *Service) WaitForActivity(
 				roomHead := state.RoomHeads[threadID]
 				snapshot.RoomHeadSequence = roomHead.HeadSequence
 				allRoomMessages := state.RoomMessages[threadID]
-				visibleRoomMessageIDs := map[string]bool{}
+				matchingEventRoomMessageIDs := map[string]bool{}
 				for _, entry := range allRoomMessages {
-					if entry.Sequence <= roomBaselineSequence {
-						continue
-					}
 					if caller.Kind == "run" && !protocol.InstanceSubscribesToRoomChannel(callerRoomChannels, entry.Channel) {
 						continue
 					}
@@ -214,7 +211,10 @@ func (service *Service) WaitForActivity(
 					if !protocol.MatchesLabelFilters(entry.Labels, labelFilters) {
 						continue
 					}
-					visibleRoomMessageIDs[entry.ID] = true
+					matchingEventRoomMessageIDs[entry.ID] = true
+					if entry.Sequence <= roomBaselineSequence {
+						continue
+					}
 					if len(snapshot.RoomMessages) >= limit {
 						continue
 					}
@@ -258,13 +258,19 @@ func (service *Service) WaitForActivity(
 					if entry.Sequence <= eventBaselineSequence {
 						continue
 					}
-					if len(labelFilters) > 0 && entry.Type == "room.message_posted" && entry.MessageID != "" && !visibleRoomMessageIDs[entry.MessageID] {
-						lastScanned = entry.Sequence
-						continue
+					if entry.Type == "room.message_posted" && entry.MessageID != "" {
+						if len(labelFilters) > 0 && !matchingEventRoomMessageIDs[entry.MessageID] {
+							lastScanned = entry.Sequence
+							continue
+						}
+						if caller.Scope != nil && !matchingEventRoomMessageIDs[entry.MessageID] {
+							lastScanned = entry.Sequence
+							continue
+						}
 					}
 					if caller.Kind == "run" {
 						if entry.Type == "room.message_posted" {
-							if entry.MessageID != "" && !visibleRoomMessageIDs[entry.MessageID] {
+							if entry.MessageID != "" && !matchingEventRoomMessageIDs[entry.MessageID] {
 								if channelValue, hasChannel := entry.Detail["channel"].(string); hasChannel &&
 									!protocol.InstanceSubscribesToRoomChannel(callerRoomChannels, channelValue) {
 									lastScanned = entry.Sequence

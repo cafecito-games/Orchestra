@@ -672,6 +672,77 @@ func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
 	require.NoError(t, json.Unmarshal(followUpRPC.Result.StructuredContent, &followUpWait))
 	require.Len(t, followUpWait.Events, 1)
 	assert.Equal(t, postFour.Message.ID, followUpWait.Events[0].MessageID)
+
+	// 6. Cursor handoff with labels + eventTypes:["room.message_posted"] and omitted afterRoomSequence
+	// must still return matching labeled room events committed while disconnected.
+	cursorBeforeLabeled, err := service.WaitForActivity(t.Context(), CallerIdentity{
+		Kind:          "orchestrator-client",
+		ClientID:      secondSessionID,
+		SessionID:     secondSessionID,
+		PrincipalKind: protocol.PrincipalKindLocal,
+		PrincipalID:   "local",
+	}, WaitForActivityInput{
+		ThreadID:            threadID,
+		TimeoutMilliseconds: 0,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, cursorBeforeLabeled.EventCursor)
+
+	time.Sleep(650 * time.Millisecond)
+
+	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       threadID,
+		IdempotencyKey: "room-event-5-other-label",
+		Kind:           "finding",
+		Labels:         map[string]string{"topic": "docs"},
+		Body:           "Non-matching label message while disconnected",
+	})
+	require.NoError(t, err)
+	labeledBuildPost, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       threadID,
+		IdempotencyKey: "room-event-6-build-label",
+		Kind:           "finding",
+		Labels:         map[string]string{"topic": "build"},
+		Body:           "Matching build label message while disconnected",
+	})
+	require.NoError(t, err)
+
+	thirdSessionID := initializeMCPHTTPSession(t, mcpEndpoint, "")
+	require.NotEqual(t, secondSessionID, thirdSessionID)
+	attachThirdResp, attachThirdRPC, attachThirdBody := callMCPHTTPTool(
+		t,
+		mcpEndpoint,
+		thirdSessionID,
+		"",
+		11,
+		"attach_thread",
+		map[string]any{"threadId": threadID},
+	)
+	require.Equal(t, http.StatusOK, attachThirdResp.StatusCode, string(attachThirdBody))
+	require.False(t, attachThirdRPC.Result.IsError, string(attachThirdBody))
+
+	labeledWaitResp, labeledWaitRPC, labeledWaitBody := callMCPHTTPTool(
+		t,
+		mcpEndpoint,
+		thirdSessionID,
+		"",
+		12,
+		"wait_for_activity",
+		map[string]any{
+			"threadId":            threadID,
+			"eventCursor":         cursorBeforeLabeled.EventCursor,
+			"labels":              []string{"topic=build"},
+			"eventTypes":          []string{"room.message_posted"},
+			"timeoutMilliseconds": 100,
+		},
+	)
+	require.Equal(t, http.StatusOK, labeledWaitResp.StatusCode, string(labeledWaitBody))
+	require.False(t, labeledWaitRPC.Result.IsError, string(labeledWaitBody))
+	var labeledWait WaitForActivityResult
+	require.NoError(t, json.Unmarshal(labeledWaitRPC.Result.StructuredContent, &labeledWait))
+	assert.False(t, labeledWait.TimedOut)
+	require.Len(t, labeledWait.Events, 1)
+	assert.Equal(t, labeledBuildPost.Message.ID, labeledWait.Events[0].MessageID)
 }
 
 func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
@@ -2166,6 +2237,40 @@ func TestWrapMCPHTTPHandler_CancelledInitializeClosesOrphanedSession(t *testing.
 		var followErr testMCPErrorEnvelope
 		require.NoError(t, json.Unmarshal(followRec.Body.Bytes(), &followErr))
 		assert.Equal(t, "session_expired", followErr.Error.Code)
+	})
+
+	t.Run("expired and pruned session ID returns 404 directly without calling inner handler on GET SSE", func(t *testing.T) {
+		innerInvokedOnPrunedGET := false
+		prunedStub := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.Method == http.MethodGet && request.Header.Get("Mcp-Session-Id") == "sess-pruned" {
+				innerInvokedOnPrunedGET = true
+				// Simulate a stale transport map entry that would otherwise return 200+EOF on SSE GET.
+				writer.Header().Set("Content-Type", "text/event-stream")
+				writer.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Error(writer, "session not found", http.StatusNotFound)
+		})
+
+		prunedWrapped, _, _, prunedClear := wrapMCPHTTPHandler(
+			prunedStub,
+			50*time.Millisecond,
+			func() map[string]struct{} { return map[string]struct{}{} },
+			nil,
+		)
+		defer prunedClear()
+
+		getReq := httptest.NewRequestWithContext(withAuthContext(t.Context(), auth), http.MethodGet, "/mcp", nil)
+		getReq.Header.Set("Accept", "text/event-stream")
+		getReq.Header.Set("Mcp-Session-Id", "sess-pruned")
+		getRec := httptest.NewRecorder()
+		prunedWrapped.ServeHTTP(getRec, getReq)
+
+		assert.False(t, innerInvokedOnPrunedGET, "wrapper must short-circuit unknown/pruned non-live session before invoking inner handler")
+		require.Equal(t, http.StatusNotFound, getRec.Code, getRec.Body.String())
+		var getErr testMCPErrorEnvelope
+		require.NoError(t, json.Unmarshal(getRec.Body.Bytes(), &getErr))
+		assert.Equal(t, "session_expired", getErr.Error.Code)
 	})
 }
 
