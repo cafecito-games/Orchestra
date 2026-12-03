@@ -383,10 +383,21 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 					}
 					if allocation, hasAllocation := state.ActiveAllocationForInstance(placementInstanceID); hasAllocation {
 						if node, nodeExists := state.Nodes[allocation.NodeID]; nodeExists {
-							hostPolicy := nodeHarnessApprovalPolicy(node, allocation.HarnessID)
-							if !protocol.ApprovalPolicyPermits(hostPolicy, effectiveTaskPolicy) {
+							profile, hasProfile := nodeHarnessProfile(node, allocation.HarnessID)
+							hostPolicy := protocol.NormalizeApprovalPolicy(profile.ApprovalPolicy)
+							if !hasProfile || !protocol.ApprovalPolicyPermits(hostPolicy, effectiveTaskPolicy) {
 								return invalidRequest(fmt.Sprintf(
 									"task[%d] requested approvalPolicy %q exceeds node %s harness %s ceiling %q",
+									index,
+									effectiveTaskPolicy,
+									allocation.NodeID,
+									allocation.HarnessID,
+									hostPolicy,
+								))
+							}
+							if !protocol.HarnessProfilePermitsApprovalPolicy(profile, effectiveTaskPolicy) {
+								return invalidRequest(fmt.Sprintf(
+									"task[%d] requested approvalPolicy %q differs from node %s harness %s default %q and worker does not support per-run approvalPolicy overrides",
 									index,
 									effectiveTaskPolicy,
 									allocation.NodeID,

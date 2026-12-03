@@ -258,27 +258,33 @@ func TestACPDriver_CodexAutoReadOnlyWorkspaceApprovesVerificationAndEscalatesEdi
 	adapterScript := `#!/bin/sh
 echo "env:$INITIAL_AGENT_MODE" > "` + modeRecordPath + `"
 while IFS= read -r line; do
-  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  request_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}},"agentInfo":{"name":"codex-acp","version":"2.5.0"}}}\n' "$req_id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}},"agentInfo":{"name":"codex-acp","version":"2.5.0"}}}\n' "$request_id"
       ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-ro","configOptions":[{"id":"mode","type":"select","currentValue":"agent","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$req_id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-ro","configOptions":[{"id":"mode","type":"select","currentValue":"agent","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$request_id"
       ;;
     *'"method":"session/set_config_option"'*)
       echo "cfg:$line" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$req_id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"mode","type":"select","currentValue":"read-only","options":[{"value":"read-only"},{"value":"agent"},{"value":"agent-full-access"}]}]}}\n' "$request_id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute"},"options":[{"optionId":"opt-allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-once","name":"Reject","kind":"reject_once"}]}}\n'
-      IFS= read -r permResp1
-      echo "resp1:$permResp1" >> "` + modeRecordPath + `"
-      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
-      IFS= read -r permResp2
-      echo "resp2:$permResp2" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-exec","title":"go test ./...","kind":"execute"},"options":[{"optionId":"opt-allow-exec","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-exec","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_1
+      echo "resp1:$permission_response_1" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":102,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-mcp-read","title":"orchestra_hub:read_room","kind":"other"},"options":[{"optionId":"opt-allow-mcp","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-mcp","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_2
+      echo "resp2:$permission_response_2" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":103,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-write-grant","title":"Approve additional permissions","kind":"other","rawInput":{"additionalPermissions":{"fileSystem":{"write":["/repo"]}}}},"options":[{"optionId":"opt-allow-grant","name":"Allow once","kind":"allow_once"},{"optionId":"opt-reject-grant","name":"Reject","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_3
+      echo "resp3:$permission_response_3" >> "` + modeRecordPath + `"
+      printf '{"jsonrpc":"2.0","id":104,"method":"session/request_permission","params":{"sessionId":"sess-ro","toolCall":{"toolCallId":"tc-edit","title":"write main.go","kind":"edit"},"options":[{"optionId":"opt-allow-edit","name":"Allow edit","kind":"allow_once"},{"optionId":"opt-reject-edit","name":"Reject edit","kind":"reject_once"}]}}\n'
+      IFS= read -r permission_response_4
+      echo "resp4:$permission_response_4" >> "` + modeRecordPath + `"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ro","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"verified clean"}}}}\n'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$req_id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$request_id"
       ;;
   esac
 done
@@ -305,6 +311,7 @@ done
 	})
 
 	var escalatedTitles []string
+	var emittedPermissionRequestedTitles []string
 	var startedSelection protocol.RunTransportSelection
 	result, err := runner.Execute(t.Context(), Invocation{
 		Run: protocol.Run{
@@ -319,20 +326,33 @@ done
 		Started: func(selection protocol.RunTransportSelection) {
 			startedSelection = selection
 		},
+		Events: func(event protocol.HarnessEvent) {
+			if event.Type == "permission.requested" {
+				emittedPermissionRequestedTitles = append(emittedPermissionRequestedTitles, event.Title)
+			}
+		},
 		Permission: func(_ context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
 			escalatedTitles = append(escalatedTitles, request.Title)
-			return acp.PermissionDecision{OptionID: "opt-reject-edit"}, nil
+			for _, option := range request.Options {
+				if option.Kind == "reject-once" {
+					return acp.PermissionDecision{OptionID: option.ID}, nil
+				}
+			}
+			return acp.PermissionDecision{}, errors.New("no reject option")
 		},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "verified clean", result)
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, startedSelection.ApprovalPolicy)
-	assert.Equal(t, []string{"write main.go"}, escalatedTitles)
+	assert.Equal(t, []string{"Approve additional permissions", "write main.go"}, escalatedTitles)
+	assert.Equal(t, []string{"Approve additional permissions", "write main.go"}, emittedPermissionRequestedTitles)
 
 	recordedBytes, readErr := os.ReadFile(modeRecordPath)
 	require.NoError(t, readErr)
 	recordedText := string(recordedBytes)
 	assert.Contains(t, recordedText, "env:read-only")
-	assert.Contains(t, recordedText, `"optionId":"opt-allow-once"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-allow-exec"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-allow-mcp"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-reject-grant"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-edit"`)
 }

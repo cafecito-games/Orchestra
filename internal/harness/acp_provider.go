@@ -8,6 +8,7 @@ import (
 type ACPProvider struct {
 	Environment          func(approvalPolicy string) []string
 	Configuration        func(run protocol.Run, approvalPolicy string) []acp.ConfigurationSelection
+	LocalPermission      func(approvalPolicy string) acp.LocalPermissionHandler
 	Permission           func(approvalPolicy string, fallback PermissionHandler) PermissionHandler
 	RequireMCPConnection bool
 	NativeBinaryVariable string

@@ -22,13 +22,13 @@ func registerTestLiveNode(
 	nodeID string,
 	workspaceRoot string,
 	harnesses []protocol.HarnessProfile,
-) {
+) <-chan protocol.MasterControlMessage {
 	t.Helper()
 	nowText := time.Now().UTC().Format(time.RFC3339Nano)
 	instanceCapacity := 4
 	activeInstances := 0
 
-	connectMockSlaveNode(t, httpServer, service, protocol.ComputeNode{
+	_, inboundMessages := connectMockSlaveNode(t, httpServer, service, protocol.ComputeNode{
 		ID:               nodeID,
 		Name:             nodeID,
 		Kind:             "local",
@@ -56,6 +56,28 @@ func registerTestLiveNode(
 		return nil
 	})
 	require.NoError(t, err)
+	return inboundMessages
+}
+
+func waitForDispatchedRunForTask(
+	t *testing.T,
+	inboundMessages <-chan protocol.MasterControlMessage,
+	taskID string,
+) protocol.MasterControlMessage {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case message, open := <-inboundMessages:
+			require.True(t, open, "mock slave inbound channel closed before dispatch for task %s", taskID)
+			if message.Type == "dispatch" && message.Run != nil && message.Run.TaskID != nil && *message.Run.TaskID == taskID {
+				return message
+			}
+		case <-timeout.C:
+			t.Fatalf("timed out waiting for dispatch message for task %s", taskID)
+		}
+	}
 }
 
 func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) {
@@ -74,7 +96,7 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 	defer httpServer.Close()
 
 	workspaceRoot := t.TempDir()
-	registerTestLiveNode(t, httpServer, service, "node-manual", workspaceRoot, []protocol.HarnessProfile{{
+	_ = registerTestLiveNode(t, httpServer, service, "node-manual", workspaceRoot, []protocol.HarnessProfile{{
 		ID:         protocol.HarnessCodexCLI,
 		Label:      "Codex",
 		Available:  true,
@@ -82,14 +104,15 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 		Models:     []string{"gpt-5.4"},
 		Transports: []string{protocol.TransportACP},
 	}})
-	registerTestLiveNode(t, httpServer, service, "node-auto", workspaceRoot, []protocol.HarnessProfile{{
-		ID:             protocol.HarnessCodexCLI,
-		Label:          "Codex",
-		Available:      true,
-		AuthMode:       "local-account",
-		Models:         []string{"gpt-5.4"},
-		Transports:     []string{protocol.TransportACP},
-		ApprovalPolicy: protocol.ApprovalPolicyAuto,
+	autoInbound := registerTestLiveNode(t, httpServer, service, "node-auto", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+		SupportsApprovalPolicyOverride: true,
 	}})
 
 	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1"}
@@ -125,7 +148,7 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 			ApprovalPolicy: protocol.ApprovalPolicyBypass,
 		})
 		require.Error(t, bypassErr)
-		assert.Contains(t, bypassErr.Error(), "does not permit requested approvalPolicy")
+		assert.Contains(t, bypassErr.Error(), "cannot enforce requested approvalPolicy")
 
 		spawned, spawnErr := service.SpawnInstance(caller, SpawnInstanceInput{
 			ThreadID:       thread.ID,
@@ -181,30 +204,22 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 		require.NoError(t, submitErr)
 		require.Len(t, submitted.Tasks, 1)
 
-		var dispatched protocol.MasterControlMessage
-		_, dispatchErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
-			task := state.Tasks[submitted.Tasks[0].ID]
-			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
-			resident, allocation, found := service.findReusableResident(state, task, effectiveRequirements)
-			require.True(t, found)
-			dispatched = service.assignTaskToResident(state, &task, &resident, &allocation, effectiveRequirements, service.nowUTC())
-			return nil
-		})
-		require.NoError(t, dispatchErr)
+		dispatched := waitForDispatchedRunForTask(t, autoInbound, submitted.Tasks[0].ID)
 		require.NotNil(t, dispatched.Run)
 		assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, dispatched.Run.ApprovalPolicy)
 		assert.True(t, dispatched.Run.ReadOnlyWorkspace)
 	})
 
 	t.Run("submit_tasks per-task tightening and bypass node manual override create approvals", func(t *testing.T) {
-		registerTestLiveNode(t, httpServer, service, "node-bypass", workspaceRoot, []protocol.HarnessProfile{{
-			ID:             protocol.HarnessCodexCLI,
-			Label:          "Codex",
-			Available:      true,
-			AuthMode:       "local-account",
-			Models:         []string{"gpt-5.4"},
-			Transports:     []string{protocol.TransportACP},
-			ApprovalPolicy: protocol.ApprovalPolicyBypass,
+		bypassInbound := registerTestLiveNode(t, httpServer, service, "node-bypass", workspaceRoot, []protocol.HarnessProfile{{
+			ID:                             protocol.HarnessCodexCLI,
+			Label:                          "Codex",
+			Available:                      true,
+			AuthMode:                       "local-account",
+			Models:                         []string{"gpt-5.4"},
+			Transports:                     []string{protocol.TransportACP},
+			ApprovalPolicy:                 protocol.ApprovalPolicyBypass,
+			SupportsApprovalPolicyOverride: true,
 		}})
 
 		spawnedBypass, spawnErr := service.SpawnInstance(caller, SpawnInstanceInput{
@@ -242,16 +257,7 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 		})
 		require.NoError(t, submitErr)
 
-		var dispatched protocol.MasterControlMessage
-		_, dispatchErr := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
-			task := state.Tasks[submittedManual.Tasks[0].ID]
-			effectiveRequirements := mergeProjectProfileRequirements(state, task.Requirements)
-			resident, allocation, found := service.findReusableResident(state, task, effectiveRequirements)
-			require.True(t, found)
-			dispatched = service.assignTaskToResident(state, &task, &resident, &allocation, effectiveRequirements, service.nowUTC())
-			return nil
-		})
-		require.NoError(t, dispatchErr)
+		dispatched := waitForDispatchedRunForTask(t, bypassInbound, submittedManual.Tasks[0].ID)
 		require.NotNil(t, dispatched.Run)
 		assert.Equal(t, protocol.ApprovalPolicyManual, dispatched.Run.ApprovalPolicy)
 
@@ -290,6 +296,121 @@ func TestApprovalPolicy_SpawnSubmitSchedulerAndPermissionHandling(t *testing.T) 
 		assert.Equal(t, threadContext.PendingApprovals, threadContext.Approvals)
 		assert.Equal(t, approvals[0].ID, threadContext.Approvals[0].ID)
 	})
+}
+
+func TestApprovalPolicy_LegacyWorkerWithoutOverrideCapabilityRejectedForOverrides(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	httpServer := httptest.NewServer(service.Handler())
+	defer httpServer.Close()
+
+	workspaceRoot := t.TempDir()
+	registerTestLiveNode(t, httpServer, service, "node-legacy-bypass", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyBypass,
+		SupportsApprovalPolicyOverride: false,
+	}})
+
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-legacy"}
+	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Legacy Worker Override Guard"})
+	require.NoError(t, err)
+
+	// Legacy bypass worker must NOT be selected when requesting manual or auto-read-only overrides.
+	_, manualErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-manual-on-legacy",
+		ApprovalPolicy: protocol.ApprovalPolicyManual,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+		},
+	})
+	require.Error(t, manualErr)
+	assert.Contains(t, manualErr.Error(), "lacks per-run approvalPolicy override support")
+
+	_, readOnlyErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-ro-on-legacy",
+		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+		},
+	})
+	require.Error(t, readOnlyErr)
+	assert.Contains(t, readOnlyErr.Error(), "lacks per-run approvalPolicy override support")
+
+	// Legacy bypass worker IS still eligible when requesting its own default policy (bypass).
+	spawnedLegacy, legacyErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-bypass-on-legacy",
+		ApprovalPolicy: protocol.ApprovalPolicyBypass,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+		},
+	})
+	require.NoError(t, legacyErr)
+	assert.Equal(t, "node-legacy-bypass", spawnedLegacy.Allocation.NodeID)
+
+	// Pinning a manual task to an instance on the legacy bypass worker must be rejected.
+	_, pinnedManualErr := service.SubmitTasks(caller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "submit-manual-on-legacy-pin",
+		Tasks: []SubmittedTaskSpec{{
+			Title:          "Tightened task on legacy node",
+			Instructions:   "Should fail because worker ignores Run.ApprovalPolicy",
+			InstanceID:     spawnedLegacy.Instance.ID,
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+		}},
+	})
+	require.Error(t, pinnedManualErr)
+	assert.Contains(t, pinnedManualErr.Error(), "does not support per-run approvalPolicy overrides")
+
+	// Adding an updated bypass worker with SupportsApprovalPolicyOverride=true allows manual and auto-read-only placement.
+	registerTestLiveNode(t, httpServer, service, "node-updated-bypass", workspaceRoot, []protocol.HarnessProfile{{
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyBypass,
+		SupportsApprovalPolicyOverride: true,
+	}})
+
+	spawnedManual, updatedManualErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-manual-on-updated",
+		ApprovalPolicy: protocol.ApprovalPolicyManual,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+		},
+	})
+	require.NoError(t, updatedManualErr)
+	assert.Equal(t, "node-updated-bypass", spawnedManual.Allocation.NodeID)
+
+	spawnedReadOnly, updatedReadOnlyErr := service.SpawnInstance(caller, SpawnInstanceInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "spawn-ro-on-updated",
+		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		Requirements: &protocol.InstanceExecutionRequirements{
+			HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+		},
+	})
+	require.NoError(t, updatedReadOnlyErr)
+	assert.Equal(t, "node-updated-bypass", spawnedReadOnly.Allocation.NodeID)
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

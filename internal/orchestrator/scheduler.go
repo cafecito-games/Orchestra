@@ -551,7 +551,6 @@ func (service *Service) findReusableResident(
 		if len(requirements.Transports) > 0 && !slices.Contains(requirements.Transports, allocation.Transport) {
 			continue
 		}
-		hostPolicy := nodeHarnessApprovalPolicy(node, allocation.HarnessID)
 		instancePolicy := ""
 		if instance.Requirements.ApprovalPolicy != nil {
 			instancePolicy = *instance.Requirements.ApprovalPolicy
@@ -560,10 +559,10 @@ func (service *Service) findReusableResident(
 			if instancePolicy != "" && !protocol.ApprovalPolicyPermits(instancePolicy, requirements.ApprovalPolicy) {
 				continue
 			}
-			if !protocol.ApprovalPolicyPermits(hostPolicy, requirements.ApprovalPolicy) {
+			if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requirements.ApprovalPolicy) {
 				continue
 			}
-		} else if instancePolicy != "" && !protocol.ApprovalPolicyPermits(hostPolicy, instancePolicy) {
+		} else if instancePolicy != "" && !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, instancePolicy) {
 			continue
 		}
 
@@ -978,7 +977,7 @@ func (service *Service) selectOfferingForRequirements(
 				continue
 			}
 
-			if effectiveRequirements.ApprovalPolicy != "" && !protocol.ApprovalPolicyPermits(harnessProfile.ApprovalPolicy, effectiveRequirements.ApprovalPolicy) {
+			if effectiveRequirements.ApprovalPolicy != "" && !protocol.HarnessProfilePermitsApprovalPolicy(harnessProfile, effectiveRequirements.ApprovalPolicy) {
 				approvalPolicyRejected = true
 				continue
 			}
@@ -1005,7 +1004,7 @@ func (service *Service) selectOfferingForRequirements(
 				Kind:        "approval-policy",
 				Requirement: "approvalPolicy=" + effectiveRequirements.ApprovalPolicy,
 				NodeID:      nodeID,
-				Detail:      fmt.Sprintf("node %s does not permit requested approvalPolicy %q for matching harnesses", nodeID, effectiveRequirements.ApprovalPolicy),
+				Detail:      fmt.Sprintf("node %s cannot enforce requested approvalPolicy %q for matching harnesses (ceiling exceeded or worker lacks per-run approvalPolicy override support)", nodeID, effectiveRequirements.ApprovalPolicy),
 			})
 		default:
 			diagnostic.Unsatisfied = append(diagnostic.Unsatisfied, protocol.UnsatisfiedRequirement{
@@ -1079,8 +1078,7 @@ func (service *Service) hasProvisioningCompatibleInstance(
 				continue
 			}
 			if node, exists := state.Nodes[allocation.NodeID]; exists {
-				hostPolicy := nodeHarnessApprovalPolicy(node, allocation.HarnessID)
-				if !protocol.ApprovalPolicyPermits(hostPolicy, requirements.ApprovalPolicy) {
+				if !nodeHarnessPermitsApprovalPolicy(node, allocation.HarnessID, requirements.ApprovalPolicy) {
 					continue
 				}
 			}
@@ -1636,13 +1634,31 @@ func sortedNodeIDs(state *store.State) []string {
 	return ids
 }
 
-func nodeHarnessApprovalPolicy(node protocol.ComputeNode, harnessID string) string {
+func nodeHarnessProfile(node protocol.ComputeNode, harnessID string) (protocol.HarnessProfile, bool) {
 	for _, profile := range node.Harnesses {
 		if profile.ID == harnessID {
-			return protocol.NormalizeApprovalPolicy(profile.ApprovalPolicy)
+			return profile, true
 		}
 	}
+	return protocol.HarnessProfile{}, false
+}
+
+func nodeHarnessApprovalPolicy(node protocol.ComputeNode, harnessID string) string {
+	if profile, found := nodeHarnessProfile(node, harnessID); found {
+		return protocol.NormalizeApprovalPolicy(profile.ApprovalPolicy)
+	}
 	return protocol.ApprovalPolicyManual
+}
+
+func nodeHarnessPermitsApprovalPolicy(node protocol.ComputeNode, harnessID, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return true
+	}
+	profile, found := nodeHarnessProfile(node, harnessID)
+	if !found {
+		return false
+	}
+	return protocol.HarnessProfilePermitsApprovalPolicy(profile, requestedPolicy)
 }
 
 func effectiveRunRequestedApprovalPolicy(

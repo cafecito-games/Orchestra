@@ -194,6 +194,7 @@ type toolCallFields struct {
 	Title      *string            `json:"title"`
 	Kind       *string            `json:"kind"`
 	Status     *string            `json:"status"`
+	RawInput   json.RawMessage    `json:"rawInput,omitempty"`
 	Content    *[]toolCallContent `json:"content"`
 }
 

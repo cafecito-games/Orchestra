@@ -96,6 +96,25 @@ func ApprovalPolicyPermits(hostPolicy, requestedPolicy string) bool {
 	return hostRank >= 0 && requestedRank >= 0 && requestedRank <= hostRank
 }
 
+// HarnessProfilePermitsApprovalPolicy reports whether a worker harness profile can safely
+// enforce requestedPolicy. An empty requestedPolicy inherits the worker's default policy.
+// When requestedPolicy differs from the worker's advertised default policy, the worker must
+// advertise SupportsApprovalPolicyOverride so legacy workers that ignore Run.ApprovalPolicy
+// cannot silently execute under a different policy.
+func HarnessProfilePermitsApprovalPolicy(profile HarnessProfile, requestedPolicy string) bool {
+	if requestedPolicy == "" {
+		return ApprovalPolicyRank(profile.ApprovalPolicy) >= 0
+	}
+	if !ApprovalPolicyPermits(profile.ApprovalPolicy, requestedPolicy) {
+		return false
+	}
+	hostDefault := NormalizeApprovalPolicy(profile.ApprovalPolicy)
+	if requestedPolicy != hostDefault && !profile.SupportsApprovalPolicyOverride {
+		return false
+	}
+	return true
+}
+
 // EffectiveApprovalPolicy resolves the approval policy for a run given the worker host ceiling
 // and an optional per-instance or per-task requested policy.
 func EffectiveApprovalPolicy(hostPolicy, requestedPolicy string) (string, error) {
@@ -203,16 +222,17 @@ func (selection RunTransportSelection) Validate() error {
 }
 
 type HarnessProfile struct {
-	ID             string                `json:"id"`
-	Label          string                `json:"label"`
-	Description    string                `json:"description"`
-	Available      bool                  `json:"available"`
-	Binary         string                `json:"binary,omitempty"`
-	AuthMode       string                `json:"authMode"`
-	Models         []string              `json:"models"`
-	Transports     []string              `json:"transports,omitempty"`
-	ACP            *AcpAgentCapabilities `json:"acp,omitempty"`
-	ApprovalPolicy string                `json:"approvalPolicy,omitempty"`
+	ID                             string                `json:"id"`
+	Label                          string                `json:"label"`
+	Description                    string                `json:"description"`
+	Available                      bool                  `json:"available"`
+	Binary                         string                `json:"binary,omitempty"`
+	AuthMode                       string                `json:"authMode"`
+	Models                         []string              `json:"models"`
+	Transports                     []string              `json:"transports,omitempty"`
+	ACP                            *AcpAgentCapabilities `json:"acp,omitempty"`
+	ApprovalPolicy                 string                `json:"approvalPolicy,omitempty"`
+	SupportsApprovalPolicyOverride bool                  `json:"supportsApprovalPolicyOverride,omitempty"`
 }
 
 func (profile HarnessProfile) Validate() error {

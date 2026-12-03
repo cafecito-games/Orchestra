@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
@@ -156,7 +157,9 @@ func TestApprovalPolicies_AutoReadOnlyAdvertisingAndEffect(t *testing.T) {
 	}, policies)
 	require.Len(t, advertised, 2)
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, advertised[0].ApprovalPolicy)
+	assert.True(t, advertised[0].SupportsApprovalPolicyOverride)
 	assert.Empty(t, advertised[1].ApprovalPolicy)
+	assert.True(t, advertised[1].SupportsApprovalPolicyOverride)
 }
 
 func TestAutoReadOnlyPermissionHandler(t *testing.T) {
@@ -169,6 +172,8 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 	testCases := []struct {
 		name              string
 		kind              string
+		title             string
+		rawInput          json.RawMessage
 		readOnlyWorkspace bool
 		options           []protocol.ApprovalOption
 		expectAutoApprove bool
@@ -177,6 +182,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "read kind auto-approved in writable workspace preferring allow-once",
 			kind:              "read",
+			title:             "Read main.go",
 			readOnlyWorkspace: false,
 			options:           standardOptions,
 			expectAutoApprove: true,
@@ -185,6 +191,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "search kind auto-approved in writable workspace",
 			kind:              "search",
+			title:             "grep pattern",
 			readOnlyWorkspace: false,
 			options:           []protocol.ApprovalOption{{ID: "allow-always-only", Kind: "allow-always"}},
 			expectAutoApprove: true,
@@ -193,37 +200,113 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "think and fetch auto-approved",
 			kind:              "fetch",
+			title:             "Fetch docs",
 			readOnlyWorkspace: false,
 			options:           standardOptions,
 			expectAutoApprove: true,
 			expectedOptionID:  "allow-once-1",
 		},
 		{
-			name:              "execute auto-approved in read-only workspace",
+			name:              "execute non-escalated command auto-approved in read-only workspace",
 			kind:              "execute",
+			title:             "go test ./...",
+			rawInput:          json.RawMessage(`{"command":["go","test","./..."]}`),
 			readOnlyWorkspace: true,
 			options:           standardOptions,
 			expectAutoApprove: true,
 			expectedOptionID:  "allow-once-1",
 		},
 		{
-			name:              "other tool call auto-approved in read-only workspace",
+			name:              "execute with sandbox escalation rawInput escalates even in read-only workspace",
+			kind:              "execute",
+			title:             "go test ./...",
+			rawInput:          json.RawMessage(`{"command":["go","test","./..."],"sandboxPermissions":"require_escalated"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "execute with additionalPermissions filesystem write escalates even in read-only workspace",
+			kind:              "execute",
+			title:             "Run command",
+			rawInput:          json.RawMessage(`{"additionalPermissions":{"fileSystem":{"write":["/repo"]}}}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "codex sandbox filesystem write grant reported as kind other escalates in read-only workspace",
 			kind:              "other",
+			title:             "Approve additional permissions",
+			rawInput:          json.RawMessage(`{"additionalPermissions":{"fileSystem":{"write":["/repo"]}}}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "arbitrary unknown kind other escalates in read-only workspace",
+			kind:              "other",
+			title:             "custom_unknown_tool",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "empty kind without allowlisted read-only tool escalates in read-only workspace",
+			kind:              "",
+			title:             "Permission requested",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "mutating orchestra hub tool reported as other escalates in read-only workspace",
+			kind:              "other",
+			title:             "orchestra_hub:post_room_message",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "allowlisted read-only orchestra hub tool reported as other auto-approved in read-only workspace",
+			kind:              "other",
+			title:             "orchestra_hub:read_room",
 			readOnlyWorkspace: true,
 			options:           standardOptions,
 			expectAutoApprove: true,
 			expectedOptionID:  "allow-once-1",
+		},
+		{
+			name:              "allowlisted read-only orchestra hub tool via rawInput auto-approved in read-only workspace",
+			kind:              "other",
+			title:             "MCP tool call",
+			rawInput:          json.RawMessage(`{"server":"orchestra_hub","tool":"get_task_context"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: true,
+			expectedOptionID:  "allow-once-1",
+		},
+		{
+			name:              "non-orchestra server with matching tool name escalates in read-only workspace",
+			kind:              "other",
+			title:             "MCP tool call",
+			rawInput:          json.RawMessage(`{"server":"other_server","tool":"read_room"}`),
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
 		},
 		{
 			name:              "execute escalates in writable workspace",
 			kind:              "execute",
+			title:             "go test ./...",
 			readOnlyWorkspace: false,
 			options:           standardOptions,
 			expectAutoApprove: false,
 		},
 		{
-			name:              "other escalates in writable workspace",
+			name:              "allowlisted other tool escalates in writable workspace",
 			kind:              "other",
+			title:             "orchestra_hub:read_room",
 			readOnlyWorkspace: false,
 			options:           standardOptions,
 			expectAutoApprove: false,
@@ -231,6 +314,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "edit always escalates even in read-only workspace",
 			kind:              "edit",
+			title:             "Edit main.go",
 			readOnlyWorkspace: true,
 			options:           standardOptions,
 			expectAutoApprove: false,
@@ -238,6 +322,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "delete always escalates even in read-only workspace",
 			kind:              "delete",
+			title:             "Delete main.go",
 			readOnlyWorkspace: true,
 			options:           standardOptions,
 			expectAutoApprove: false,
@@ -245,6 +330,16 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "move always escalates even in read-only workspace",
 			kind:              "move",
+			title:             "Move main.go",
+			readOnlyWorkspace: true,
+			options:           standardOptions,
+			expectAutoApprove: false,
+		},
+		{
+			name:              "read kind with write grant rawInput escalates",
+			kind:              "read",
+			title:             "Read with escalation",
+			rawInput:          json.RawMessage(`{"grantRoot":"/repo","additionalPermissions":{"fileSystem":{"write":["/repo"]}}}`),
 			readOnlyWorkspace: true,
 			options:           standardOptions,
 			expectAutoApprove: false,
@@ -252,6 +347,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 		{
 			name:              "read with only reject options escalates to fallback",
 			kind:              "read",
+			title:             "Read file",
 			readOnlyWorkspace: true,
 			options:           []protocol.ApprovalOption{{ID: "reject-only", Kind: "reject-once"}},
 			expectAutoApprove: false,
@@ -267,8 +363,10 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			}
 			handler := autoReadOnlyPermissionHandler(testCase.readOnlyWorkspace, fallback)
 			decision, err := handler(t.Context(), acp.PermissionRequest{
-				Kind:    testCase.kind,
-				Options: testCase.options,
+				Kind:     testCase.kind,
+				Title:    testCase.title,
+				RawInput: testCase.rawInput,
+				Options:  testCase.options,
 			})
 			require.NoError(t, err)
 			if testCase.expectAutoApprove {

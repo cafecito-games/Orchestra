@@ -1795,16 +1795,34 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 	}
 
 	profile := protocol.HarnessProfile{
-		ID:             protocol.HarnessCodexCLI,
-		Label:          "Codex",
-		Description:    "1.0.0",
-		Available:      true,
-		AuthMode:       "local-account",
-		Models:         []string{"gpt-5.4"},
-		Transports:     []string{protocol.TransportACP},
-		ApprovalPolicy: protocol.ApprovalPolicyAutoReadOnly,
+		ID:                             protocol.HarnessCodexCLI,
+		Label:                          "Codex",
+		Description:                    "1.0.0",
+		Available:                      true,
+		AuthMode:                       "local-account",
+		Models:                         []string{"gpt-5.4"},
+		Transports:                     []string{protocol.TransportACP},
+		ApprovalPolicy:                 protocol.ApprovalPolicyAutoReadOnly,
+		SupportsApprovalPolicyOverride: true,
 	}
 	require.NoError(t, profile.Validate())
+
+	legacyBypassProfile := protocol.HarnessProfile{
+		ID:             protocol.HarnessCodexCLI,
+		ApprovalPolicy: protocol.ApprovalPolicyBypass,
+	}
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, ""))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyBypass))
+	assert.False(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyAutoReadOnly))
+	assert.False(t, protocol.HarnessProfilePermitsApprovalPolicy(legacyBypassProfile, protocol.ApprovalPolicyAuto))
+
+	updatedBypassProfile := legacyBypassProfile
+	updatedBypassProfile.SupportsApprovalPolicyOverride = true
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyAutoReadOnly))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyAuto))
+	assert.True(t, protocol.HarnessProfilePermitsApprovalPolicy(updatedBypassProfile, protocol.ApprovalPolicyBypass))
 
 	selection := protocol.RunTransportSelection{
 		RequestedTransport: protocol.TransportACP,

@@ -42,6 +42,7 @@ type PermissionRequest struct {
 	ToolCallID string
 	Title      string
 	Kind       string
+	RawInput   json.RawMessage
 	Options    []protocol.ApprovalOption
 }
 
@@ -50,6 +51,11 @@ type PermissionDecision struct {
 }
 
 type PermissionHandler func(requestContext context.Context, request PermissionRequest) (PermissionDecision, error)
+
+// LocalPermissionHandler evaluates permission requests locally before any
+// permission.requested event is emitted to Orchestra. Returning handled=true
+// resolves the ACP permission directly without creating a pending approval.
+type LocalPermissionHandler func(request PermissionRequest) (PermissionDecision, bool)
 
 type MCPServer struct {
 	Name        string
@@ -63,6 +69,7 @@ type Options struct {
 	ClientVersion        string
 	Secrets              []string
 	Events               func(protocol.HarnessEvent)
+	LocalPermission      LocalPermissionHandler
 	Permission           PermissionHandler
 	ExpectedAgentVersion string
 	RequestTimeout       time.Duration
@@ -585,17 +592,26 @@ func (client *Client) requestPermission(requestContext context.Context, paramete
 			kind = mapped
 		}
 	}
-	client.emit(protocol.HarnessEvent{Type: "permission.requested", ApprovalID: approvalID, ToolCallID: toolCallID, Title: title, Options: options})
-
-	status, selected := client.decidePermission(requestContext, PermissionRequest{
+	permissionRequest := PermissionRequest{
 		RunID:      client.options.RunID,
 		SessionID:  sessionID,
 		ApprovalID: approvalID,
 		ToolCallID: toolCallID,
 		Title:      client.redaction.apply(title),
 		Kind:       kind,
+		RawInput:   request.ToolCall.RawInput,
 		Options:    client.redactOptions(options),
-	}, offered)
+	}
+	if client.options.LocalPermission != nil {
+		if decision, handled := client.options.LocalPermission(permissionRequest); handled {
+			if _, known := offered[decision.OptionID]; known {
+				return requestPermissionResponse{Outcome: permissionOutcome{Outcome: "selected", OptionID: decision.OptionID}}
+			}
+		}
+	}
+	client.emit(protocol.HarnessEvent{Type: "permission.requested", ApprovalID: approvalID, ToolCallID: toolCallID, Title: title, Options: options})
+
+	status, selected := client.decidePermission(requestContext, permissionRequest, offered)
 	client.emit(protocol.HarnessEvent{Type: "permission.resolved", ApprovalID: approvalID, Status: status, SelectedOptionID: selected})
 	if selected == "" {
 		return fallbackPermission(options)

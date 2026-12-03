@@ -291,18 +291,23 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	}
 
 	output := invocation.Output
+	var localPermission acp.LocalPermissionHandler
+	if provider.LocalPermission != nil {
+		localPermission = provider.LocalPermission(invocation.approvalPolicy)
+	}
+	if invocation.approvalPolicy == protocol.ApprovalPolicyAutoReadOnly {
+		localPermission = autoReadOnlyLocalPermissionHandler(invocation.Run.ReadOnlyWorkspace)
+	}
 	permission := invocation.Permission
 	if provider.Permission != nil {
 		permission = provider.Permission(invocation.approvalPolicy, permission)
-	}
-	if invocation.approvalPolicy == protocol.ApprovalPolicyAutoReadOnly {
-		permission = autoReadOnlyPermissionHandler(invocation.Run.ReadOnlyWorkspace, permission)
 	}
 	client := acp.NewClient(process.stdout, process.stdin, acp.Options{
 		RunID:                invocation.Run.ID,
 		ClientVersion:        driver.options.ClientVersion,
 		ExpectedAgentVersion: expectedAgentVersion(adapter),
 		Secrets:              secrets,
+		LocalPermission:      localPermission,
 		Permission:           permission,
 		Events: func(event protocol.HarnessEvent) {
 			if event.Type == "message.delta" {

@@ -455,3 +455,148 @@ func TestClientPromptCancelGraceExpired(t *testing.T) {
 	client.Close()
 	client.Wait()
 }
+
+func TestClientLocalPermissionSkipsPermissionRequestedEvent(t *testing.T) {
+	clientReader, adapterWriter := io.Pipe()
+	adapterReader, clientWriter := io.Pipe()
+
+	var events []protocol.HarnessEvent
+	var escalatedRequests []acp.PermissionRequest
+	var localRequests []acp.PermissionRequest
+
+	client := acp.NewClient(clientReader, clientWriter, acp.Options{
+		RunID: "run-local-permission",
+		Events: func(event protocol.HarnessEvent) {
+			events = append(events, event)
+		},
+		LocalPermission: func(request acp.PermissionRequest) (acp.PermissionDecision, bool) {
+			localRequests = append(localRequests, request)
+			if request.Kind == "read" {
+				return acp.PermissionDecision{OptionID: "allow-read"}, true
+			}
+			return acp.PermissionDecision{}, false
+		},
+		Permission: func(_ context.Context, request acp.PermissionRequest) (acp.PermissionDecision, error) {
+			escalatedRequests = append(escalatedRequests, request)
+			return acp.PermissionDecision{OptionID: "reject-write"}, nil
+		},
+	})
+
+	var responsePayloads []map[string]any
+	go func() {
+		defer adapterWriter.Close()
+		scanner := bufio.NewScanner(adapterReader)
+		send := func(message any) {
+			encoded, _ := json.Marshal(message)
+			_, _ = adapterWriter.Write(append(encoded, '\n'))
+		}
+		for scanner.Scan() {
+			var frame map[string]any
+			if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+				return
+			}
+			method, _ := frame["method"].(string)
+			switch method {
+			case "initialize":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"protocolVersion": 1},
+				})
+			case "session/new":
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      frame["id"],
+					"result":  map[string]any{"sessionId": "session-local"},
+				})
+			case "session/prompt":
+				promptID := frame["id"]
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      201,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "session-local",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-read",
+							"title":      "Read config.go",
+							"kind":       "read",
+							"rawInput":   map[string]any{"path": "config.go"},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow-read", "name": "Allow once", "kind": "allow_once"},
+						},
+					},
+				})
+				if !scanner.Scan() {
+					return
+				}
+				var readResponse map[string]any
+				_ = json.Unmarshal(scanner.Bytes(), &readResponse)
+				responsePayloads = append(responsePayloads, readResponse)
+
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      202,
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": "session-local",
+						"toolCall": map[string]any{
+							"toolCallId": "tc-write",
+							"title":      "Grant write access",
+							"kind":       "other",
+							"rawInput":   map[string]any{"additionalPermissions": map[string]any{"fileSystem": map[string]any{"write": []string{"/repo"}}}},
+						},
+						"options": []map[string]any{
+							{"optionId": "allow-write", "name": "Allow once", "kind": "allow_once"},
+							{"optionId": "reject-write", "name": "Reject", "kind": "reject_once"},
+						},
+					},
+				})
+				if !scanner.Scan() {
+					return
+				}
+				var writeResponse map[string]any
+				_ = json.Unmarshal(scanner.Bytes(), &writeResponse)
+				responsePayloads = append(responsePayloads, writeResponse)
+
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      promptID,
+					"result":  map[string]any{"stopReason": "end_turn"},
+				})
+			}
+		}
+	}()
+
+	_, err := client.Run(t.Context(), acp.SessionRequest{
+		WorkingDirectory: t.TempDir(),
+		Prompt:           "inspect",
+	})
+	require.NoError(t, err)
+	client.Close()
+	client.Wait()
+
+	require.Len(t, localRequests, 2)
+	assert.Contains(t, string(localRequests[0].RawInput), `"path":"config.go"`)
+	assert.Contains(t, string(localRequests[1].RawInput), `"additionalPermissions"`)
+
+	require.Len(t, escalatedRequests, 1)
+	assert.Equal(t, "Grant write access", escalatedRequests[0].Title)
+
+	var permissionEventTypes []string
+	var permissionRequestedTitles []string
+	for _, event := range events {
+		if event.Type == "permission.requested" || event.Type == "permission.resolved" {
+			permissionEventTypes = append(permissionEventTypes, event.Type)
+		}
+		if event.Type == "permission.requested" {
+			permissionRequestedTitles = append(permissionRequestedTitles, event.Title)
+		}
+	}
+	assert.Equal(t, []string{"permission.requested", "permission.resolved"}, permissionEventTypes)
+	assert.Equal(t, []string{"Grant write access"}, permissionRequestedTitles)
+	require.Len(t, responsePayloads, 2)
+	assert.Equal(t, "allow-read", responsePayloads[0]["result"].(map[string]any)["outcome"].(map[string]any)["optionId"])
+	assert.Equal(t, "reject-write", responsePayloads[1]["result"].(map[string]any)["outcome"].(map[string]any)["optionId"])
+}

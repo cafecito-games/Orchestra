@@ -13,9 +13,19 @@ const opencodeModelOption = "model"
 func opencodeACPProvider() ACPProvider {
 	return ACPProvider{
 		Configuration:        opencodeSessionConfiguration,
+		LocalPermission:      opencodeLocalPermissionHandler,
 		Permission:           opencodePermissionHandler,
 		RequireMCPConnection: true,
 		ModelOption:          opencodeModelOption,
+	}
+}
+
+func opencodeLocalPermissionHandler(approvalPolicy string) acp.LocalPermissionHandler {
+	if approvalPolicy != protocol.ApprovalPolicyBypass {
+		return nil
+	}
+	return func(request acp.PermissionRequest) (acp.PermissionDecision, bool) {
+		return selectAutoApproveOption(request.Options)
 	}
 }
 
