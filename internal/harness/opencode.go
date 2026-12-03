@@ -20,6 +20,9 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 		if err := json.Unmarshal([]byte(existing), &configuration); err != nil {
 			return "", errors.New("OpenCode OPENCODE_CONFIG_CONTENT is not valid JSON")
 		}
+		if configuration == nil {
+			configuration = map[string]any{}
+		}
 	}
 
 	if mcpConfiguration.URL != "" {
@@ -67,13 +70,13 @@ func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Co
 
 func objectAt(parent map[string]any, name string) (map[string]any, error) {
 	raw, present := parent[name]
-	if !present {
+	if !present || raw == nil {
 		child := map[string]any{}
 		parent[name] = child
 		return child, nil
 	}
 	child, valid := raw.(map[string]any)
-	if !valid {
+	if !valid || child == nil {
 		return nil, errors.New("OpenCode OPENCODE_CONFIG_CONTENT " + name + " must be an object")
 	}
 	return child, nil

@@ -1824,10 +1824,20 @@ func collectUnreadRoomMessagesForTaskInState(
 	state *store.State,
 	instance protocol.AgentInstance,
 	task protocol.Task,
+	completedRunID string,
 ) []protocol.RoomMessage {
 	allMessages := state.RoomMessages[task.ThreadID]
 	if len(allMessages) == 0 || task.RequiredRoomSequence <= task.LastReadRoomSequence {
 		return nil
+	}
+
+	repliedSequences := map[int64]bool{}
+	if completedRunID != "" {
+		for _, entry := range allMessages {
+			if entry.Author.RunID == completedRunID && entry.ReplyToSequence != nil && *entry.ReplyToSequence > 0 {
+				repliedSequences[*entry.ReplyToSequence] = true
+			}
+		}
 	}
 
 	var relevant []protocol.RoomMessage
@@ -1839,14 +1849,17 @@ func collectUnreadRoomMessagesForTaskInState(
 		if entry.Sequence > task.RequiredRoomSequence {
 			break
 		}
+		if repliedSequences[entry.Sequence] {
+			continue
+		}
 		explicitlyNudged := slices.Contains(task.NudgedRoomSequences, entry.Sequence)
 		if entry.Wake != nil && !*entry.Wake && !explicitlyNudged {
 			continue
 		}
-		fallback = append(fallback, entry)
 		if entry.Author.InstanceID != "" && entry.Author.InstanceID == instance.ID {
 			continue
 		}
+		fallback = append(fallback, entry)
 		channel := protocol.EffectiveRoomChannel(entry.Channel)
 		parsedMentions := parsedMentionsForRoomMessage(entry)
 		isRelevant := entry.Sequence == task.RequiredRoomSequence ||
@@ -1956,7 +1969,15 @@ func (service *Service) enqueueUnreadRoomFollowUpWakeTaskInState(
 	if instance.Status != "idle" && instance.Status != "ready" {
 		return ""
 	}
-	unreadMessages := collectUnreadRoomMessagesForTaskInState(state, instance, completedTask)
+	unreadMessages := collectUnreadRoomMessagesForTaskInState(state, instance, completedTask, completedRun.ID)
+
+	if len(unreadMessages) == 0 && completedRun.ID != "" && completedTask.RequiredRoomSequence > 0 {
+		for _, entry := range state.RoomMessages[completedTask.ThreadID] {
+			if entry.Author.RunID == completedRun.ID && entry.ReplyToSequence != nil && *entry.ReplyToSequence == completedTask.RequiredRoomSequence {
+				return ""
+			}
+		}
+	}
 
 	var priorOutput string
 	if completedRun.Output != "" {

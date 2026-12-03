@@ -3279,3 +3279,400 @@ func TestReleasedResidentNamedCoordinator_EmitsEventAndStallWhenUnattached(t *te
 	assert.Equal(t, "coordinator", threadContext.Stall.Conditions[0].Handle)
 	assert.Equal(t, "inst-coord-released", threadContext.Stall.Conditions[0].InstanceID)
 }
+
+func TestProvisioningSourceLease_WakePreservesLeaseWaitsAndDispatchesWhenActive(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Provisioning source lease wake"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	nowText := service.nowUTC()
+	verifierName := "verifier"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "codex-cli", Label: "Codex", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-account", Models: []string{"gpt-5.4"}, Transports: []string{harness.TransportNative},
+			}},
+		}
+		verifierInstance := protocol.AgentInstance{
+			ID: "inst-verifier", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "idle", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierAllocation := protocol.InstanceAllocation{
+			ID: "alloc-verifier", InstanceID: "inst-verifier", NodeID: "node-1", HarnessID: "codex-cli", Model: "gpt-5.4",
+			Transport: harness.TransportNative, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[verifierInstance.ID] = verifierInstance
+		state.Allocations[verifierAllocation.ID] = verifierAllocation
+		service.ensureInstanceMailboxInState(state, verifierInstance, verifierAllocation, nowText)
+
+		state.WorkspaceLeases["lease-prov"] = protocol.WorkspaceLease{
+			ID: "lease-prov", ThreadID: thread.ID, TaskID: "task-author", RunID: "run-author",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author", "run-author"),
+			WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-prov"),
+			Status:       "provisioning", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 1. Post mention referencing provisioning lease-prov -> wake preserves SourceLeaseID instead of dropping to allocation root.
+	postResult, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "wake-provisioning-lease",
+		Kind:           "guidance",
+		Body:           "@verifier inspect lease-prov once ready",
+		SourceLeaseID:  "lease-prov",
+	})
+	require.NoError(t, err)
+	require.Len(t, postResult.WakeTaskIDs, 1)
+	wakeTaskID := postResult.WakeTaskIDs[0]
+
+	// 2. While provisioning, scheduleReadyTasks keeps wake ready (not blocked, not dispatched to allocation root).
+	service.scheduleReadyTasks()
+	var provisioningFailure string
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		wakeTask := state.Tasks[wakeTaskID]
+		assert.Equal(t, "ready", wakeTask.Status)
+		require.NotNil(t, wakeTask.Requirements.Workspace)
+		assert.Equal(t, "lease-prov", wakeTask.Requirements.Workspace.SourceLeaseID)
+		assert.False(t, wakeTask.Requirements.Workspace.Writable)
+		effectiveRequirements := mergeProjectProfileRequirements(state, wakeTask.Requirements)
+		_, _, provisioningFailure = resolveTaskWorkspaceInState(state, thread.ID, state.Nodes["node-1"], state.RepositoryReports["node-1"], effectiveRequirements)
+		return nil
+	}))
+	assert.Contains(t, provisioningFailure, "provisioning")
+
+	// 3. Once lease-prov becomes active, workspace resolution succeeds and dispatches onto lease-prov's worktree.
+	var activeFailure string
+	var dispatched protocol.MasterControlMessage
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		lease := state.WorkspaceLeases["lease-prov"]
+		lease.Status = "active"
+		state.WorkspaceLeases[lease.ID] = lease
+
+		wakeTask := state.Tasks[wakeTaskID]
+		effectiveRequirements := mergeProjectProfileRequirements(state, wakeTask.Requirements)
+		_, _, activeFailure = resolveTaskWorkspaceInState(state, thread.ID, state.Nodes["node-1"], state.RepositoryReports["node-1"], effectiveRequirements)
+		if activeFailure == "" {
+			instance := state.Instances["inst-verifier"]
+			allocation := state.Allocations["alloc-verifier"]
+			dispatched = service.assignTaskToResident(state, &wakeTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Empty(t, activeFailure)
+	require.NotNil(t, dispatched.WorkspaceLease)
+	assert.Equal(t, "lease-prov", dispatched.WorkspaceLease.SourceLeaseID)
+	assert.True(t, dispatched.WorkspaceLease.ReadOnly)
+}
+
+func TestAnsweredMention_NotResurrectedByFollowUpCollectorOnUnrelatedNudge(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Answered mention not resurrected"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	nowText := service.nowUTC()
+	verifierName := "verifier"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "claude-cli", Label: "Claude", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-subscription", Models: []string{"sonnet"}, Transports: []string{protocol.TransportACP},
+			}},
+		}
+		verifierInstance := protocol.AgentInstance{
+			ID: "inst-verifier", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierAllocation := protocol.InstanceAllocation{
+			ID: "alloc-verifier", InstanceID: "inst-verifier", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[verifierInstance.ID] = verifierInstance
+		state.Allocations[verifierAllocation.ID] = verifierAllocation
+		service.ensureInstanceMailboxInState(state, verifierInstance, verifierAllocation, nowText)
+
+		for _, leaseID := range []string{"lease-a", "lease-b"} {
+			state.WorkspaceLeases[leaseID] = protocol.WorkspaceLease{
+				ID: leaseID, ThreadID: thread.ID, TaskID: "task-" + leaseID, RunID: "run-" + leaseID,
+				NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+				Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+				Branch:       protocol.WorkspaceLeaseBranch("task-"+leaseID, "run-"+leaseID),
+				WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, leaseID),
+				Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+			}
+		}
+
+		taskID := "task-verify-running"
+		attempt := 1
+		state.Tasks[taskID] = protocol.Task{
+			ID: taskID, ThreadID: thread.ID, Title: "Busy verify", Instructions: "Verify",
+			Status: "running", AttemptCount: 1, MaxAttempts: 3, PlacementInstanceID: "inst-verifier",
+			Assignment: &protocol.TaskAssignment{
+				RunID: "run-verify-1", InstanceID: "inst-verifier", AllocationID: "alloc-verifier", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			},
+			CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.Runs["run-verify-1"] = protocol.Run{
+			ID: "run-verify-1", ThreadID: thread.ID, InstanceID: "inst-verifier", AllocationID: "alloc-verifier",
+			NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportACP,
+			Status: "running", TaskID: &taskID, Attempt: &attempt, CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	verifierCaller := CallerIdentity{Kind: "run", RunID: "run-verify-1", TaskID: "task-verify-running", ThreadID: thread.ID, InstanceID: "inst-verifier"}
+
+	// 1. Mention #1 (@verifier, lease-a) queues wake A.
+	mentionOne, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "mention-1-lease-a",
+		Kind:           "question",
+		Body:           "@verifier quick check on lease-a",
+		SourceLeaseID:  "lease-a",
+	})
+	require.NoError(t, err)
+	require.Len(t, mentionOne.WakeTaskIDs, 1)
+	wakeTaskA := mentionOne.WakeTaskIDs[0]
+
+	// 2. Verifier replies #2 (replyToSequence: 1) WITHOUT calling read_room.
+	replyOne := mentionOne.Message.Sequence
+	_, err = service.PostRoomMessage(verifierCaller, PostRoomMessageInput{
+		IdempotencyKey:  "reply-2-to-1",
+		Kind:            "answer",
+		Body:            "Already checked lease-a and it looks good",
+		ReplyToSequence: &replyOne,
+	})
+	require.NoError(t, err)
+
+	// 3. Coordinator sends explicit nudge #3 with lease-b.
+	_, err = service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "nudge-3-lease-b",
+		Kind:           "guidance",
+		Body:           "Please inspect lease-b next",
+		SourceLeaseID:  "lease-b",
+		NudgeTaskIDs:   []string{"task-verify-running"},
+	})
+	require.NoError(t, err)
+
+	// 4. Verifier finishes -> wake A for #1 is cancelled, and ONLY ONE ready follow-up wake for #3 (lease-b) exists!
+	output := "done"
+	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+		Type: "run.completed", RunID: "run-verify-1", Output: &output,
+	})
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		assert.Equal(t, "cancelled", state.Tasks[wakeTaskA].Status)
+		var readyWakes []protocol.Task
+		for _, candidate := range state.Tasks {
+			if candidate.Origin.Kind == "room-wake" && candidate.Status == "ready" {
+				readyWakes = append(readyWakes, candidate)
+			}
+		}
+		require.Len(t, readyWakes, 1, "answered #1 must not be resurrected alongside nudge #3")
+		require.NotNil(t, readyWakes[0].Requirements.Workspace)
+		assert.Equal(t, "lease-b", readyWakes[0].Requirements.Workspace.SourceLeaseID)
+		assert.Equal(t, []int64{3}, readyWakes[0].Origin.RoomSequences)
+		return nil
+	}))
+}
+
+func TestSameWorktreeVerifierFollowUp_ResumesIdleACPSessionBinding(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Same worktree verifier resumes ACP session"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	worktreePathA := protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-a")
+	worktreePathB := protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-b")
+	nowText := service.nowUTC()
+	verifierName := "verifier"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "claude-cli", Label: "Claude", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-subscription", Models: []string{"sonnet"}, Transports: []string{protocol.TransportACP},
+			}},
+		}
+		verifierInstance := protocol.AgentInstance{
+			ID: "inst-verifier", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				Workspace: &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "idle", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierAllocation := protocol.InstanceAllocation{
+			ID: "alloc-verifier", InstanceID: "inst-verifier", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+			Transport: protocol.TransportACP, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[verifierInstance.ID] = verifierInstance
+		state.Allocations[verifierAllocation.ID] = verifierAllocation
+		service.ensureInstanceMailboxInState(state, verifierInstance, verifierAllocation, nowText)
+
+		state.SessionBindings["binding-verifier-a"] = protocol.HarnessSessionBinding{
+			ID:                "binding-verifier-a",
+			ThreadID:          thread.ID,
+			InstanceID:        "inst-verifier",
+			AllocationID:      "alloc-verifier",
+			NodeID:            "node-1",
+			HarnessID:         "claude-cli",
+			Transport:         protocol.TransportACP,
+			Workspace:         worktreePathA,
+			ProviderSessionID: "acp-verifier-sess-a",
+			Status:            "idle",
+			CreatedByRunID:    "run-verifier-prev",
+			LastRunID:         "run-verifier-prev",
+			CreatedAt:         nowText,
+			UpdatedAt:         nowText,
+		}
+
+		state.WorkspaceLeases["lease-a"] = protocol.WorkspaceLease{
+			ID: "lease-a", ThreadID: thread.ID, TaskID: "task-author-a", RunID: "run-author-a",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author-a", "run-author-a"),
+			WorktreePath: worktreePathA,
+			Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		state.WorkspaceLeases["lease-b"] = protocol.WorkspaceLease{
+			ID: "lease-b", ThreadID: thread.ID, TaskID: "task-author-b", RunID: "run-author-b",
+			NodeID: "node-1", Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/main",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author-b", "run-author-b"),
+			WorktreePath: worktreePathB,
+			Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	// 1. Wake on same worktree (lease-a) MUST resume binding-verifier-a.
+	postA, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "wake-same-lease-a",
+		Kind:           "guidance",
+		Body:           "@verifier re-check lease-a after follow-up",
+		SourceLeaseID:  "lease-a",
+	})
+	require.NoError(t, err)
+	require.Len(t, postA.WakeTaskIDs, 1)
+
+	var dispatchA protocol.MasterControlMessage
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		wakeTask := state.Tasks[postA.WakeTaskIDs[0]]
+		effectiveRequirements := mergeProjectProfileRequirements(state, wakeTask.Requirements)
+		instance := state.Instances["inst-verifier"]
+		allocation := state.Allocations["alloc-verifier"]
+		dispatchA = service.assignTaskToResident(state, &wakeTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		return nil
+	})
+	require.NoError(t, err)
+	require.NotNil(t, dispatchA.SessionBinding, "same-worktree read-only verifier wake must resume idle ACP session binding")
+	assert.Equal(t, "binding-verifier-a", dispatchA.SessionBinding.ID)
+	assert.Equal(t, "acp-verifier-sess-a", dispatchA.SessionBinding.ProviderSessionID)
+	require.NotNil(t, dispatchA.WorkspaceLease)
+	assert.True(t, dispatchA.WorkspaceLease.ReadOnly)
+	assert.Equal(t, worktreePathA, dispatchA.Run.Workspace)
+
+	// 2. Wake on a DIFFERENT worktree (lease-b) MUST NOT resume binding-verifier-a.
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		instance := state.Instances["inst-verifier"]
+		instance.Status = "idle"
+		state.Instances[instance.ID] = instance
+		return nil
+	})
+	require.NoError(t, err)
+
+	postB, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "wake-different-lease-b",
+		Kind:           "guidance",
+		Body:           "@verifier inspect different lease-b",
+		SourceLeaseID:  "lease-b",
+	})
+	require.NoError(t, err)
+	require.Len(t, postB.WakeTaskIDs, 1)
+
+	var dispatchB protocol.MasterControlMessage
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		wakeTask := state.Tasks[postB.WakeTaskIDs[0]]
+		effectiveRequirements := mergeProjectProfileRequirements(state, wakeTask.Requirements)
+		instance := state.Instances["inst-verifier"]
+		allocation := state.Allocations["alloc-verifier"]
+		dispatchB = service.assignTaskToResident(state, &wakeTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Nil(t, dispatchB.SessionBinding, "different worktree lease-b must start a fresh session")
+	require.NotNil(t, dispatchB.WorkspaceLease)
+	assert.True(t, dispatchB.WorkspaceLease.ReadOnly)
+	assert.Equal(t, worktreePathB, dispatchB.Run.Workspace)
+}

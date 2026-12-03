@@ -215,6 +215,18 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 		assert.Equal(t, "deny", openCodePermissions["patch"])
 		assert.Equal(t, "deny", openCodePermissions["bash"])
 
+		for _, nullInput := range []string{"null", `{"permission": null}`} {
+			nullConfigJSON, nullErr := opencodeRuntimeConfiguration(nullInput, mcpserver.Configuration{}, true)
+			require.NoError(t, nullErr)
+			var decoded map[string]any
+			require.NoError(t, json.Unmarshal([]byte(nullConfigJSON), &decoded))
+			assert.Equal(t, "plan", decoded["default_agent"])
+			permissions, permissionsOK := decoded["permission"].(map[string]any)
+			require.True(t, permissionsOK)
+			assert.Equal(t, "deny", permissions["edit"])
+			assert.Equal(t, "deny", permissions["bash"])
+		}
+
 		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{
 				HarnessID:         protocol.HarnessAntigravityCLI,

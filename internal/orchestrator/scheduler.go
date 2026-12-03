@@ -589,7 +589,8 @@ func (service *Service) findReusableResident(
 			candidateWorkspace = resolvedSourcePath
 		}
 		hasBinding := false
-		if hasRetainedLease {
+		switch {
+		case hasRetainedLease:
 			_, hasBinding = findIdleSessionBinding(
 				state,
 				instance.ID,
@@ -598,7 +599,18 @@ func (service *Service) findReusableResident(
 				allocation.Transport,
 				retainedLease.WorktreePath,
 			)
-		} else if requirements.Workspace == nil || (requirements.Workspace.Isolation == "" && requirements.Workspace.SourceLeaseID == "") {
+		case requirements.Workspace != nil && requirements.Workspace.SourceLeaseID != "":
+			if sourceLease, exists := state.WorkspaceLeases[strings.TrimSpace(requirements.Workspace.SourceLeaseID)]; exists && sourceLease.WorktreePath != "" {
+				_, hasBinding = findIdleSessionBinding(
+					state,
+					instance.ID,
+					allocation.ID,
+					allocation.HarnessID,
+					allocation.Transport,
+					sourceLease.WorktreePath,
+				)
+			}
+		case requirements.Workspace == nil || requirements.Workspace.Isolation == "":
 			_, hasBinding = findIdleSessionBinding(
 				state,
 				instance.ID,
@@ -745,7 +757,8 @@ func (service *Service) assignTaskToResident(
 
 	var dispatchBindingPtr *protocol.DispatchSessionBinding
 	var bindingIDPtr *string
-	if leaseIDPtr == nil || reusedLease {
+	canResumeReadOnlyInspector := leaseGrantPtr != nil && leaseGrantPtr.ReadOnly && workspacePath != ""
+	if leaseIDPtr == nil || reusedLease || canResumeReadOnlyInspector {
 		if foundBinding, exists := findIdleSessionBinding(
 			state,
 			instance.ID,

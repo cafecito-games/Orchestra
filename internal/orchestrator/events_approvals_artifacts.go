@@ -1203,7 +1203,7 @@ func (service *Service) handleWorkspaceLeaseUpdate(nodeID string, message protoc
 		if update.Status == "active" || update.Status == "cleaned" || update.Status == "retained" || update.Status == "failed" {
 			confirmStatus = update.Status
 		}
-		if protocol.IsTerminalWorkspaceLeaseStatus(update.Status) {
+		if update.Status == "active" || update.Status == "retained" || protocol.IsTerminalWorkspaceLeaseStatus(update.Status) {
 			mutation.OnCommit(func() {
 				service.TriggerSchedule()
 			})

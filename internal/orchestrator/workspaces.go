@@ -716,7 +716,7 @@ func tryResolveReadOnlySourceLeaseForInstanceInState(
 		candidateLease.Policy != protocol.WorkspaceIsolationGitWorktree ||
 		candidateLease.ReadOnly ||
 		candidateLease.SourceLeaseID != "" ||
-		!slices.Contains([]string{"active", "released", "retained"}, candidateLease.Status) {
+		protocol.IsTerminalWorkspaceLeaseStatus(candidateLease.Status) {
 		return nil, false
 	}
 	if allocation, hasAllocation := state.ActiveAllocationForInstance(instance.ID); hasAllocation &&
