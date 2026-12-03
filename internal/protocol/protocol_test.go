@@ -1843,7 +1843,12 @@ func TestApprovalPolicyHelpersAndValidation(t *testing.T) {
 	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
 	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
 	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessClaudeCLI, protocol.TransportNativeCLI, ""))
-	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessCodexCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.True(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessOpenCodeCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportNativeCLI, protocol.ApprovalPolicyManual))
+	assert.False(t, protocol.TransportSupportsRequestedApprovalPolicy(protocol.HarnessAntigravityCLI, protocol.TransportACP, protocol.ApprovalPolicyManual))
 
 	// Pre-upgrade SQLite rows persisted {"path":"/repo","writable":false} without explicitReadOnly;
 	// loading them directly into protocol domain types must NOT infer ExplicitReadOnly.

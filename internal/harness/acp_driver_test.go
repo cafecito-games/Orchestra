@@ -362,7 +362,6 @@ done
 	assert.Equal(t, "verified clean", result)
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, startedSelection.ApprovalPolicy)
 	expectedEscalated := []string{
-		"go test ./...",
 		"Approve additional permissions",
 		"https network access to example.com",
 		"Run command",
@@ -378,7 +377,7 @@ done
 	recordedText := string(recordedBytes)
 	assert.Contains(t, recordedText, "env:read-only")
 	assert.Contains(t, recordedText, `"optionId":"opt-allow-read"`)
-	assert.Contains(t, recordedText, `"optionId":"opt-reject-exec"`)
+	assert.Contains(t, recordedText, `"optionId":"opt-allow-exec"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-allow-mcp"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-grant"`)
 	assert.Contains(t, recordedText, `"optionId":"opt-reject-net"`)

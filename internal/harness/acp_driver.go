@@ -296,7 +296,7 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 		localPermission = provider.LocalPermission(invocation.approvalPolicy)
 	}
 	if invocation.approvalPolicy == protocol.ApprovalPolicyAutoReadOnly {
-		localPermission = autoReadOnlyLocalPermissionHandler(invocation.Run.ReadOnlyWorkspace)
+		localPermission = autoReadOnlyLocalPermissionHandler(invocation.Run.HarnessID, invocation.Run.ReadOnlyWorkspace)
 	}
 	permission := invocation.Permission
 	if provider.Permission != nil {

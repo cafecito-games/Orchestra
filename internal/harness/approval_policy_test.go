@@ -153,7 +153,7 @@ func TestApprovalPolicies_AutoReadOnlyAdvertisingAndEffect(t *testing.T) {
 	}
 	assert.Equal(t, protocol.ApprovalPolicyAutoReadOnly, policies.For(protocol.HarnessCodexCLI))
 	assert.Contains(t, ApprovalPolicyEffect(protocol.ApprovalPolicyAutoReadOnly), "local read-only")
-	assert.Contains(t, ApprovalPolicyEffect(protocol.ApprovalPolicyAutoReadOnly), "command execution")
+	assert.Contains(t, ApprovalPolicyEffect(protocol.ApprovalPolicyAutoReadOnly), "codex-cli in explicitly read-only workspaces")
 
 	advertised := AdvertiseApprovalPolicies([]protocol.HarnessProfile{
 		{ID: protocol.HarnessCodexCLI},
@@ -273,14 +273,15 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 			expectAutoApprove:            false,
 		},
 		{
-			name:              "codex execute command escalates even in read-only workspace",
+			name:              "codex execute verification command auto-approved in explicitly read-only workspace",
 			harnessID:         protocol.HarnessCodexCLI,
 			kind:              "execute",
 			title:             "go test ./...",
 			rawInput:          json.RawMessage(`{"command":["go","test","./..."],"cwd":"/repo"}`),
 			readOnlyWorkspace: true,
 			options:           standardOptions,
-			expectAutoApprove: false,
+			expectAutoApprove: true,
+			expectedOptionID:  "allow-once-1",
 		},
 		{
 			name:              "claude execute command escalates even in read-only workspace",
@@ -643,7 +644,7 @@ func TestAutoReadOnlyPermissionHandler(t *testing.T) {
 				fallbackCalled = true
 				return acp.PermissionDecision{OptionID: "fallback-decision"}, nil
 			}
-			handler := autoReadOnlyPermissionHandler(testCase.readOnlyWorkspace, fallback)
+			handler := autoReadOnlyPermissionHandler(testCase.harnessID, testCase.readOnlyWorkspace, fallback)
 			decision, err := handler(t.Context(), acp.PermissionRequest{
 				Kind:                         testCase.kind,
 				Title:                        testCase.title,
@@ -701,6 +702,17 @@ func TestRunner_ApprovalPolicyCeilingEnforcement(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds worker ceiling")
 
+	_, err = runner.Execute(t.Context(), Invocation{
+		Run: protocol.Run{
+			ID:             "run-codex-native-manual",
+			HarnessID:      protocol.HarnessCodexCLI,
+			Transport:      protocol.TransportNativeCLI,
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `native transport cannot enforce approvalPolicy "manual"`)
+
 	claudeRunner := NewRunner([]protocol.HarnessProfile{{
 		ID:         protocol.HarnessClaudeCLI,
 		Available:  true,
@@ -732,7 +744,7 @@ func TestAutoReadOnlyLocalPermission_CorrelatedReadOmittingKindAutoApproves(t *t
 		Events: func(event protocol.HarnessEvent) {
 			events = append(events, event)
 		},
-		LocalPermission: autoReadOnlyLocalPermissionHandler(false),
+		LocalPermission: autoReadOnlyLocalPermissionHandler(protocol.HarnessCodexCLI, false),
 		Permission: func(_ context.Context, _ acp.PermissionRequest) (acp.PermissionDecision, error) {
 			fallbackCalled = true
 			return acp.PermissionDecision{OptionID: "reject-once"}, nil

@@ -1196,6 +1196,63 @@ func TestApprovalPolicy_ChooseTransportFiltersByEffectivePolicy(t *testing.T) {
 		require.NotNil(t, spawnedClaudeManualACP.Allocation)
 		assert.Equal(t, protocol.TransportACP, spawnedClaudeManualACP.Allocation.Transport)
 	})
+
+	// Explicit approvalPolicy: "manual" on a Codex native-cli-only worker must also be rejected.
+	t.Run("codex native-cli rejects explicit manual override while acp-v1 succeeds", func(t *testing.T) {
+		codexStore, storeErr := store.Open(t.TempDir())
+		require.NoError(t, storeErr)
+		defer codexStore.Close()
+
+		codexService, serviceErr := NewService(ServiceOptions{
+			Store: codexStore,
+			Token: "master-secret-token",
+		})
+		require.NoError(t, serviceErr)
+		defer codexService.Close()
+
+		codexHTTPServer := httptest.NewServer(codexService.Handler())
+		defer codexHTTPServer.Close()
+
+		codexWorkspaceRoot := t.TempDir()
+		registerTestLiveNode(t, codexHTTPServer, codexService, "node-codex-auto-both", codexWorkspaceRoot, []protocol.HarnessProfile{{
+			ID:                             protocol.HarnessCodexCLI,
+			Label:                          "Codex",
+			Available:                      true,
+			AuthMode:                       "local-account",
+			Models:                         []string{"gpt-5.4"},
+			Transports:                     []string{protocol.TransportNativeCLI, protocol.TransportACP},
+			ApprovalPolicy:                 protocol.ApprovalPolicyAuto,
+			SupportsApprovalPolicyOverride: true,
+		}})
+
+		codexThread, _, threadErr := codexService.CreateThread(caller, CreateThreadInput{Title: "Codex Manual Override"})
+		require.NoError(t, threadErr)
+
+		_, codexNativeManualErr := codexService.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       codexThread.ID,
+			IdempotencyKey: "spawn-codex-native-manual-denied",
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+				Transports: &[]string{protocol.TransportNativeCLI},
+			},
+		})
+		require.Error(t, codexNativeManualErr)
+		assert.Contains(t, codexNativeManualErr.Error(), "cannot enforce approvalPolicy")
+
+		spawnedCodexManualACP, spawnErr := codexService.SpawnInstance(caller, SpawnInstanceInput{
+			ThreadID:       codexThread.ID,
+			IdempotencyKey: "spawn-codex-manual-selects-acp",
+			ApprovalPolicy: protocol.ApprovalPolicyManual,
+			Requirements: &protocol.InstanceExecutionRequirements{
+				HarnessIDs: &[]string{protocol.HarnessCodexCLI},
+				Transports: &[]string{protocol.TransportNativeCLI, protocol.TransportACP},
+			},
+		})
+		require.NoError(t, spawnErr)
+		require.NotNil(t, spawnedCodexManualACP.Allocation)
+		assert.Equal(t, protocol.TransportACP, spawnedCodexManualACP.Allocation.Transport)
+	})
 }
 
 func TestMCPToolSchemasAndThreadContextApprovalFieldConsistency(t *testing.T) {

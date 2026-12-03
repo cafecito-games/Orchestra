@@ -125,9 +125,9 @@ func TransportSupportsApprovalPolicy(harnessID, transport, approvalPolicy string
 }
 
 // TransportSupportsRequestedApprovalPolicy reports whether harnessID running over transport
-// can enforce an explicitly requested approvalPolicy override. In addition to the base
-// transport checks, native Claude CLI (--print --permission-prompts none) runs in auto
-// permission mode and cannot enforce explicit interactive manual approvals.
+// can enforce an explicitly requested approvalPolicy override. Neither native CLI transports
+// nor the built-in Antigravity ACP bridge emit interactive Orchestra permission callbacks, so
+// explicit manual and auto-read-only overrides require an ACP transport that supports them.
 func TransportSupportsRequestedApprovalPolicy(harnessID, transport, requestedPolicy string) bool {
 	if requestedPolicy == "" {
 		return true
@@ -135,8 +135,8 @@ func TransportSupportsRequestedApprovalPolicy(harnessID, transport, requestedPol
 	if !TransportSupportsApprovalPolicy(harnessID, transport, requestedPolicy) {
 		return false
 	}
-	if requestedPolicy == ApprovalPolicyManual && harnessID == HarnessClaudeCLI && transport == TransportNativeCLI {
-		return false
+	if requestedPolicy == ApprovalPolicyManual {
+		return transport == TransportACP && harnessID != HarnessAntigravityCLI
 	}
 	return true
 }
