@@ -733,6 +733,9 @@ func tryResolveReadOnlySourceLeaseForInstanceInState(
 		workspaceRequirements.Repository = declaredWorkspace.Repository
 		workspaceRequirements.Path = declaredWorkspace.Path
 	}
+	if baseBranch, ok := strings.CutPrefix(candidateLease.BaseRevision, "refs/heads/"); ok && baseBranch != "" {
+		workspaceRequirements.BaseBranch = baseBranch
+	}
 	if node, nodeExists := state.Nodes[candidateLease.NodeID]; nodeExists {
 		if validateSourceLeaseCompatibility(node, candidateLease, workspaceRequirements) != "" {
 			return nil, false
@@ -768,6 +771,9 @@ func resolveRoomWakeWorkspaceInState(
 		}
 		if workspaceRequirements.Repository == "" && ownLease.Repository != "" {
 			workspaceRequirements.Repository = ownLease.Repository
+		}
+		if baseBranch, ok := strings.CutPrefix(ownLease.BaseRevision, "refs/heads/"); ok && baseBranch != "" {
+			workspaceRequirements.BaseBranch = baseBranch
 		}
 		if workspaceRequirements.Path == "" {
 			if hasAllocation && allocation.Workspace != "" {

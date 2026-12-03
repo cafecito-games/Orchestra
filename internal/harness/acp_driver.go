@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
+	"github.com/cafecito-games/Orchestra/internal/mcpserver"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 )
 
@@ -289,7 +290,16 @@ func (driver *ACPDriver) Execute(operationContext context.Context, invocation In
 	if invocation.Run.WorkspaceReadOnly {
 		effectiveApprovalPolicy = protocol.ApprovalPolicyManual
 	}
-	process, err := driver.start(invocation.Run.HarnessID, adapter, provider, effectiveApprovalPolicy, workingDirectory, secrets)
+	effectiveAdapter := adapter
+	if invocation.Run.WorkspaceReadOnly && invocation.Run.HarnessID == protocol.HarnessOpenCodeCLI {
+		baseEnvironment := adapterEnvironment(os.Environ(), adapter.Environment)
+		readOnlyConfig, configErr := opencodeRuntimeConfiguration(environmentValue(baseEnvironment, opencodeConfigEnvironment), mcpserver.Configuration{}, true)
+		if configErr != nil {
+			return "", configErr
+		}
+		effectiveAdapter.Environment = replaceEnvironmentValue(append([]string{}, adapter.Environment...), opencodeConfigEnvironment, readOnlyConfig)
+	}
+	process, err := driver.start(invocation.Run.HarnessID, effectiveAdapter, provider, effectiveApprovalPolicy, workingDirectory, secrets)
 	if err != nil {
 		return "", err
 	}

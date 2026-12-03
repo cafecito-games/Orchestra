@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/cafecito-games/Orchestra/internal/acp"
@@ -199,6 +200,20 @@ func TestReadOnlyWorkspaceClampsAllHarnesses(t *testing.T) {
 		}, "", mcpserver.Configuration{}, policy)
 		require.NoError(t, err)
 		assert.NotContains(t, openCodeArguments, "--auto")
+		assert.Contains(t, openCodeArguments, "--agent")
+		assert.Contains(t, openCodeArguments, "plan")
+
+		openCodeConfigJSON, err := opencodeRuntimeConfiguration("", mcpserver.Configuration{}, true)
+		require.NoError(t, err)
+		var openCodeConfig map[string]any
+		require.NoError(t, json.Unmarshal([]byte(openCodeConfigJSON), &openCodeConfig))
+		assert.Equal(t, "plan", openCodeConfig["default_agent"])
+		openCodePermissions, ok := openCodeConfig["permission"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "deny", openCodePermissions["edit"])
+		assert.Equal(t, "deny", openCodePermissions["write"])
+		assert.Equal(t, "deny", openCodePermissions["patch"])
+		assert.Equal(t, "deny", openCodePermissions["bash"])
 
 		antigravityNativeArguments, cleanup, err := prepareNativeArguments(Invocation{
 			Run: protocol.Run{

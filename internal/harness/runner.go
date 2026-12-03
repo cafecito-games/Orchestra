@@ -53,8 +53,8 @@ func (driver nativeDriver) Execute(operationContext context.Context, invocation 
 	configureProcessCancellation(command)
 	command.Dir = invocation.Workspace
 	command.Env = adapterEnvironment(os.Environ(), nil)
-	if run.HarnessID == protocol.HarnessOpenCodeCLI && mcpConfiguration.URL != "" {
-		configuration, configurationErr := opencodeInlineConfiguration(environmentValue(command.Env, opencodeConfigEnvironment), mcpConfiguration)
+	if run.HarnessID == protocol.HarnessOpenCodeCLI && (mcpConfiguration.URL != "" || run.WorkspaceReadOnly) {
+		configuration, configurationErr := opencodeRuntimeConfiguration(environmentValue(command.Env, opencodeConfigEnvironment), mcpConfiguration, run.WorkspaceReadOnly)
 		if configurationErr != nil {
 			return "", configurationErr
 		}
@@ -288,7 +288,9 @@ func harnessArgumentsForSession(
 		if conversationID != "" {
 			arguments = append(arguments, "--session", conversationID)
 		}
-		if !run.WorkspaceReadOnly && (approvalPolicy == protocol.ApprovalPolicyAuto || approvalPolicy == protocol.ApprovalPolicyBypass) {
+		if run.WorkspaceReadOnly {
+			arguments = append(arguments, "--agent", "plan")
+		} else if approvalPolicy == protocol.ApprovalPolicyAuto || approvalPolicy == protocol.ApprovalPolicyBypass {
 			arguments = append(arguments, "--auto")
 		}
 		if run.Model != "" && run.Model != "default" {

@@ -1158,10 +1158,10 @@ func mergeProjectProfileRequirements(
 		if merged.Workspace.Repository == "" && profile.Repository != nil {
 			merged.Workspace.Repository = profile.Repository.URL
 		}
-		if merged.Workspace.BaseBranch == "" && profile.Repository != nil {
-			merged.Workspace.BaseBranch = profile.Repository.DefaultBranch
-		}
 		if merged.Workspace.SourceLeaseID == "" {
+			if merged.Workspace.BaseBranch == "" && profile.Repository != nil {
+				merged.Workspace.BaseBranch = profile.Repository.DefaultBranch
+			}
 			if merged.Workspace.Isolation == "" {
 				merged.Workspace.Isolation = profile.WorkspacePolicy.Isolation
 			}

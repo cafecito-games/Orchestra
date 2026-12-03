@@ -11,6 +11,10 @@ import (
 const opencodeConfigEnvironment = "OPENCODE_CONFIG_CONTENT"
 
 func opencodeInlineConfiguration(existing string, mcpConfiguration mcpserver.Configuration) (string, error) {
+	return opencodeRuntimeConfiguration(existing, mcpConfiguration, false)
+}
+
+func opencodeRuntimeConfiguration(existing string, mcpConfiguration mcpserver.Configuration, readOnly bool) (string, error) {
 	configuration := map[string]any{}
 	if strings.TrimSpace(existing) != "" {
 		if err := json.Unmarshal([]byte(existing), &configuration); err != nil {
@@ -18,26 +22,40 @@ func opencodeInlineConfiguration(existing string, mcpConfiguration mcpserver.Con
 		}
 	}
 
-	mcp, err := objectAt(configuration, "mcp")
-	if err != nil {
-		return "", err
-	}
-	server := map[string]any{
-		"type": "remote",
-		"url":  mcpConfiguration.URL,
-		"headers": map[string]string{
-			"Authorization": "Bearer {env:ORCHESTRA_MCP_TOKEN}",
-		},
-	}
-	if rawServers, usesV2Shape := mcp["servers"]; usesV2Shape {
-		servers, valid := rawServers.(map[string]any)
-		if !valid {
-			return "", errors.New("OpenCode OPENCODE_CONFIG_CONTENT mcp.servers must be an object")
+	if mcpConfiguration.URL != "" {
+		mcp, err := objectAt(configuration, "mcp")
+		if err != nil {
+			return "", err
 		}
-		servers[mcpServerName] = server
-	} else {
-		server["enabled"] = true
-		mcp[mcpServerName] = server
+		server := map[string]any{
+			"type": "remote",
+			"url":  mcpConfiguration.URL,
+			"headers": map[string]string{
+				"Authorization": "Bearer {env:ORCHESTRA_MCP_TOKEN}",
+			},
+		}
+		if rawServers, usesV2Shape := mcp["servers"]; usesV2Shape {
+			servers, valid := rawServers.(map[string]any)
+			if !valid {
+				return "", errors.New("OpenCode OPENCODE_CONFIG_CONTENT mcp.servers must be an object")
+			}
+			servers[mcpServerName] = server
+		} else {
+			server["enabled"] = true
+			mcp[mcpServerName] = server
+		}
+	}
+
+	if readOnly {
+		configuration["default_agent"] = "plan"
+		permission, err := objectAt(configuration, "permission")
+		if err != nil {
+			return "", err
+		}
+		permission["edit"] = "deny"
+		permission["write"] = "deny"
+		permission["patch"] = "deny"
+		permission["bash"] = "deny"
 	}
 
 	encoded, err := json.Marshal(configuration)

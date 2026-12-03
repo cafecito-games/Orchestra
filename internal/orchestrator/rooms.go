@@ -1141,9 +1141,18 @@ func instanceMatchesHandleInState(state *store.State, instance protocol.AgentIns
 	return false
 }
 
-func hasOnlineOrchestratorMailboxForHandle(state *store.State, mentionedHandle string) bool {
+func hasOnlineOrchestratorMailboxForHandle(state *store.State, threadID string, mentionedHandle string) bool {
 	if mentionedHandle == "coordinator" || mentionedHandle == "orchestrator" {
-		return true
+		if attachment, hasAttachment := state.ActiveAttachmentForThread(threadID); hasAttachment && attachment.SessionID != "" {
+			return true
+		}
+		if thread, hasThread := state.Threads[threadID]; hasThread && thread.Orchestrator != nil && thread.Orchestrator.InstanceID != "" {
+			if coordinator, exists := state.Instances[thread.Orchestrator.InstanceID]; exists &&
+				!protocol.IsTerminalInstanceStatus(coordinator.Status) &&
+				coordinator.Status != "draining" {
+				return true
+			}
+		}
 	}
 	for _, mailbox := range state.Mailboxes {
 		if mailbox.Kind != "mcp-session" || mailbox.Status != "online" {
@@ -1169,7 +1178,7 @@ func findReleasedOnlyMentionedHandlesInState(
 	}
 	var targets []releasedMentionTarget
 	for _, mentionedHandle := range parsedMentions.Handles {
-		if hasOnlineOrchestratorMailboxForHandle(state, mentionedHandle) {
+		if hasOnlineOrchestratorMailboxForHandle(state, threadID, mentionedHandle) {
 			continue
 		}
 		hasLiveMatch := false
@@ -1363,6 +1372,129 @@ func formatRoomWakeMessageBlock(message protocol.RoomMessage) string {
 	return builder.String()
 }
 
+func lookupRoomMessagesBySequencesInState(
+	state *store.State,
+	threadID string,
+	sequences []int64,
+) []protocol.RoomMessage {
+	if len(sequences) == 0 {
+		return nil
+	}
+	wanted := make(map[int64]bool, len(sequences))
+	for _, sequence := range sequences {
+		if sequence > 0 {
+			wanted[sequence] = true
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	messages := make([]protocol.RoomMessage, 0, len(wanted))
+	for _, entry := range state.RoomMessages[threadID] {
+		if wanted[entry.Sequence] {
+			messages = append(messages, entry)
+		}
+	}
+	return messages
+}
+
+func renderRoomWakeInstructionsInState(
+	state *store.State,
+	instance protocol.AgentInstance,
+	messages []protocol.RoomMessage,
+	completedTask *protocol.Task,
+	lastReadRoomSequence int64,
+	maxSequence int64,
+) string {
+	var promptBuilder strings.Builder
+	if completedTask != nil {
+		fmt.Fprintf(
+			&promptBuilder,
+			"Prior task %q (%s) has already completed cleanly. Do NOT re-run that completed task from scratch.\n\n",
+			completedTask.Title,
+			completedTask.ID,
+		)
+	} else {
+		primaryHandle, _ := instanceHandlesInState(state, instance)
+		switch {
+		case len(messages) == 1 && primaryHandle != "":
+			fmt.Fprintf(&promptBuilder, "You were woken on room #%d (@%s) in thread %s.\n\n", messages[0].Sequence, primaryHandle, instance.ThreadID)
+		case len(messages) == 1:
+			fmt.Fprintf(&promptBuilder, "You were woken on room #%d in thread %s.\n\n", messages[0].Sequence, instance.ThreadID)
+		case primaryHandle != "":
+			fmt.Fprintf(&promptBuilder, "You were woken on %d room message(s) through #%d (@%s) in thread %s.\n\n", len(messages), maxSequence, primaryHandle, instance.ThreadID)
+		default:
+			fmt.Fprintf(&promptBuilder, "You were woken on %d room message(s) through #%d in thread %s.\n\n", len(messages), maxSequence, instance.ThreadID)
+		}
+	}
+
+	unsubscribedChannels := []string{}
+	if len(messages) > 0 {
+		promptBuilder.WriteString("Triggering room messages:\n")
+		for _, entry := range messages {
+			channel := protocol.EffectiveRoomChannel(entry.Channel)
+			authorLabel := formatRoomAuthorLabel(entry.Author)
+			fmt.Fprintf(&promptBuilder, "- #%d (%s/%s from %s)\n", entry.Sequence, channel, entry.Kind, authorLabel)
+			if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) && !slices.Contains(unsubscribedChannels, channel) {
+				unsubscribedChannels = append(unsubscribedChannels, channel)
+			}
+		}
+		promptBuilder.WriteByte('\n')
+	} else if maxSequence > 0 {
+		fmt.Fprintf(&promptBuilder, "Unread room message(s) arrived through #%d.\n\n", maxSequence)
+	}
+
+	readChannelHint := ""
+	if len(unsubscribedChannels) == 1 {
+		readChannelHint = unsubscribedChannels[0]
+	} else if len(unsubscribedChannels) > 1 {
+		readChannelHint = protocol.AllRoomChannels
+	}
+
+	actionInstruction := "post any response or peer handoff with `post_room_message`, and finalize this turn with `update_task`."
+	if completedTask != nil {
+		actionInstruction = "respond with `post_room_message` or reconcile ONLY if required by them, and finalize this follow-up turn with `update_task`."
+	}
+
+	switch {
+	case len(unsubscribedChannels) > 1:
+		quotedChannels := make([]string, 0, len(unsubscribedChannels))
+		for _, channel := range unsubscribedChannels {
+			quotedChannels = append(quotedChannels, fmt.Sprintf("%q", channel))
+		}
+		fmt.Fprintf(
+			&promptBuilder,
+			"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages across unsubscribed channels (%s), %s\n",
+			lastReadRoomSequence,
+			readChannelHint,
+			strings.Join(quotedChannels, ", "),
+			actionInstruction,
+		)
+	case readChannelHint != "":
+		fmt.Fprintf(
+			&promptBuilder,
+			"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages, %s\n",
+			lastReadRoomSequence,
+			readChannelHint,
+			actionInstruction,
+		)
+	default:
+		fmt.Fprintf(
+			&promptBuilder,
+			"Call `read_room` (`afterSequence: %d`) to inspect these room messages, %s\n",
+			lastReadRoomSequence,
+			actionInstruction,
+		)
+	}
+
+	for _, entry := range messages {
+		promptBuilder.WriteByte('\n')
+		promptBuilder.WriteString(formatRoomWakeMessageBlock(entry))
+	}
+
+	return protocol.TruncateUTF8Head(promptBuilder.String(), protocol.PromptMaximumBytes)
+}
+
 func (service *Service) createRoomWakeTaskInState(
 	state *store.State,
 	caller CallerIdentity,
@@ -1377,33 +1509,14 @@ func (service *Service) createRoomWakeTaskInState(
 	title := fmt.Sprintf("Room #%d (%s/%s) from %s", message.Sequence, channel, message.Kind, authorLabel)
 	title = protocol.TruncateUTF8Head(title, 240)
 
-	readChannelHint := ""
-	if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) {
-		readChannelHint = channel
-	}
-
-	var promptBuilder strings.Builder
-	primaryHandle, _ := instanceHandlesInState(state, instance)
-	if primaryHandle != "" {
-		fmt.Fprintf(&promptBuilder, "You were woken on room #%d (@%s) in thread %s.\n\n", message.Sequence, primaryHandle, instance.ThreadID)
-	} else {
-		fmt.Fprintf(&promptBuilder, "You were woken on room #%d in thread %s.\n\n", message.Sequence, instance.ThreadID)
-	}
-	promptBuilder.WriteString(formatRoomWakeMessageBlock(message))
-	if readChannelHint != "" {
-		fmt.Fprintf(
-			&promptBuilder,
-			"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to catch up from your room cursor, post any response or peer handoff with `post_room_message`, and finalize this turn with `update_task`.\n",
-			instance.LastReadRoomSequence,
-			readChannelHint,
-		)
-	} else {
-		fmt.Fprintf(
-			&promptBuilder,
-			"\nCall `read_room` (`afterSequence: %d`) to catch up from your room cursor, post any response or peer handoff with `post_room_message`, and finalize this turn with `update_task`.\n",
-			instance.LastReadRoomSequence,
-		)
-	}
+	instructions := renderRoomWakeInstructionsInState(
+		state,
+		instance,
+		[]protocol.RoomMessage{message},
+		nil,
+		instance.LastReadRoomSequence,
+		message.Sequence,
+	)
 
 	taskID := protocol.NewIdentifier("task")
 	task := protocol.Task{
@@ -1419,7 +1532,7 @@ func (service *Service) createRoomWakeTaskInState(
 			InstanceID:    resolveCallerInstanceID(state, caller),
 		},
 		Title:                title,
-		Instructions:         protocol.TruncateUTF8Head(promptBuilder.String(), protocol.PromptMaximumBytes),
+		Instructions:         instructions,
 		Status:               "ready",
 		AttemptCount:         0,
 		MaxAttempts:          protocol.MaximumTaskAttempts,
@@ -1602,20 +1715,39 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	task.Origin.SubmissionID = fmt.Sprintf("room-seq-%d", maxSequence)
 	task.Origin.RoomSequences = embeddedSequences
 
-	combined := task.Instructions + "\n" + formatRoomWakeMessageBlock(message)
-	if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) {
-		channelHintMarker := fmt.Sprintf("`channel: %q`", channel)
-		if !strings.Contains(combined, channelHintMarker) {
-			combined += fmt.Sprintf(
-				"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
-				task.LastReadRoomSequence,
-				channel,
-				message.Sequence,
-				channel,
-			)
+	var completedOriginTask *protocol.Task
+	if task.Origin.TaskID != "" {
+		if originTask, originExists := state.Tasks[task.Origin.TaskID]; originExists && originTask.Status == "completed" {
+			originCopy := originTask
+			completedOriginTask = &originCopy
 		}
 	}
-	task.Instructions = protocol.TruncateUTF8Head(combined, protocol.PromptMaximumBytes)
+	resolvedMessages := lookupRoomMessagesBySequencesInState(state, task.ThreadID, embeddedSequences)
+	if len(resolvedMessages) == len(embeddedSequences) {
+		task.Instructions = renderRoomWakeInstructionsInState(
+			state,
+			instance,
+			resolvedMessages,
+			completedOriginTask,
+			task.LastReadRoomSequence,
+			maxSequence,
+		)
+	} else {
+		combined := task.Instructions + "\n" + formatRoomWakeMessageBlock(message)
+		if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) {
+			channelHintMarker := fmt.Sprintf("`channel: %q`", channel)
+			if !strings.Contains(combined, channelHintMarker) {
+				combined += fmt.Sprintf(
+					"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
+					task.LastReadRoomSequence,
+					channel,
+					message.Sequence,
+					channel,
+				)
+			}
+		}
+		task.Instructions = protocol.TruncateUTF8Head(combined, protocol.PromptMaximumBytes)
+	}
 
 	if replaceSourceLease && task.RetainedLeaseID == "" {
 		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, effectiveSourceLeaseID); ok {
@@ -1771,75 +1903,15 @@ func (service *Service) createUnreadRoomFollowUpWakeTaskInState(
 	}
 	title = protocol.TruncateUTF8Head(title, 240)
 
-	unsubscribedChannels := []string{}
-	for _, unreadMessage := range messages {
-		channel := protocol.EffectiveRoomChannel(unreadMessage.Channel)
-		if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) && !slices.Contains(unsubscribedChannels, channel) {
-			unsubscribedChannels = append(unsubscribedChannels, channel)
-		}
-	}
-	readChannelHint := ""
-	if len(unsubscribedChannels) == 1 {
-		readChannelHint = unsubscribedChannels[0]
-	} else if len(unsubscribedChannels) > 1 {
-		readChannelHint = protocol.AllRoomChannels
-	}
-
-	var promptBuilder strings.Builder
-	fmt.Fprintf(
-		&promptBuilder,
-		"Prior task %q (%s) has already completed cleanly. Do NOT re-run that completed task from scratch.\n\n",
-		completedTask.Title,
-		completedTask.ID,
+	completedCopy := completedTask
+	instructions := renderRoomWakeInstructionsInState(
+		state,
+		instance,
+		messages,
+		&completedCopy,
+		completedTask.LastReadRoomSequence,
+		maxSequence,
 	)
-	if len(messages) > 0 {
-		fmt.Fprintf(
-			&promptBuilder,
-			"While it was running, %d unread room message(s) arrived through #%d:\n\n",
-			len(messages),
-			maxSequence,
-		)
-		for index, unreadMessage := range messages {
-			if index > 0 {
-				promptBuilder.WriteByte('\n')
-			}
-			promptBuilder.WriteString(formatRoomWakeMessageBlock(unreadMessage))
-		}
-	} else {
-		fmt.Fprintf(
-			&promptBuilder,
-			"While it was running, unread room message(s) arrived through #%d.\n",
-			maxSequence,
-		)
-	}
-
-	switch {
-	case len(unsubscribedChannels) > 1:
-		quotedChannels := make([]string, 0, len(unsubscribedChannels))
-		for _, channel := range unsubscribedChannels {
-			quotedChannels = append(quotedChannels, fmt.Sprintf("%q", channel))
-		}
-		fmt.Fprintf(
-			&promptBuilder,
-			"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages across unsubscribed channels (%s), respond with `post_room_message` or reconcile ONLY if required by them, and finalize this follow-up turn with `update_task`.\n",
-			completedTask.LastReadRoomSequence,
-			readChannelHint,
-			strings.Join(quotedChannels, ", "),
-		)
-	case readChannelHint != "":
-		fmt.Fprintf(
-			&promptBuilder,
-			"\nCall `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages, respond with `post_room_message` or reconcile ONLY if required by them, and finalize this follow-up turn with `update_task`.\n",
-			completedTask.LastReadRoomSequence,
-			readChannelHint,
-		)
-	default:
-		fmt.Fprintf(
-			&promptBuilder,
-			"\nCall `read_room` (`afterSequence: %d`) to inspect these room messages, respond with `post_room_message` or reconcile ONLY if required by them, and finalize this follow-up turn with `update_task`.\n",
-			completedTask.LastReadRoomSequence,
-		)
-	}
 
 	taskID := protocol.NewIdentifier("task")
 	followUpTask := protocol.Task{
@@ -1854,7 +1926,7 @@ func (service *Service) createUnreadRoomFollowUpWakeTaskInState(
 			InstanceID:    instance.ID,
 		},
 		Title:                title,
-		Instructions:         protocol.TruncateUTF8Head(promptBuilder.String(), protocol.PromptMaximumBytes),
+		Instructions:         instructions,
 		Status:               "ready",
 		AttemptCount:         0,
 		MaxAttempts:          1,

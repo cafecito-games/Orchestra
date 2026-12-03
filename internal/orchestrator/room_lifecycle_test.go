@@ -2987,3 +2987,295 @@ func TestPassiveWakeFalseMessage_DoesNotSpawnFollowUpWakeOnNudgeCompletion(t *te
 		return nil
 	}))
 }
+
+func TestVerifierWake_ProjectProfileDefaultBranchDoesNotBlockReleaseAuthorLease(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Release branch verifier wake with main project profile"})
+	require.NoError(t, err)
+
+	workspaceRoot := t.TempDir()
+	checkoutPath := filepath.Join(workspaceRoot, "repo")
+	nowText := service.nowUTC()
+	verifierName := "verifier"
+	profileID := "proj-main"
+
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.ProjectProfiles[profileID] = protocol.ProjectProfile{
+			ID:   profileID,
+			Name: "Main Repo Profile",
+			Repository: &protocol.ProjectRepository{
+				URL:           "https://example.com/cafecito/repo.git",
+				DefaultBranch: "main",
+			},
+			WorkspacePolicy: protocol.ProjectWorkspacePolicy{
+				Isolation: protocol.WorkspaceIsolationGitWorktree,
+				Cleanup:   protocol.WorkspaceCleanupRetain,
+			},
+		}
+		state.Nodes["node-1"] = protocol.ComputeNode{
+			ID: "node-1", Name: "node-1", Kind: "local", Platform: "darwin-arm64",
+			Status: "online", LastSeen: nowText, Concurrency: 4, WorkspaceRoots: []string{workspaceRoot}, Version: "1.0.0",
+			Harnesses: []protocol.HarnessProfile{{
+				ID: "codex-cli", Label: "Codex", Binary: "/bin/echo", Available: true,
+				AuthMode: "local-account", Models: []string{"gpt-5.4"}, Transports: []string{harness.TransportNative},
+			}},
+		}
+		verifierInstance := protocol.AgentInstance{
+			ID: "inst-verifier", ThreadID: thread.ID, Handle: verifierName,
+			Purpose: &protocol.InstancePurpose{Name: &verifierName},
+			Requirements: protocol.InstanceExecutionRequirements{
+				ProjectProfileID: &profileID,
+				Workspace:        &protocol.InstanceWorkspaceRequirements{Writable: false},
+			},
+			Status: "idle", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		verifierAllocation := protocol.InstanceAllocation{
+			ID: "alloc-verifier", InstanceID: "inst-verifier", NodeID: "node-1", HarnessID: "codex-cli", Model: "gpt-5.4",
+			Transport: harness.TransportNative, Workspace: workspaceRoot, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances[verifierInstance.ID] = verifierInstance
+		state.Allocations[verifierAllocation.ID] = verifierAllocation
+		service.ensureInstanceMailboxInState(state, verifierInstance, verifierAllocation, nowText)
+
+		state.WorkspaceLeases["lease-release"] = protocol.WorkspaceLease{
+			ID: "lease-release", ThreadID: thread.ID, TaskID: "task-author-release", RunID: "run-author-release",
+			NodeID: "node-1", ProjectProfileID: profileID, Repository: "https://example.com/cafecito/repo.git",
+			Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+			Root: workspaceRoot, SourcePath: checkoutPath, BaseRevision: "refs/heads/release",
+			Branch:       protocol.WorkspaceLeaseBranch("task-author-release", "run-author-release"),
+			WorktreePath: protocol.WorkspaceLeaseWorktreePath(workspaceRoot, "lease-release"),
+			Status:       "retained", RetentionReason: "policy", CreatedAt: nowText, UpdatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	postResult, err := service.PostRoomMessage(coordinatorCaller, PostRoomMessageInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "wake-verifier-release-lease",
+		Kind:           "guidance",
+		Body:           "@verifier inspect the release branch worktree",
+		SourceLeaseID:  "lease-release",
+	})
+	require.NoError(t, err)
+	require.Len(t, postResult.WakeTaskIDs, 1)
+	wakeTaskID := postResult.WakeTaskIDs[0]
+
+	var workspaceFailure string
+	var dispatched protocol.MasterControlMessage
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		wakeTask := state.Tasks[wakeTaskID]
+		effectiveRequirements := mergeProjectProfileRequirements(state, wakeTask.Requirements)
+		_, _, workspaceFailure = resolveTaskWorkspaceInState(state, thread.ID, state.Nodes["node-1"], state.RepositoryReports["node-1"], effectiveRequirements)
+		if workspaceFailure == "" {
+			instance := state.Instances["inst-verifier"]
+			allocation := state.Allocations["alloc-verifier"]
+			dispatched = service.assignTaskToResident(state, &wakeTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Empty(t, workspaceFailure, "project profile defaultBranch=main must not reject release-based sourceLeaseId")
+	require.NotNil(t, dispatched.WorkspaceLease)
+	assert.Equal(t, "lease-release", dispatched.WorkspaceLease.SourceLeaseID)
+	assert.Equal(t, "refs/heads/release", dispatched.WorkspaceLease.BaseRevision)
+	assert.True(t, dispatched.WorkspaceLease.ReadOnly)
+	require.NotNil(t, dispatched.Run)
+	assert.True(t, dispatched.Run.WorkspaceReadOnly)
+}
+
+func TestCoalescedWakePromptHeader_PreservesChannelHintWithinResumeLimit(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	coordinatorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord-1", SessionID: "sess-1"}
+	thread, _, err := service.CreateThread(coordinatorCaller, CreateThreadInput{Title: "Resume prompt header preservation"})
+	require.NoError(t, err)
+
+	submitted, err := service.SubmitTasks(coordinatorCaller, SubmitTasksInput{
+		ThreadID:       thread.ID,
+		IdempotencyKey: "sub-resume-header",
+		Tasks: []SubmittedTaskSpec{{
+			ClientTaskID: "author-work",
+			Title:        "Author work",
+			Instructions: "Work",
+		}},
+	})
+	require.NoError(t, err)
+	taskID := submitted.ClientTaskMap["author-work"]
+
+	nowText := service.nowUTC()
+	authorName := "author"
+	peerName := "peer"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Instances["inst-author"] = protocol.AgentInstance{
+			ID: "inst-author", ThreadID: thread.ID, Handle: authorName,
+			Purpose: &protocol.InstancePurpose{Name: &authorName},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Instances["inst-peer"] = protocol.AgentInstance{
+			ID: "inst-peer", ThreadID: thread.ID, Handle: peerName,
+			Purpose: &protocol.InstancePurpose{Name: &peerName},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		attempt := 1
+		task := state.Tasks[taskID]
+		task.Status = "running"
+		task.AttemptCount = 1
+		task.PlacementInstanceID = "inst-author"
+		task.Assignment = &protocol.TaskAssignment{
+			RunID: "run-author-1", InstanceID: "inst-author", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+		}
+		state.Tasks[taskID] = task
+		state.Runs["run-author-1"] = protocol.Run{
+			ID: "run-author-1", ThreadID: thread.ID, InstanceID: "inst-author", NodeID: "node-1",
+			Status: "running", TaskID: &taskID, Attempt: &attempt, CreatedAt: nowText,
+		}
+		state.Runs["run-peer-1"] = protocol.Run{
+			ID: "run-peer-1", ThreadID: thread.ID, InstanceID: "inst-peer", NodeID: "node-1",
+			Status: "running", CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	peerCaller := CallerIdentity{Kind: "run", RunID: "run-peer-1", ThreadID: thread.ID, InstanceID: "inst-peer"}
+
+	// #1 is a 65,500-byte message on main; #2 is on unsubscribed reviews; #3 is on main.
+	postOne, err := service.PostRoomMessage(peerCaller, PostRoomMessageInput{
+		IdempotencyKey: "huge-main-1",
+		Channel:        "main",
+		Kind:           "question",
+		Body:           "@author " + strings.Repeat("a", 65500),
+	})
+	require.NoError(t, err)
+	require.Len(t, postOne.WakeTaskIDs, 1)
+	wakeTaskID := postOne.WakeTaskIDs[0]
+
+	postTwo, err := service.PostRoomMessage(peerCaller, PostRoomMessageInput{
+		IdempotencyKey: "reviews-2",
+		Channel:        "reviews",
+		Kind:           "question",
+		Body:           "@author please check the review blocker",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{wakeTaskID}, postTwo.WakeTaskIDs)
+
+	postThree, err := service.PostRoomMessage(peerCaller, PostRoomMessageInput{
+		IdempotencyKey: "main-3",
+		Channel:        "main",
+		Kind:           "finding",
+		Body:           "@author additional main context",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{wakeTaskID}, postThree.WakeTaskIDs)
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		wakeTask := state.Tasks[wakeTaskID]
+		resumePrefix := protocol.TruncateUTF8Head(wakeTask.Instructions, protocol.SessionResumePromptMaximumBytes)
+		assert.Contains(t, resumePrefix, "- #1 (main/question")
+		assert.Contains(t, resumePrefix, "- #2 (reviews/question")
+		assert.Contains(t, resumePrefix, "- #3 (main/finding")
+		assert.Contains(t, resumePrefix, `channel: "reviews"`)
+		assert.Equal(t, []int64{1, 2, 3}, wakeTask.Origin.RoomSequences)
+		return nil
+	}))
+}
+
+func TestReleasedResidentNamedCoordinator_EmitsEventAndStallWhenUnattached(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := NewService(ServiceOptions{
+		Store: openedStore,
+		Token: "master-secret-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "op-1"}
+	thread, _, err := service.CreateThread(operatorCaller, CreateThreadInput{Title: "Unattached released coordinator handle"})
+	require.NoError(t, err)
+
+	nowText := service.nowUTC()
+	coordinatorHandle := "coordinator"
+	peerHandle := "peer"
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		state.Instances["inst-coord-released"] = protocol.AgentInstance{
+			ID: "inst-coord-released", ThreadID: thread.ID, Handle: coordinatorHandle,
+			Purpose: &protocol.InstancePurpose{Name: &coordinatorHandle},
+			Status:  "released", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: nowText},
+		}
+		state.Instances["inst-peer"] = protocol.AgentInstance{
+			ID: "inst-peer", ThreadID: thread.ID, Handle: peerHandle,
+			Purpose: &protocol.InstancePurpose{Name: &peerHandle},
+			Status:  "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 1800, ExpiresAt: extendLeaseTimestamp(nowText, 1800)},
+		}
+		state.Runs["run-peer-1"] = protocol.Run{
+			ID: "run-peer-1", ThreadID: thread.ID, InstanceID: "inst-peer", NodeID: "node-1",
+			Status: "running", CreatedAt: nowText,
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	peerCaller := CallerIdentity{Kind: "run", RunID: "run-peer-1", ThreadID: thread.ID, InstanceID: "inst-peer"}
+	_, err = service.PostRoomMessage(peerCaller, PostRoomMessageInput{
+		IdempotencyKey: "mention-released-coordinator",
+		Kind:           "question",
+		Body:           "@coordinator need approval to proceed",
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, openedStore.Read(func(state *store.State) error {
+		foundEvent := false
+		for _, event := range state.ThreadEvents[thread.ID] {
+			if event.Type == "room.mention_target_released" && event.InstanceID == "inst-coord-released" {
+				foundEvent = true
+				assert.Equal(t, "coordinator", event.Detail["handle"])
+				break
+			}
+		}
+		assert.True(t, foundEvent, "unattached thread mentioning released @coordinator resident must emit room.mention_target_released")
+		return nil
+	}))
+
+	peerOutput := "waiting for coordinator"
+	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+		Type: "run.completed", RunID: "run-peer-1", Output: &peerOutput,
+	})
+
+	threadContext, err := service.GetThreadContext(thread.ID)
+	require.NoError(t, err)
+	require.NotNil(t, threadContext.Stall)
+	assert.Equal(t, protocol.StallKindMentionTargetReleased, threadContext.Stall.Kind)
+	require.NotEmpty(t, threadContext.Stall.Conditions)
+	assert.Equal(t, "coordinator", threadContext.Stall.Conditions[0].Handle)
+	assert.Equal(t, "inst-coord-released", threadContext.Stall.Conditions[0].InstanceID)
+}
