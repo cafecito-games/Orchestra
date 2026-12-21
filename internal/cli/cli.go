@@ -331,6 +331,11 @@ management are enabled.
 Flags:
   --config string                TOML configuration file path (default ~/.orchestra/config.toml, env ORCHESTRA_CONFIG)
   --profile string               Configuration profile in config.toml (default "default", env ORCHESTRA_PROFILE)
+  --lobby-retention value           Lobby message retention (default 168h)
+  --lobby-presence-retention value  Join and leave event retention (default 24h)
+  --lobby-decision-retention value  Decision and contract retention (default 720h)
+  --lobby-offline-retention value   Time before hiding offline Lobby members (default 168h)
+  --lobby-cleanup-interval value    Automatic Lobby cleanup interval (default 1h)
   --listen string                HTTP/WebSocket listen address (default 127.0.0.1:8787, or <tailscale-ip>:8787 with --auth tailscale)
   --auth string                  Authentication mode: token or tailscale (default token)
   --token string                 Bearer token (auto-generated in <data-dir>/token in token mode)
@@ -353,6 +358,11 @@ func printMasterUsage(output io.Writer) {
 Flags:
   --config string                TOML configuration file path (default ~/.orchestra/config.toml, env ORCHESTRA_CONFIG)
   --profile string               Configuration profile in config.toml (default "default", env ORCHESTRA_PROFILE)
+  --lobby-retention value           Lobby message retention (default 168h)
+  --lobby-presence-retention value  Join and leave event retention (default 24h)
+  --lobby-decision-retention value  Decision and contract retention (default 720h)
+  --lobby-offline-retention value   Time before hiding offline Lobby members (default 168h)
+  --lobby-cleanup-interval value    Automatic Lobby cleanup interval (default 1h)
   --listen string                HTTP/WebSocket listen address (default 127.0.0.1:8787, or <tailscale-ip>:8787 with --auth tailscale, env ORCHESTRA_LISTEN)
   --auth string                  Authentication mode: token or tailscale (default token, env ORCHESTRA_AUTH_MODE)
   --token string                 Bearer token (auto-generated in <data-dir>/token in token mode, env ORCHESTRA_TOKEN)

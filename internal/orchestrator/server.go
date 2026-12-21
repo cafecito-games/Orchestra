@@ -65,6 +65,7 @@ type Configuration struct {
 	TLSKeyPath               string
 	ProjectProfilePath       string
 	LobbyPresenceGracePeriod time.Duration
+	LobbyRetention           *LobbyRetention
 	WithLocalWorker          bool
 	LocalWorker              slave.Configuration
 	LogLevel                 activitylog.Level
@@ -83,6 +84,7 @@ type ServiceOptions struct {
 	PongTimeout                time.Duration
 	SweepInterval              time.Duration
 	LobbyPresenceGracePeriod   time.Duration
+	LobbyRetention             *LobbyRetention
 	LobbyPresenceCheckInterval time.Duration
 	NodeUpdateTimeout          time.Duration
 	MCPSessionTimeout          time.Duration
@@ -134,6 +136,7 @@ type Service struct {
 	pongTimeout                time.Duration
 	sweepInterval              time.Duration
 	lobbyPresenceGracePeriod   time.Duration
+	lobbyRetention             LobbyRetention
 	lobbyPresenceCheckInterval time.Duration
 	nodeUpdateTimeout          time.Duration
 	mcpSessionTimeout          time.Duration
@@ -198,6 +201,13 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if sweepInterval <= 0 {
 		sweepInterval = 5 * time.Second
 	}
+	retention := defaultLobbyRetention()
+	if options.LobbyRetention != nil {
+		retention = *options.LobbyRetention
+		if err := retention.validate(); err != nil {
+			return nil, err
+		}
+	}
 	lobbyPresenceGracePeriod := options.LobbyPresenceGracePeriod
 	if lobbyPresenceGracePeriod <= 0 {
 		lobbyPresenceGracePeriod = defaultLobbyPresenceGracePeriod
@@ -251,6 +261,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 	}
 
 	service := &Service{
+		lobbyRetention:             retention,
 		baseContext:                context.Background(),
 		mode:                       mode,
 		store:                      options.Store,
@@ -314,6 +325,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 			}
 			if mailbox.Status == "online" {
 				mailbox.Status = "offline"
+				mailbox.LastSeenAt = nowText
 				mailbox.UpdatedAt = nowText
 				mailbox.LobbyOfflineAt = nowText
 				state.Mailboxes[mailboxID] = mailbox
@@ -344,6 +356,11 @@ func NewService(options ServiceOptions) (*Service, error) {
 		service.runLobbyPresenceLoop(backgroundContext)
 	})
 
+	if retention.Interval > 0 {
+		service.backgroundGroup.Go(func() {
+			service.runLobbyCleanupLoop(backgroundContext)
+		})
+	}
 	return service, nil
 }
 
@@ -434,6 +451,8 @@ func (service *Service) Handler() http.Handler {
 	mux.HandleFunc("/healthz", service.handleHealth)
 	mux.HandleFunc("/orchestrator-client", service.handleOrchestratorClientUpgrade)
 	mux.Handle("/mcp", service.requireBearerHandler(service.mcpHandler))
+	mux.HandleFunc("/api/lobby/cleanup", service.requireClusterAdmin(service.handleLobbyCleanup))
+	mux.HandleFunc("/api/lobby/pin", service.requireClusterAdmin(service.handleLobbyPin))
 	mux.HandleFunc("/api/mail/agents", service.requireBearer(service.handleAPIMailAgents))
 	mux.HandleFunc("/api/mail/messages", service.requireBearer(service.handleAPIMailMessages))
 	mux.HandleFunc("/api/mail/rename", service.requireClusterAdmin(service.handleAPIMailRename))
@@ -1860,6 +1879,7 @@ func (service *Service) handleAPIMailAgents(writer http.ResponseWriter, request 
 	onlineOnly := query.Get("onlineOnly") == "1" || strings.EqualFold(query.Get("onlineOnly"), "true")
 	includeReleased := query.Get("includeReleased") == "1" || strings.EqualFold(query.Get("includeReleased"), "true")
 	result, err := service.ListMailboxes(ListMailboxesInput{
+		IncludeHidden:   query.Get("includeHidden") == "1" || strings.EqualFold(query.Get("includeHidden"), "true"),
 		Host:            query.Get("host"),
 		OnlineOnly:      onlineOnly,
 		IncludeReleased: includeReleased,
@@ -2126,6 +2146,20 @@ func parseServerConfiguration(
 	flagSet.SetOutput(io.Discard)
 
 	var configuration Configuration
+	retention := defaultLobbyRetention()
+	retentionFlags := []struct {
+		name     string
+		duration *time.Duration
+	}{
+		{"lobby-retention", &retention.Messages},
+		{"lobby-presence-retention", &retention.Presence},
+		{"lobby-decision-retention", &retention.Decisions},
+		{"lobby-offline-retention", &retention.Offline},
+		{"lobby-cleanup-interval", &retention.Interval},
+	}
+	for _, entry := range retentionFlags {
+		flagSet.DurationVar(entry.duration, entry.name, *entry.duration, entry.name+" (0 disables)")
+	}
 	configuration.Mode = mode
 	var configFileFlag string
 	var profileFlag string
@@ -2180,6 +2214,14 @@ func parseServerConfiguration(
 		cliFlags[visited.Name] = true
 	})
 
+	for _, entry := range retentionFlags {
+		env := "ORCHESTRA_" + strings.ToUpper(strings.ReplaceAll(entry.name, "-", "_"))
+		if value := firstMasterEnvironment(lookupEnvironment, env); value != "" && !cliFlags[entry.name] {
+			if err := flagSet.Set(entry.name, value); err != nil {
+				return Configuration{}, fmt.Errorf("invalid %s: %w", env, err)
+			}
+		}
+	}
 	appliedProfile, profileErr := localstate.ApplyProfileToFlagSet(flagSet, localstate.ProfileOptions{
 		Subcommand:        subcommand,
 		ConfigFlag:        configFileFlag,
@@ -2193,6 +2235,10 @@ func parseServerConfiguration(
 	}
 	configuration.ConfigFilePath = appliedProfile.ConfigFilePath
 	configuration.Profile = appliedProfile.Profile
+	if err := retention.validate(); err != nil {
+		return Configuration{}, err
+	}
+	configuration.LobbyRetention = &retention
 
 	explicitFlags := map[string]bool{}
 	flagSet.Visit(func(visited *flag.Flag) {
@@ -2454,6 +2500,7 @@ func startRuntime(operationContext context.Context, configuration Configuration)
 		TailscaleVerifier:        verifier,
 		ProjectProfiles:          profiles,
 		LobbyPresenceGracePeriod: configuration.LobbyPresenceGracePeriod,
+		LobbyRetention:           configuration.LobbyRetention,
 		Logger:                   configuration.Logger,
 	})
 	if err != nil {

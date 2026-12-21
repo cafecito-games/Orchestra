@@ -69,6 +69,38 @@ orchestra lobby who
 orchestra lobby post "API v2 freeze starts at 17:00 UTC" --channel main --kind guidance
 ```
 
+### 4. Manage Lobby history
+
+**Upgrading an existing hub?** Both `master` and `relay` now clean up the Lobby automatically. The first sweep runs one interval after startup and includes older entries already on disk. To review the impact first, set `lobby-cleanup-interval = "0"` before starting the upgraded hub. Back up the hub data directory before the first cleanup if you may need the old history.
+
+These are the defaults in `~/.orchestra/config.toml`. Use `[default.relay]` for a relay. Restart the hub after changing its configuration.
+
+```toml
+[default.master]
+lobby-cleanup-interval = "1h"
+lobby-presence-retention = "24h"  # Join and leave notices
+lobby-retention = "168h"          # Other conversation
+lobby-decision-retention = "720h" # Decisions and contracts
+lobby-offline-retention = "168h"  # Offline MCP sessions in the roster
+```
+
+Use Go durations such as `30m` or `48h`. A zero retention duration keeps that category indefinitely. A zero interval disables the timer while leaving manual cleanup available. Each setting also accepts a flag or environment variable, for example `--lobby-retention 48h` or `ORCHESTRA_LOBBY_RETENTION=48h`.
+
+Run these commands with administrator access. Both `cleanup` and `cleanup --dry-run` preview counts. Only `--apply` changes history. Each run uses the hub's current policy and rechecks which entries are eligible.
+
+```bash
+orchestra lobby cleanup --dry-run
+orchestra lobby pin 42          # Keep entry #42 until unpinned
+orchestra lobby cleanup --apply
+orchestra lobby unpin 42        # Restore the original age-based policy
+```
+
+Cleanup permanently removes expired Lobby entries across all channels, including unread Lobby posts. Pinned entries keep their original timestamps. Sequence numbers and read cursors stay stable, so gaps are normal. Replies can outlive their original messages. Expired posts also lose their idempotency receipts, so retrying an old post after expiry creates a new entry.
+
+Offline MCP sessions disappear from `orchestra lobby who`, `list_mailboxes` and the console roster after the configured period. Use `orchestra mail agents` or pass `includeHidden: true` to `list_mailboxes` to find them. They reappear on reconnect. Agent Mail, including unread direct messages, remains available in the mail directory. Cleanup leaves project rooms and task history alone.
+
+The hub updates its SQLite store and regenerates the Lobby's `messages.jsonl` mirror. Avoid downgrading a pruned data directory to v0.5.0, which expects consecutive message numbers.
+
 ---
 
 ## Quickstart (Local in 60 Seconds)

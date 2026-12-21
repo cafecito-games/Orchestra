@@ -437,11 +437,12 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "list_mailboxes",
-			Description: "List registered peer agent mailboxes (<handle>@<host>) across interactive MCP sessions and slave nodes.",
+			Description: "List registered peer agent mailboxes (<handle>@<host>) across interactive MCP sessions and slave nodes. Set includeHidden to include offline agents hidden by Lobby retention.",
 			InputSchema: objectSchema(map[string]any{
 				"host":            map[string]any{"type": "string"},
 				"onlineOnly":      map[string]any{"type": "boolean"},
 				"includeReleased": map[string]any{"type": "boolean"},
+				"includeHidden":   map[string]any{"type": "boolean"},
 				"workspace":       map[string]any{"type": "string"},
 			}, nil),
 		},

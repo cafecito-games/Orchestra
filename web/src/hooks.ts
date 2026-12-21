@@ -336,6 +336,16 @@ export function useLiveRoom(threadId: string, options: LiveRoomOptions): LiveRoo
           consecutiveErrors = 0;
           setLiveError(null);
 
+          // A pin or cleanup can change already displayed entries without
+          // advancing the room sequence. Replace the snapshot in that case.
+          if (
+            threadId === "lobby" &&
+            (waitResult.cursorExpired || waitResult.events?.some((event) => event.type === "lobby.history_changed"))
+          ) {
+            setReloadNonce((value) => value + 1);
+            return;
+          }
+
           if (waitResult.eventCursor) {
             eventCursor = waitResult.eventCursor;
           }

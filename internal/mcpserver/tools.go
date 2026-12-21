@@ -440,11 +440,12 @@ var definitions = map[string]toolDefinition{
 	},
 	"list_mailboxes": {
 		title:       "List agent mailboxes",
-		description: "List peer agent mailboxes (<handle>@<host>) across interactive MCP sessions and slave nodes.",
+		description: "List peer agent mailboxes (<handle>@<host>) across interactive MCP sessions and slave nodes. Set includeHidden to include offline agents hidden by Lobby retention.",
 		input: object(schema{
 			"host":            text(),
 			"onlineOnly":      boolean(),
 			"includeReleased": boolean(),
+			"includeHidden":   boolean(),
 			"workspace":       text(),
 		}),
 		output:   resultSchema(schema{"mailboxes": objects()}, "mailboxes"),

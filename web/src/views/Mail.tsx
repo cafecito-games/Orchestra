@@ -17,7 +17,7 @@ export function Mail() {
   const [replyTo, setReplyTo] = useState<MailMessage | null>(null);
 
   const mailboxes = usePolledFetch<ListMailboxesResult>(
-    () => api<ListMailboxesResult>("/api/mail/agents"),
+    () => api<ListMailboxesResult>("/api/mail/agents?includeHidden=true"),
     [refreshNonce],
     pollMs,
   );
@@ -142,7 +142,7 @@ export function Mailbox({ address }: { address: string }) {
     pollMs,
   );
   const mailboxesState = usePolledFetch<ListMailboxesResult>(
-    () => api<ListMailboxesResult>("/api/mail/agents"),
+    () => api<ListMailboxesResult>("/api/mail/agents?includeHidden=true"),
     [refreshNonce],
     pollMs,
   );

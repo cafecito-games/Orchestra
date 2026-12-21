@@ -307,6 +307,7 @@ export interface StructuredBlock {
 }
 
 export interface RoomMessage {
+  pinned?: boolean;
   seq: number;
   id: string;
   threadId: string;
@@ -346,6 +347,7 @@ export interface ReadRoomResult {
 }
 
 export interface WaitRoomResult {
+  events?: { type: string }[];
   threadId: string;
   channel?: string;
   messages: RoomMessage[];

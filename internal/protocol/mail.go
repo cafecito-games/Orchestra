@@ -26,6 +26,7 @@ var (
 )
 
 type AgentMailbox struct {
+	LobbyHidden             bool     `json:"lobbyHidden,omitempty"`
 	ID                      string   `json:"id"`
 	Address                 string   `json:"address"`
 	Handle                  string   `json:"handle"`

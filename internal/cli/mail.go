@@ -87,6 +87,7 @@ func runMailAgents(
 	}
 
 	query := url.Values{}
+	query.Set("includeHidden", "true")
 	if strings.TrimSpace(*host) != "" {
 		query.Set("host", strings.TrimSpace(*host))
 	}

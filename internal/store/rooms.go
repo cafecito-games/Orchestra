@@ -15,6 +15,7 @@ import (
 )
 
 type roomMirrorUpdate struct {
+	rewrite       bool
 	head          protocol.ThreadRoomHead
 	allMessages   []protocol.RoomMessage
 	previousCount int
@@ -32,6 +33,7 @@ func isSafeRoomDirectoryName(directoryName string) bool {
 func collectRoomDiff(
 	previous *State,
 	next *State,
+	lobby lobbyChanges,
 ) (map[string]protocol.ThreadRoomHead, map[string][]protocol.RoomMessage, []roomMirrorUpdate, error) {
 	changedHeads := map[string]protocol.ThreadRoomHead{}
 	newMessages := map[string][]protocol.RoomMessage{}
@@ -45,13 +47,28 @@ func collectRoomDiff(
 		previousHead, hadPreviousHead := previous.RoomHeads[threadID]
 		previousSlice := previous.RoomMessages[threadID]
 		nextSlice := next.RoomMessages[threadID]
+		// Only explicit Lobby maintenance can edit existing entries. Ordinary
+		// mutations, including all project room writes, remain append-only.
+		if protocol.IsLobbyThreadID(threadID) && (len(lobby.removed) > 0 || lobby.pinned != nil) {
+			if len(nextSlice)+len(lobby.removed) != len(previousSlice) || previousHead != nextHead {
+				return nil, nil, nil, errors.New("cannot combine lobby maintenance with room appends")
+			}
+			mirrorUpdates = append(mirrorUpdates, roomMirrorUpdate{
+				head: nextHead, allMessages: nextSlice, rewrite: true,
+			})
+			continue
+		}
 		if len(nextSlice) < len(previousSlice) {
 			return nil, nil, nil, fmt.Errorf("room messages for thread %s cannot shrink (%d < %d)", threadID, len(nextSlice), len(previousSlice))
 		}
 
 		appended := nextSlice[len(previousSlice):]
+		lastSequence := int64(len(previousSlice))
+		if protocol.IsLobbyThreadID(threadID) {
+			lastSequence = previousHead.HeadSequence
+		}
 		for offset, entry := range appended {
-			expectedSequence := int64(len(previousSlice) + offset + 1)
+			expectedSequence := lastSequence + int64(offset) + 1
 			if entry.Sequence != expectedSequence {
 				return nil, nil, nil, fmt.Errorf("room message sequence mismatch in thread %s: got %d, want %d", threadID, entry.Sequence, expectedSequence)
 			}

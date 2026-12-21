@@ -632,10 +632,20 @@ func expandSettingPath(rawValue string, mode pathExpansionMode, homeDirectory st
 	}
 }
 
+func lobbyRetentionFlags() []flagSpecification {
+	return []flagSpecification{
+		{targetFlag: "lobby-retention", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOBBY_RETENTION"}},
+		{targetFlag: "lobby-presence-retention", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOBBY_PRESENCE_RETENTION"}},
+		{targetFlag: "lobby-decision-retention", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOBBY_DECISION_RETENTION"}},
+		{targetFlag: "lobby-offline-retention", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOBBY_OFFLINE_RETENTION"}},
+		{targetFlag: "lobby-cleanup-interval", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOBBY_CLEANUP_INTERVAL"}},
+	}
+}
+
 func subcommandSpecifications(subcommand string) []flagSpecification {
 	switch subcommand {
 	case SubcommandMaster:
-		return []flagSpecification{
+		return append([]flagSpecification{
 			{targetFlag: "listen", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LISTEN"}},
 			{targetFlag: "auth", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_AUTH_MODE"}},
 			{targetFlag: "token", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_TOKEN"}},
@@ -660,9 +670,9 @@ func subcommandSpecifications(subcommand string) []flagSpecification {
 			{targetFlag: "verbose", kind: valueKindBool, environmentVariables: []string{"ORCHESTRA_VERBOSE"}, cliAliases: []string{"log-level"}},
 			{targetFlag: "log-level", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOG_LEVEL"}},
 			{targetFlag: "log-format", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOG_FORMAT"}},
-		}
+		}, lobbyRetentionFlags()...)
 	case SubcommandRelay:
-		return []flagSpecification{
+		return append([]flagSpecification{
 			{targetFlag: "listen", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LISTEN"}},
 			{targetFlag: "auth", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_AUTH_MODE"}},
 			{targetFlag: "token", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_TOKEN"}},
@@ -676,7 +686,7 @@ func subcommandSpecifications(subcommand string) []flagSpecification {
 			{targetFlag: "verbose", kind: valueKindBool, environmentVariables: []string{"ORCHESTRA_VERBOSE"}, cliAliases: []string{"log-level"}},
 			{targetFlag: "log-level", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOG_LEVEL"}},
 			{targetFlag: "log-format", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_LOG_FORMAT"}},
-		}
+		}, lobbyRetentionFlags()...)
 	case SubcommandSlave:
 		return []flagSpecification{
 			{targetFlag: "endpoint", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_ENDPOINT", "CONTROL_ENDPOINT"}, cliAliases: []string{"control-endpoint"}},

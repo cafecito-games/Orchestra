@@ -184,8 +184,9 @@ func (service *Service) appendLobbyPresenceInState(
 		return fmt.Errorf("invalid lobby room directory name %q", head.DirectoryName)
 	}
 	existingMessages := state.RoomMessages[protocol.LobbyThreadID]
-	if head.HeadSequence != int64(len(existingMessages)) {
-		return fmt.Errorf("lobby room head sequence %d does not match message count %d", head.HeadSequence, len(existingMessages))
+	// Retention can leave gaps, including at the end of the room.
+	if len(existingMessages) > 0 && existingMessages[len(existingMessages)-1].Sequence > head.HeadSequence {
+		return fmt.Errorf("lobby room head sequence %d is behind the last retained message", head.HeadSequence)
 	}
 
 	labels, labelErr := protocol.NormalizeLabels(map[string]string{

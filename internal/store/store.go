@@ -69,6 +69,7 @@ const (
 )
 
 type Mutation struct {
+	lobby          lobbyChanges
 	explicitEvents []protocol.TaskEventEntry
 	commitHooks    []func()
 }
@@ -222,7 +223,7 @@ func (store *Store) Mutate(mutator func(state *State, mutation *Mutation) error)
 	working.ensureInitialized()
 	working.ensureRoomHeads()
 
-	changedRoomHeads, newRoomMessages, mirrorUpdates, err := collectRoomDiff(store.state, working)
+	changedRoomHeads, newRoomMessages, mirrorUpdates, err := collectRoomDiff(store.state, working, mutation.lobby)
 	if err != nil {
 		store.mutex.Unlock()
 		return nil, err
@@ -237,7 +238,7 @@ func (store *Store) Mutate(mutator func(state *State, mutation *Mutation) error)
 		return nil, err
 	}
 
-	if err := store.commitDiff(nextSerialized, working.EventStreams, committedEvents, prunedBelow, changedRoomHeads, newRoomMessages); err != nil {
+	if err := store.commitDiff(nextSerialized, working.EventStreams, committedEvents, prunedBelow, changedRoomHeads, newRoomMessages, mutation.lobby); err != nil {
 		store.mutex.Unlock()
 		return nil, err
 	}
@@ -246,7 +247,7 @@ func (store *Store) Mutate(mutator func(state *State, mutation *Mutation) error)
 	store.serialized = nextSerialized
 	updatesToSync := store.expandDirtyRoomMirrorUpdates(mirrorUpdates)
 	for _, mirrorUpdate := range updatesToSync {
-		_ = store.syncRoomMirror(mirrorUpdate, false)
+		_ = store.syncRoomMirror(mirrorUpdate, mirrorUpdate.rewrite)
 	}
 	hooks := mutation.commitHooks
 	store.mutex.Unlock()
@@ -640,6 +641,7 @@ func (store *Store) commitDiff(
 	prunedBelow map[string]int64,
 	changedRoomHeads map[string]protocol.ThreadRoomHead,
 	newRoomMessages map[string][]protocol.RoomMessage,
+	lobby lobbyChanges,
 ) error {
 	operationContext := context.Background()
 	transaction, err := store.database.BeginTx(operationContext, nil)
@@ -749,6 +751,10 @@ ON CONFLICT(thread_id) DO UPDATE SET
 				}
 			}
 		}
+	}
+
+	if err := lobby.commit(operationContext, transaction); err != nil {
+		return fmt.Errorf("persist lobby changes: %w", err)
 	}
 
 	if len(changedRoomHeads) > 0 || len(newRoomMessages) > 0 {
