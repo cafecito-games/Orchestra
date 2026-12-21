@@ -181,11 +181,20 @@ func (manager *LaunchdManager) Install(ctx context.Context, spec Spec) (InstallR
 		if writeErr := writeFileAtomically(unitPath, rendered, 0o644); writeErr != nil {
 			return InstallResult{}, writeErr
 		}
+		restorePreviousPlist := func(action string, commandResult CommandResult, commandErr error) error {
+			if restoreErr := writeFileAtomically(unitPath, existingBytes, 0o644); restoreErr != nil {
+				return fmt.Errorf("%w (also failed to restore previous plist: %w)", formatCommandError(action, commandResult, commandErr), restoreErr)
+			}
+			return formatCommandError(action+" (restored previous plist)", commandResult, commandErr)
+		}
 		if existedBefore {
-			if _, printErr := manager.options.RunCommand(ctx, "launchctl", "print", serviceTarget); printErr == nil {
+			printResult, printErr := manager.options.RunCommand(ctx, "launchctl", "print", serviceTarget)
+			if printErr == nil {
 				if bootoutResult, bootoutErr := manager.options.RunCommand(ctx, "launchctl", "bootout", serviceTarget); bootoutErr != nil {
-					return InstallResult{}, formatCommandError("launchctl bootout failed (unit left in place)", bootoutResult, bootoutErr)
+					return InstallResult{}, restorePreviousPlist("launchctl bootout failed", bootoutResult, bootoutErr)
 				}
+			} else if !isLaunchdServiceNotFound(printResult, printErr) {
+				return InstallResult{}, restorePreviousPlist("launchctl print failed", printResult, printErr)
 			}
 			restarted = true
 		}
@@ -198,6 +207,9 @@ func (manager *LaunchdManager) Install(ctx context.Context, spec Spec) (InstallR
 	} else {
 		printResult, printErr := manager.options.RunCommand(ctx, "launchctl", "print", serviceTarget)
 		if printErr != nil {
+			if !isLaunchdServiceNotFound(printResult, printErr) {
+				return InstallResult{}, formatCommandError("launchctl print failed", printResult, printErr)
+			}
 			if enableResult, enableErr := manager.options.RunCommand(ctx, "launchctl", "enable", serviceTarget); enableErr != nil {
 				return InstallResult{}, formatCommandError("launchctl enable failed (unit left in place)", enableResult, enableErr)
 			}
@@ -256,10 +268,13 @@ func (manager *LaunchdManager) Uninstall(ctx context.Context) (UninstallResult, 
 	}
 
 	serviceTarget := manager.serviceTarget()
-	if _, printErr := manager.options.RunCommand(ctx, "launchctl", "print", serviceTarget); printErr == nil {
+	printResult, printErr := manager.options.RunCommand(ctx, "launchctl", "print", serviceTarget)
+	if printErr == nil {
 		if bootoutResult, bootoutErr := manager.options.RunCommand(ctx, "launchctl", "bootout", serviceTarget); bootoutErr != nil {
 			return UninstallResult{}, formatCommandError("launchctl bootout failed", bootoutResult, bootoutErr)
 		}
+	} else if !isLaunchdServiceNotFound(printResult, printErr) {
+		return UninstallResult{}, formatCommandError("launchctl print failed", printResult, printErr)
 	}
 
 	if removeErr := os.Remove(unitPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -331,6 +346,9 @@ func (manager *LaunchdManager) Status(ctx context.Context) (Status, error) {
 
 	printResult, printErr := manager.options.RunCommand(ctx, "launchctl", "print", manager.serviceTarget())
 	if printErr != nil {
+		if !isLaunchdServiceNotFound(printResult, printErr) {
+			return Status{}, formatCommandError("query launchd service state", printResult, printErr)
+		}
 		status.State = StateStopped
 		status.Detail = "not loaded in launchd"
 		return status, nil
@@ -468,4 +486,15 @@ func parseLaunchdStateLine(output string) string {
 
 func isLaunchdRunning(output string) bool {
 	return parseLaunchdStateLine(output) == "running"
+}
+
+func isLaunchdServiceNotFound(result CommandResult, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if result.ExitCode == 113 || result.ExitCode == 3 {
+		return true
+	}
+	combined := strings.ToLower(result.Stderr + "\n" + result.Stdout)
+	return strings.Contains(combined, "could not find service")
 }

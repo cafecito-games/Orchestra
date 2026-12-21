@@ -121,23 +121,36 @@ func (manager *SystemdManager) Install(ctx context.Context, spec Spec) (InstallR
 		if writeErr := writeFileAtomically(unitPath, rendered, 0o644); writeErr != nil {
 			return InstallResult{}, writeErr
 		}
+		rollbackOnUpdateFailure := func(action string, commandResult CommandResult, commandErr error) error {
+			if !existedBefore {
+				return formatCommandError(action+" (unit left in place)", commandResult, commandErr)
+			}
+			if restoreErr := writeFileAtomically(unitPath, existingBytes, 0o644); restoreErr != nil {
+				return fmt.Errorf("%w (also failed to restore previous unit: %w)", formatCommandError(action, commandResult, commandErr), restoreErr)
+			}
+			_, _ = manager.options.RunCommand(ctx, "systemctl", "--user", "daemon-reload")
+			return formatCommandError(action+" (restored previous unit)", commandResult, commandErr)
+		}
 		if reloadResult, reloadErr := manager.options.RunCommand(ctx, "systemctl", "--user", "daemon-reload"); reloadErr != nil {
-			return InstallResult{}, formatCommandError("systemctl --user daemon-reload failed (unit left in place)", reloadResult, reloadErr)
+			return InstallResult{}, rollbackOnUpdateFailure("systemctl --user daemon-reload failed", reloadResult, reloadErr)
 		}
 		if existedBefore {
 			if enableResult, enableErr := manager.options.RunCommand(ctx, "systemctl", "--user", "enable", systemdUnitName); enableErr != nil {
-				return InstallResult{}, formatCommandError("systemctl --user enable failed (unit left in place)", enableResult, enableErr)
+				return InstallResult{}, rollbackOnUpdateFailure("systemctl --user enable failed", enableResult, enableErr)
 			}
 			if restartResult, restartErr := manager.options.RunCommand(ctx, "systemctl", "--user", "restart", systemdUnitName); restartErr != nil {
-				return InstallResult{}, formatCommandError("systemctl --user restart failed (unit left in place)", restartResult, restartErr)
+				return InstallResult{}, rollbackOnUpdateFailure("systemctl --user restart failed", restartResult, restartErr)
 			}
 			restarted = true
 		} else {
 			if enableResult, enableErr := manager.options.RunCommand(ctx, "systemctl", "--user", "enable", "--now", systemdUnitName); enableErr != nil {
-				return InstallResult{}, formatCommandError("systemctl --user enable --now failed (unit left in place)", enableResult, enableErr)
+				return InstallResult{}, rollbackOnUpdateFailure("systemctl --user enable --now failed", enableResult, enableErr)
 			}
 		}
 	} else {
+		if reloadResult, reloadErr := manager.options.RunCommand(ctx, "systemctl", "--user", "daemon-reload"); reloadErr != nil {
+			return InstallResult{}, formatCommandError("systemctl --user daemon-reload failed (unit left in place)", reloadResult, reloadErr)
+		}
 		if enableResult, enableErr := manager.options.RunCommand(ctx, "systemctl", "--user", "enable", "--now", systemdUnitName); enableErr != nil {
 			return InstallResult{}, formatCommandError("systemctl --user enable --now failed (unit left in place)", enableResult, enableErr)
 		}
@@ -187,12 +200,12 @@ func (manager *SystemdManager) Uninstall(ctx context.Context) (UninstallResult, 
 	}
 
 	if stopResult, stopErr := manager.options.RunCommand(ctx, "systemctl", "--user", "stop", systemdUnitName); stopErr != nil {
-		if !isSystemdUnitMissingResult(stopResult) {
+		if !isSystemdUnitMissingResult(stopResult, stopErr) {
 			return UninstallResult{}, formatCommandError("systemctl --user stop failed", stopResult, stopErr)
 		}
 	}
 	if disableResult, disableErr := manager.options.RunCommand(ctx, "systemctl", "--user", "disable", systemdUnitName); disableErr != nil {
-		if !isSystemdUnitMissingResult(disableResult) {
+		if !isSystemdUnitMissingResult(disableResult, disableErr) {
 			return UninstallResult{}, formatCommandError("systemctl --user disable failed", disableResult, disableErr)
 		}
 	}
@@ -346,7 +359,10 @@ func (manager *SystemdManager) resolveUsername() string {
 	return ""
 }
 
-func isSystemdUnitMissingResult(result CommandResult) bool {
+func isSystemdUnitMissingResult(result CommandResult, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	if result.ExitCode == 5 {
 		return true
 	}

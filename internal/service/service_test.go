@@ -776,6 +776,71 @@ func TestSystemdLifecycleIdempotencyAndFailClosed(t *testing.T) {
 		require.ErrorIs(t, statErr, os.ErrNotExist)
 	})
 
+	t.Run("failed changed reinstall restores previous unit so retry restarts with new config", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		binaryPath := writeFakeBinary(t, filepath.Join(home, "bin", "orchestra"))
+
+		failReloadOnce := false
+		restarted := false
+		runner := &fakeCommandRunner{}
+		runner.handler = func(_ context.Context, name string, arguments ...string) (CommandResult, error) {
+			command := name + " " + strings.Join(arguments, " ")
+			switch command {
+			case "systemctl --user show-environment", "systemctl --user enable orchestra.service",
+				"systemctl --user enable --now orchestra.service":
+				return CommandResult{}, nil
+			case "systemctl --user daemon-reload":
+				if failReloadOnce {
+					failReloadOnce = false
+					return CommandResult{Stderr: "transient daemon-reload failure", ExitCode: 1}, errors.New("exit status 1")
+				}
+				return CommandResult{}, nil
+			case "systemctl --user restart orchestra.service":
+				restarted = true
+				return CommandResult{}, nil
+			case "loginctl show-user alice -p Linger --value":
+				return CommandResult{Stdout: "yes\n"}, nil
+			default:
+				return CommandResult{}, nil
+			}
+		}
+
+		manager := NewSystemdManager(Options{
+			LookupEnvironment: mapLookup(map[string]string{"HOME": home, "USER": "alice"}),
+			LookPath:          func(name string) (string, error) { return "/usr/bin/" + name, nil },
+			RunCommand:        runner.run,
+			ExecutablePath:    func() (string, error) { return binaryPath, nil },
+		})
+
+		_, err := manager.Install(t.Context(), Spec{Mode: ModeMaster})
+		require.NoError(t, err)
+		unitPath, err := manager.UnitPath()
+		require.NoError(t, err)
+		originalUnit, err := os.ReadFile(unitPath)
+		require.NoError(t, err)
+
+		// Attempt update to relay mode while daemon-reload fails.
+		failReloadOnce = true
+		_, err = manager.Install(t.Context(), Spec{Mode: ModeRelay})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "restored previous unit")
+
+		// Previous unit must be restored on disk so retry does not skip restart.
+		afterFailUnit, err := os.ReadFile(unitPath)
+		require.NoError(t, err)
+		assert.Equal(t, originalUnit, afterFailUnit)
+		assert.False(t, restarted)
+
+		// Retrying the same update now takes the changed path and restarts.
+		retryResult, err := manager.Install(t.Context(), Spec{Mode: ModeRelay})
+		require.NoError(t, err)
+		assert.True(t, retryResult.Changed)
+		assert.True(t, retryResult.Restarted)
+		assert.True(t, restarted)
+		assert.Equal(t, ModeRelay, retryResult.Mode)
+	})
+
 	t.Run("versioned binary path emits warning and linger directory fallback works", func(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
@@ -1056,6 +1121,116 @@ func TestLaunchdLifecycleIdempotencyAndFailClosed(t *testing.T) {
 
 		_, err = manager.Status(t.Context())
 		require.ErrorIs(t, err, ErrForeignUnit)
+	})
+
+	t.Run("failed bootout restores previous plist so retry applies update", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		binaryPath := writeFakeBinary(t, filepath.Join(home, "bin", "orchestra"))
+
+		failBootoutOnce := false
+		bootstrapped := 0
+		runner := &fakeCommandRunner{}
+		runner.handler = func(_ context.Context, name string, arguments ...string) (CommandResult, error) {
+			command := name + " " + strings.Join(arguments, " ")
+			switch {
+			case command == "launchctl print gui/501":
+				return CommandResult{}, nil
+			case command == "launchctl print gui/501/games.cafecito.orchestra":
+				return CommandResult{Stdout: "\tstate = running\n"}, nil
+			case command == "launchctl bootout gui/501/games.cafecito.orchestra":
+				if failBootoutOnce {
+					failBootoutOnce = false
+					return CommandResult{Stderr: "Boot-out failed: 5", ExitCode: 5}, errors.New("exit status 5")
+				}
+				return CommandResult{}, nil
+			case command == "launchctl enable gui/501/games.cafecito.orchestra":
+				return CommandResult{}, nil
+			case strings.HasPrefix(command, "launchctl bootstrap gui/501 "):
+				bootstrapped++
+				return CommandResult{}, nil
+			default:
+				return CommandResult{}, nil
+			}
+		}
+
+		manager := NewLaunchdManager(Options{
+			LookupEnvironment: mapLookup(map[string]string{"HOME": home}),
+			LookPath:          func(name string) (string, error) { return "/bin/" + name, nil },
+			RunCommand:        runner.run,
+			ExecutablePath:    func() (string, error) { return binaryPath, nil },
+			UserID:            func() int { return 501 },
+		})
+
+		_, err := manager.Install(t.Context(), Spec{Mode: ModeMaster})
+		require.NoError(t, err)
+		unitPath, err := manager.UnitPath()
+		require.NoError(t, err)
+		originalPlist, err := os.ReadFile(unitPath)
+		require.NoError(t, err)
+
+		failBootoutOnce = true
+		_, err = manager.Install(t.Context(), Spec{Mode: ModeRelay})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "restored previous plist")
+
+		afterFailPlist, err := os.ReadFile(unitPath)
+		require.NoError(t, err)
+		assert.Equal(t, originalPlist, afterFailPlist)
+		assert.Equal(t, 1, bootstrapped)
+
+		retryResult, err := manager.Install(t.Context(), Spec{Mode: ModeRelay})
+		require.NoError(t, err)
+		assert.True(t, retryResult.Changed)
+		assert.True(t, retryResult.Restarted)
+		assert.Equal(t, 2, bootstrapped)
+	})
+
+	t.Run("uninstall propagates launchctl print cancellation and preserves plist", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		binaryPath := writeFakeBinary(t, filepath.Join(home, "bin", "orchestra"))
+		runner := &fakeCommandRunner{}
+		failPrintCanceled := false
+		runner.handler = func(_ context.Context, name string, arguments ...string) (CommandResult, error) {
+			command := name + " " + strings.Join(arguments, " ")
+			switch command {
+			case "launchctl print gui/501":
+				return CommandResult{}, nil
+			case "launchctl print gui/501/games.cafecito.orchestra":
+				if failPrintCanceled {
+					return CommandResult{ExitCode: -1}, context.Canceled
+				}
+				return CommandResult{Stdout: "\tstate = running\n"}, nil
+			default:
+				return CommandResult{}, nil
+			}
+		}
+
+		manager := NewLaunchdManager(Options{
+			LookupEnvironment: mapLookup(map[string]string{"HOME": home}),
+			LookPath:          func(name string) (string, error) { return "/bin/" + name, nil },
+			RunCommand:        runner.run,
+			ExecutablePath:    func() (string, error) { return binaryPath, nil },
+			UserID:            func() int { return 501 },
+		})
+
+		_, err := manager.Install(t.Context(), Spec{Mode: ModeMaster})
+		require.NoError(t, err)
+		unitPath, err := manager.UnitPath()
+		require.NoError(t, err)
+
+		failPrintCanceled = true
+		_, err = manager.Uninstall(t.Context())
+		require.ErrorIs(t, err, context.Canceled)
+
+		// Plist must remain intact because the running job could not be inspected or stopped.
+		_, statErr := os.Stat(unitPath)
+		require.NoError(t, statErr)
+
+		// Status also propagates non-not-found inspection errors.
+		_, err = manager.Status(t.Context())
+		require.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("bootstrap failure leaves plist in place and status reports installed stopped", func(t *testing.T) {
