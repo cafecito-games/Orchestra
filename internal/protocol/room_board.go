@@ -10,6 +10,7 @@ import (
 )
 
 const (
+	LobbyThreadID           = "lobby"
 	DefaultRoomChannel      = "main"
 	AllRoomChannels         = "*"
 	RoomChannelMaximumBytes = 64
@@ -66,6 +67,11 @@ type ThreadStallReport struct {
 	RoomSequence      int64                  `json:"roomSequence,omitempty"`
 	BlockedTaskIDs    []string               `json:"blockedTaskIds,omitempty"`
 	Conditions        []ThreadStallCondition `json:"conditions"`
+}
+
+// IsLobbyThreadID reports whether threadID identifies the reserved built-in lobby thread.
+func IsLobbyThreadID(threadID string) bool {
+	return threadID == LobbyThreadID
 }
 
 // NormalizeRoomChannel validates and normalizes a room channel name, mapping "" and "main"

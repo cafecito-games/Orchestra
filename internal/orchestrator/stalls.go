@@ -17,7 +17,7 @@ import (
 // ThreadStallReport when an open thread is quiescent (zero active runs, zero ready/running
 // tasks, all non-terminal instances idle or ready) and at least one stall condition holds.
 func EvaluateThreadStall(state *store.State, threadID string, now time.Time) *protocol.ThreadStallReport {
-	if state == nil || !protocol.IsIdentifier(threadID) {
+	if state == nil || !protocol.IsIdentifier(threadID) || protocol.IsLobbyThreadID(threadID) {
 		return nil
 	}
 	thread, exists := state.Threads[threadID]
@@ -111,6 +111,9 @@ func EvaluateThreadStall(state *store.State, threadID string, now time.Time) *pr
 func (service *Service) CheckThreadStall(threadID string) (*protocol.ThreadStallReport, bool, error) {
 	if !protocol.IsIdentifier(threadID) {
 		return nil, false, invalidRequest("threadId is required")
+	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return nil, false, nil
 	}
 
 	var fastReport *protocol.ThreadStallReport

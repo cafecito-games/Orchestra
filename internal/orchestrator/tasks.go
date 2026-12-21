@@ -203,6 +203,9 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 	if !protocol.IsIdentifier(threadID) {
 		return SubmitTasksResult{}, invalidRequest("threadId is required")
 	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return SubmitTasksResult{}, invalidRequest("cannot submit tasks to the lobby thread")
+	}
 	if caller.Kind == "run" {
 		if !caller.CanDelegate {
 			return SubmitTasksResult{}, forbiddenError("this worker instance is not authorized to delegate tasks")

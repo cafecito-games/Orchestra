@@ -168,6 +168,9 @@ func (service *Service) ClaimTask(
 	if threadID != "" && !protocol.IsIdentifier(threadID) {
 		return ClaimTaskResult{}, invalidRequest("threadId is malformed")
 	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return ClaimTaskResult{}, invalidRequest("cannot claim tasks in the lobby thread")
+	}
 	if err := requireScopeOperation(caller, protocol.AccessOpClaim); err != nil {
 		return ClaimTaskResult{}, err
 	}
@@ -218,6 +221,9 @@ func (service *Service) ClaimTask(
 				if !exists || (threadID != "" && task.ThreadID != threadID) {
 					return notFound(fmt.Sprintf("task %s does not exist", taskID))
 				}
+				if protocol.IsLobbyThreadID(task.ThreadID) {
+					return invalidRequest("cannot claim tasks in the lobby thread")
+				}
 				if err := requireScopeThread(caller, task.ThreadID); err != nil {
 					return err
 				}
@@ -253,6 +259,8 @@ func (service *Service) ClaimTask(
 						if task.ThreadID != effectiveThreadID {
 							continue
 						}
+					} else if protocol.IsLobbyThreadID(task.ThreadID) {
+						continue
 					} else if thread, threadExists := state.Threads[task.ThreadID]; !threadExists || thread.Status != "open" {
 						continue
 					}

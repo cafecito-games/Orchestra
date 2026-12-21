@@ -87,10 +87,20 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		if caller.RunID == "" || caller.ThreadID == "" {
 			return ReadRoomResult{}, forbiddenError("read_room requires an active worker run")
 		}
-		if threadID != "" && threadID != caller.ThreadID {
-			return ReadRoomResult{}, forbiddenError("worker run cannot read another thread's room")
+		if threadID == "" {
+			threadID = caller.ThreadID
+		} else if threadID != caller.ThreadID {
+			if !protocol.IsLobbyThreadID(threadID) {
+				return ReadRoomResult{}, forbiddenError("worker run cannot read another thread's room")
+			}
+			isResident, residentErr := service.isResidentInstanceCaller(caller)
+			if residentErr != nil {
+				return ReadRoomResult{}, residentErr
+			}
+			if !isResident {
+				return ReadRoomResult{}, forbiddenError("worker run cannot read another thread's room")
+			}
 		}
-		threadID = caller.ThreadID
 	} else if !protocol.IsIdentifier(threadID) {
 		return ReadRoomResult{}, invalidRequest("threadId is required")
 	}
@@ -142,6 +152,9 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 	var targetAttachmentSequence int64
 
 	err := service.store.Read(func(state *store.State) error {
+		if caller.Kind == "run" && threadID != caller.ThreadID && !isResidentInstanceCallerInState(state, caller) {
+			return forbiddenError("worker run cannot read another thread's room")
+		}
 		thread, exists := state.Threads[threadID]
 		if !exists {
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
@@ -274,7 +287,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		return ReadRoomResult{}, err
 	}
 
-	shouldRecordDelivered := caller.Kind == "run" && caller.RunID != "" && len(result.Messages) > 0
+	shouldRecordDelivered := caller.Kind == "run" && caller.RunID != "" && len(result.Messages) > 0 && !protocol.IsLobbyThreadID(threadID)
 	if shouldAdvanceTask || shouldAdvanceInstance || shouldAdvanceAttachment || shouldRecordDelivered {
 		_, mutateErr := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 			nowText := service.nowUTC()
@@ -341,10 +354,20 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		if caller.RunID == "" || caller.ThreadID == "" {
 			return PostRoomMessageResult{}, forbiddenError("post_room_message requires an active worker run")
 		}
-		if threadID != "" && threadID != caller.ThreadID {
-			return PostRoomMessageResult{}, forbiddenError("worker run cannot post to another thread's room")
+		if threadID == "" {
+			threadID = caller.ThreadID
+		} else if threadID != caller.ThreadID {
+			if !protocol.IsLobbyThreadID(threadID) {
+				return PostRoomMessageResult{}, forbiddenError("worker run cannot post to another thread's room")
+			}
+			isResident, residentErr := service.isResidentInstanceCaller(caller)
+			if residentErr != nil {
+				return PostRoomMessageResult{}, residentErr
+			}
+			if !isResident {
+				return PostRoomMessageResult{}, forbiddenError("worker run cannot post to another thread's room")
+			}
 		}
-		threadID = caller.ThreadID
 		if !caller.CanDelegate && input.Nudge {
 			return PostRoomMessageResult{}, forbiddenError("non-delegating worker runs cannot broadcast thread-wide room nudges; target nudgeTaskIds or @mention handles")
 		}
@@ -448,6 +471,9 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 
 	var result PostRoomMessageResult
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		if caller.Kind == "run" && threadID != caller.ThreadID && !isResidentInstanceCallerInState(state, caller) {
+			return forbiddenError("worker run cannot post to another thread's room")
+		}
 		thread, exists := state.Threads[threadID]
 		if !exists {
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
@@ -842,6 +868,9 @@ func (service *Service) NudgeRoom(caller CallerIdentity, input NudgeRoomInput) (
 	if !protocol.IsIdentifier(threadID) {
 		return NudgeRoomResult{}, invalidRequest("threadId is required")
 	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return NudgeRoomResult{}, invalidRequest("cannot nudge tasks in the lobby thread")
+	}
 	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
 	if idempotencyKey == "" || !protocol.IsBoundedString(idempotencyKey, 128) {
 		return NudgeRoomResult{}, invalidRequest("idempotencyKey must be between 1 and 128 bytes")
@@ -857,6 +886,9 @@ func (service *Service) NudgeRoom(caller CallerIdentity, input NudgeRoomInput) (
 
 	var result NudgeRoomResult
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		if caller.Kind == "run" && threadID != caller.ThreadID && !isResidentInstanceCallerInState(state, caller) {
+			return forbiddenError("worker run cannot post to another thread's room")
+		}
 		thread, exists := state.Threads[threadID]
 		if !exists {
 			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
@@ -1010,6 +1042,36 @@ func resolveCallerInstanceID(state *store.State, caller CallerIdentity) string {
 		}
 	}
 	return ""
+}
+
+func isResidentInstanceCallerInState(state *store.State, caller CallerIdentity) bool {
+	if caller.Kind != "run" {
+		return false
+	}
+	instanceID := resolveCallerInstanceID(state, caller)
+	if instanceID == "" {
+		return false
+	}
+	instance, exists := state.Instances[instanceID]
+	if !exists {
+		return false
+	}
+	if instance.AutoManaged || protocol.IsTerminalInstanceStatus(instance.Status) {
+		return false
+	}
+	if instance.ThreadID != "" && caller.ThreadID != "" && instance.ThreadID != caller.ThreadID {
+		return false
+	}
+	return true
+}
+
+func (service *Service) isResidentInstanceCaller(caller CallerIdentity) (bool, error) {
+	isResident := false
+	err := service.store.Read(func(state *store.State) error {
+		isResident = isResidentInstanceCallerInState(state, caller)
+		return nil
+	})
+	return isResident, err
 }
 
 func roomEntryMatchesReadChannel(

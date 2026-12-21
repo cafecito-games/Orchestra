@@ -69,6 +69,33 @@ type ThreadContextResponse struct {
 	EventCursor      string                      `json:"eventCursor,omitempty"`
 }
 
+func (service *Service) ensureLobbyThread() error {
+	_, err := service.store.Mutate(func(state *store.State, _ *store.Mutation) error {
+		if _, exists := state.Threads[protocol.LobbyThreadID]; exists {
+			return nil
+		}
+		nowText := service.nowUTC()
+		state.Threads[protocol.LobbyThreadID] = protocol.Thread{
+			ID:        protocol.LobbyThreadID,
+			Title:     "Lobby",
+			Status:    "open",
+			CreatedAt: nowText,
+			UpdatedAt: nowText,
+		}
+		if _, hasHead := state.RoomHeads[protocol.LobbyThreadID]; !hasHead {
+			state.RoomHeads[protocol.LobbyThreadID] = protocol.ThreadRoomHead{
+				ThreadID:      protocol.LobbyThreadID,
+				DirectoryName: protocol.RoomDirectoryName(protocol.LobbyThreadID, nowText),
+				HeadSequence:  0,
+				CreatedAt:     nowText,
+				UpdatedAt:     nowText,
+			}
+		}
+		return nil
+	})
+	return err
+}
+
 func (service *Service) CreateThread(
 	caller CallerIdentity,
 	input CreateThreadInput,
@@ -178,6 +205,9 @@ func (service *Service) ListThreads(input ListThreadsInput) ([]protocol.Thread, 
 	var threads []protocol.Thread
 	err := service.store.Read(func(state *store.State) error {
 		for _, thread := range state.Threads {
+			if protocol.IsLobbyThreadID(thread.ID) {
+				continue
+			}
 			if input.Status != "" && thread.Status != input.Status {
 				continue
 			}
@@ -210,8 +240,12 @@ func (service *Service) AttachThread(
 	caller CallerIdentity,
 	input AttachThreadInput,
 ) (protocol.ThreadAttachment, string, error) {
-	if !protocol.IsIdentifier(input.ThreadID) {
+	threadID := strings.TrimSpace(input.ThreadID)
+	if !protocol.IsIdentifier(threadID) {
 		return protocol.ThreadAttachment{}, "", invalidRequest("threadId is required")
+	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return protocol.ThreadAttachment{}, "", invalidRequest("cannot attach to the lobby thread")
 	}
 	clientID := caller.ClientID
 	if clientID == "" {
@@ -234,14 +268,14 @@ func (service *Service) AttachThread(
 	var latestCursor string
 
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		if _, exists := state.Threads[input.ThreadID]; !exists {
-			return notFound(fmt.Sprintf("thread %s does not exist", input.ThreadID))
+		if _, exists := state.Threads[threadID]; !exists {
+			return notFound(fmt.Sprintf("thread %s does not exist", threadID))
 		}
 		nowText := service.nowUTC()
 		var displacedSessionID string
 
 		for attachmentID, existing := range state.Attachments {
-			if existing.ThreadID != input.ThreadID || existing.Status != "attached" {
+			if existing.ThreadID != threadID || existing.Status != "attached" {
 				continue
 			}
 			if existing.ClientID == clientID && existing.SessionID == sessionID {
@@ -249,8 +283,8 @@ func (service *Service) AttachThread(
 				existing.UpdatedAt = nowText
 				state.Attachments[attachmentID] = existing
 				attached = existing
-				stream := state.EventStreams[input.ThreadID]
-				cursor, _ := service.encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
+				stream := state.EventStreams[threadID]
+				cursor, _ := service.encodeThreadEventCursor(threadID, effectiveCaller, readerKey, stream.Head)
 				latestCursor = cursor
 				return nil
 			}
@@ -261,10 +295,10 @@ func (service *Service) AttachThread(
 			state.Attachments[attachmentID] = existing
 		}
 
-		stream := state.EventStreams[input.ThreadID]
+		stream := state.EventStreams[threadID]
 		attached = protocol.ThreadAttachment{
 			ID:              protocol.NewIdentifier("attach"),
-			ThreadID:        input.ThreadID,
+			ThreadID:        threadID,
 			ClientID:        clientID,
 			SessionID:       sessionID,
 			PrincipalKind:   caller.PrincipalKind,
@@ -278,15 +312,15 @@ func (service *Service) AttachThread(
 			UpdatedAt:       nowText,
 		}
 		state.Attachments[attached.ID] = attached
-		cursor, _ := service.encodeThreadEventCursor(input.ThreadID, effectiveCaller, readerKey, stream.Head)
+		cursor, _ := service.encodeThreadEventCursor(threadID, effectiveCaller, readerKey, stream.Head)
 		latestCursor = cursor
 
 		if displacedSessionID != "" {
-			threadID := input.ThreadID
+			displacedThreadID := threadID
 			mutation.OnCommit(func() {
 				service.sendToOrchestratorSession(displacedSessionID, protocol.OrchestratorServerMessage{
 					Type:     "attachment.replaced",
-					ThreadID: threadID,
+					ThreadID: displacedThreadID,
 					Reason:   "another orchestrator session attached to this thread",
 					At:       service.nowUTC(),
 				})
@@ -329,12 +363,15 @@ func (service *Service) DetachThread(caller CallerIdentity, input DetachThreadIn
 }
 
 func (service *Service) UpdateThread(caller CallerIdentity, input UpdateThreadInput) (protocol.Thread, error) {
-	threadID := input.ThreadID
+	threadID := strings.TrimSpace(input.ThreadID)
 	if threadID == "" && caller.Kind == "run" {
 		threadID = caller.ThreadID
 	}
 	if !protocol.IsIdentifier(threadID) {
 		return protocol.Thread{}, invalidRequest("threadId is required")
+	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return protocol.Thread{}, invalidRequest("cannot update the lobby thread")
 	}
 	if caller.Kind == "run" && caller.ThreadID != "" && caller.ThreadID != threadID {
 		return protocol.Thread{}, forbiddenError("worker run cannot update another thread")
