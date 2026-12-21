@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -479,4 +480,79 @@ func TestMCPServerExposesSetStatusToolForWorkers(t *testing.T) {
 	assert.NotEqual(t, true, resultMap["isError"])
 	assert.Equal(t, "set_status", capturedMethod)
 	assert.Equal(t, "Investigating lobby subscriptions", capturedArguments["summary"])
+}
+
+func TestMCPServerInitialize_ReturnsLobbyInstructions(t *testing.T) {
+	operationContext := t.Context()
+	workspaceDirectory := t.TempDir()
+
+	server := New(
+		func(_ context.Context, runID string, method string, _ json.RawMessage) (json.RawMessage, error) {
+			return json.Marshal(map[string]any{"runId": runID, "method": method})
+		},
+		nil,
+	)
+	require.NoError(t, server.Start(operationContext))
+
+	testCases := []struct {
+		name        string
+		canDelegate bool
+	}{
+		{name: "standard worker", canDelegate: false},
+		{name: "delegating worker", canDelegate: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			configuration, err := server.Grant("run-init-"+testCase.name, workspaceDirectory, testCase.canDelegate)
+			require.NoError(t, err)
+			defer server.Revoke(configuration.Token)
+
+			body, marshalErr := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "initialize",
+				"params": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{},
+					"clientInfo":      map[string]string{"name": "worker-init-test", "version": "1.0.0"},
+				},
+			})
+			require.NoError(t, marshalErr)
+
+			request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodPost, configuration.URL, bytes.NewReader(body))
+			require.NoError(t, requestErr)
+			request.Header.Set("Authorization", "Bearer "+configuration.Token)
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept", "application/json, text/event-stream")
+			request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+
+			response, doErr := http.DefaultClient.Do(request)
+			require.NoError(t, doErr)
+			defer response.Body.Close()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+
+			var decoded map[string]any
+			require.NoError(t, json.NewDecoder(response.Body).Decode(&decoded))
+
+			resultMap, ok := decoded["result"].(map[string]any)
+			require.True(t, ok, "initialize response must contain result object")
+			instructionsText, ok := resultMap["instructions"].(string)
+			require.True(t, ok, "initialize result must include instructions string")
+
+			for _, requiredFragment := range []string{
+				"lobby",
+				"resident",
+				"set_status",
+				"roster",
+				"list_mailboxes",
+				"read_room",
+				"main",
+				"secrets",
+				"thread-scoped",
+			} {
+				assert.Contains(t, strings.ToLower(instructionsText), requiredFragment)
+			}
+		})
+	}
 }
