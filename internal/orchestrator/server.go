@@ -47,28 +47,29 @@ const (
 )
 
 type Configuration struct {
-	Mode                ServiceMode
-	ConfigFilePath      string
-	Profile             string
-	ListenAddress       string
-	ListenExplicit      bool
-	AuthMode            string
-	Token               string
-	TokenExplicit       bool
-	TailscaleBinary     string
-	TailscaleAllowUsers []string
-	TailscaleAllowTags  []string
-	TailscaleVerifier   *tailscaleauth.Verifier
-	DataDirectory       string
-	ConnectionFilePath  string
-	TLSCertPath         string
-	TLSKeyPath          string
-	ProjectProfilePath  string
-	WithLocalWorker     bool
-	LocalWorker         slave.Configuration
-	LogLevel            activitylog.Level
-	LogFormat           activitylog.Format
-	Logger              *activitylog.Logger
+	Mode                     ServiceMode
+	ConfigFilePath           string
+	Profile                  string
+	ListenAddress            string
+	ListenExplicit           bool
+	AuthMode                 string
+	Token                    string
+	TokenExplicit            bool
+	TailscaleBinary          string
+	TailscaleAllowUsers      []string
+	TailscaleAllowTags       []string
+	TailscaleVerifier        *tailscaleauth.Verifier
+	DataDirectory            string
+	ConnectionFilePath       string
+	TLSCertPath              string
+	TLSKeyPath               string
+	ProjectProfilePath       string
+	LobbyPresenceGracePeriod time.Duration
+	WithLocalWorker          bool
+	LocalWorker              slave.Configuration
+	LogLevel                 activitylog.Level
+	LogFormat                activitylog.Format
+	Logger                   *activitylog.Logger
 }
 
 type ServiceOptions struct {
@@ -2106,6 +2107,7 @@ func parseServerConfiguration(
 		strings.EqualFold(firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_VERBOSE"), "true")
 	defaultLogLevelRaw := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_LOG_LEVEL")
 	defaultLogFormatRaw := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_LOG_FORMAT")
+	defaultLobbyPresenceGraceRaw := firstMasterEnvironment(lookupEnvironment, "ORCHESTRA_LOBBY_PRESENCE_GRACE_PERIOD")
 
 	var workspaceRootsFlag repeatStringFlag
 	var approvalPolicyFlag repeatStringFlag
@@ -2235,6 +2237,13 @@ func parseServerConfiguration(
 	}
 	configuration.LogLevel = parsedLevel
 	configuration.LogFormat = parsedFormat
+	if defaultLobbyPresenceGraceRaw != "" {
+		parsedGracePeriod, graceErr := time.ParseDuration(defaultLobbyPresenceGraceRaw)
+		if graceErr != nil || parsedGracePeriod <= 0 {
+			return Configuration{}, fmt.Errorf("invalid ORCHESTRA_LOBBY_PRESENCE_GRACE_PERIOD %q: must be a positive duration", defaultLobbyPresenceGraceRaw)
+		}
+		configuration.LobbyPresenceGracePeriod = parsedGracePeriod
+	}
 
 	if mode == ServiceModeOrchestrator && configuration.WithLocalWorker {
 		var workerArgs []string
@@ -2439,12 +2448,13 @@ func startRuntime(operationContext context.Context, configuration Configuration)
 	}
 
 	service, err := NewService(ServiceOptions{
-		Mode:              configuration.Mode,
-		Store:             openedStore,
-		Token:             configuration.Token,
-		TailscaleVerifier: verifier,
-		ProjectProfiles:   profiles,
-		Logger:            configuration.Logger,
+		Mode:                     configuration.Mode,
+		Store:                    openedStore,
+		Token:                    configuration.Token,
+		TailscaleVerifier:        verifier,
+		ProjectProfiles:          profiles,
+		LobbyPresenceGracePeriod: configuration.LobbyPresenceGracePeriod,
+		Logger:                   configuration.Logger,
 	})
 	if err != nil {
 		_ = openedStore.Close()

@@ -1316,3 +1316,69 @@ func TestBridgeGitRegistrationInsideAndOutsideRepository(t *testing.T) {
 	assert.Equal(t, "Implementing mailbox metadata", reconnectedMailbox.Summary)
 	assert.Equal(t, []string{"main", "alpha-service", "backend"}, reconnectedMailbox.Channels)
 }
+
+func TestStdioBridgeInitialize_ReturnsLobbyInstructions(t *testing.T) {
+	bridge := NewBridge(Configuration{
+		Endpoint:           "http://127.0.0.1:1",
+		Token:              "unused-token",
+		ConnectionFilePath: "",
+		ClientID:           "init-instructions-client",
+	})
+
+	stdinReader, stdinWriter := io.Pipe()
+	stdoutReader, stdoutWriter := io.Pipe()
+
+	bridgeContext, cancelBridge := context.WithCancel(t.Context())
+	defer cancelBridge()
+
+	bridgeDone := make(chan error, 1)
+	go func() {
+		defer stdoutWriter.Close()
+		bridgeDone <- bridge.Run(bridgeContext, stdinReader, stdoutWriter)
+	}()
+
+	responseChannel := make(chan map[string]any, 4)
+	go func() {
+		scanner := bufio.NewScanner(stdoutReader)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			var parsed map[string]any
+			if json.Unmarshal(scanner.Bytes(), &parsed) == nil {
+				responseChannel <- parsed
+			}
+		}
+	}()
+
+	_, writeErr := stdinWriter.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"instructions-test","version":"1.0.0"}}}` + "\n"))
+	require.NoError(t, writeErr)
+
+	var initializeResponse map[string]any
+	select {
+	case initializeResponse = <-responseChannel:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "timed out waiting for initialize response")
+	}
+
+	resultMap, ok := initializeResponse["result"].(map[string]any)
+	require.True(t, ok, "initialize response must contain result object")
+	instructionsText, ok := resultMap["instructions"].(string)
+	require.True(t, ok, "initialize result must include instructions string")
+
+	for _, requiredFragment := range []string{
+		"lobby",
+		"operator",
+		"set_status",
+		"roster",
+		"list_mailboxes",
+		"read_room",
+		"question",
+		"main",
+		"secrets",
+	} {
+		assert.Contains(t, strings.ToLower(instructionsText), requiredFragment)
+	}
+
+	require.NoError(t, stdinWriter.Close())
+	cancelBridge()
+	require.NoError(t, <-bridgeDone)
+}

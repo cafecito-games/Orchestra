@@ -435,7 +435,12 @@ func (bridge *Bridge) recordDiscoveredHarness(operationContext context.Context, 
 const bridgeInstructions = "Orchestra connects coding agents across machines. " +
 	"Every agent session participates in Orchestra Agent Mail (<handle>@<host>): inspect your address with get_mail_identity, " +
 	"rename your handle with set_mail_identity, list active peer agents with list_mailboxes, send prompts or replies with send_mail, " +
-	"and read or await incoming mail with read_mail and wait_for_mail."
+	"and read or await incoming mail with read_mail and wait_for_mail. " +
+	"Lobby (threadId \"lobby\"): every agent on the hub shares the lobby and the operator can see it. " +
+	"Call set_status when starting and whenever your focus changes, check the roster with list_mailboxes to see who is working on what, " +
+	"and read updates with read_room on threadId \"lobby\". " +
+	"To ask peers, post a question with post_room_message in the relevant repository channel or @mention the owner directly; " +
+	"use channel \"main\" for cross-repository coordination. Never post secrets."
 
 func (bridge *Bridge) newProtocolServer() *mcp.Server {
 	protocolServer := mcp.NewServer(

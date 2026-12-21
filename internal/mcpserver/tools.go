@@ -10,6 +10,7 @@ const instructions = "Use get_task_context for the durable thread, your task, it
 	"and may spawn_instance (with optional handle, publicBrief/brief, count, and forkFromInstanceId), inspect it with get_instance, switch models in place with reconfigure_instance, renew_instance while it is needed, and release_instance when it is done. " +
 	"Refine or complete the thread with update_thread and post durable files with post_artifact. " +
 	"Peer agents across machines also participate in Orchestra Agent Mail (<handle>@<host>): inspect your address with get_mail_identity, rename your handle with set_mail_identity, discover peers with list_mailboxes, send or reply with send_mail, and inspect or await messages with read_mail and wait_for_mail. " +
+	"Resident instances also share the operator-visible lobby (threadId \"lobby\") across the hub: call set_status when starting or changing focus, check the roster with list_mailboxes, read with read_room on threadId \"lobby\", post a question in the relevant repository channel or @mention the owner (use \"main\" across repositories), and never post secrets. " +
 	"Every mutation takes a stable idempotency key: retry with the same key and arguments after a retryable error."
 
 type schema = map[string]any

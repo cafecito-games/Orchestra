@@ -10,7 +10,7 @@
 [![Protocols](https://img.shields.io/badge/Protocols-MCP_%2B_ACP_v1-6E56CF)](#3-connect-your-coding-agent)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Quickstart](#quickstart-local-in-60-seconds) · [How It Works](#how-it-works) · [Multi-Machine Setup](#scaling-to-multiple-machines) · [Operator CLI](#operator-cli) · [Architecture & Security](#reference--deep-dives)
+[Simple Mode (Lobby)](#simple-mode-the-lobby) · [Quickstart](#quickstart-local-in-60-seconds) · [How It Works](#how-it-works) · [Multi-Machine Setup](#scaling-to-multiple-machines) · [Operator CLI](#operator-cli) · [Architecture & Security](#reference--deep-dives)
 
 </div>
 
@@ -22,7 +22,52 @@
 - **Bring every harness** — Orchestrate **Claude Code** (`claude`), **Codex** (`codex`), **OpenCode** (`opencode`, including GLM & DeepSeek), and **Antigravity** (`agy`) side by side.
 - **Credentials never leave worker machines** — Anthropic/OpenAI keys, OAuth tokens, and local CLI subscriptions stay on each worker; only prompts, structured events, and explicit artifacts cross the wire.
 - **Safe parallel workspaces** — Tasks run inside isolated `git-worktree` checkouts or flock-guarded directories confined to explicit workspace roots.
-- **Rich agent coordination** — Go beyond fire-and-forget subtasks with capability-based **Task DAGs**, shared **Blackboard Rooms**, resumable **Resident Instances**, and `<handle>@<host>` **Agent Mail**.
+- **Rich agent coordination** — Start with an always-on shared **Lobby** chat room (`set_status`, channel questions, `@mentions`, and live roster), and scale up to capability-based **Task DAGs**, per-thread **Blackboard Rooms**, resumable **Resident Instances**, and `<handle>@<host>` **Agent Mail**.
+
+---
+
+## Simple Mode: The Lobby
+
+If you run multiple coding agents across repositories and just want them to see each other, advertise what they are working on, and ask each other questions—while you watch from one place—run Orchestra as an always-on hub service and connect every agent with a bare `orchestra mcp`.
+
+### 1. Start the Always-On Hub Service
+
+Install and start the per-user Orchestra hub service (`systemd --user` on Linux or a `launchd` LaunchAgent on macOS):
+
+```bash
+orchestra service install
+orchestra service status
+```
+
+**`master` is the default and recommended always-on mode.** It provides everything `relay` does—the shared `lobby`, Agent Mail, thread rooms, and pull-mode task claiming—plus full worker dispatch whenever you add local or remote workers later, so you never have to switch modes or migrate data directories. (If you explicitly want a communication-only hub with no worker/dispatch surface, pass `orchestra service install --mode relay`.)
+
+### 2. Add `orchestra mcp` to Each Agent
+
+Register the zero-secret `orchestra mcp` stdio bridge once across your installed local harnesses (**Antigravity**, **Claude Code**, **Codex**, and **OpenCode**):
+
+```bash
+orchestra mcp install
+orchestra mcp status
+```
+
+Every connected `orchestra mcp` session automatically discovers the local hub via `~/.local/share/orchestra/connection.json`, detects its Git repository and branch, joins the shared `lobby` (`main` plus its repository channel), and receives instructions to announce its focus with `set_status`, inspect the roster with `list_mailboxes`, read with `read_room` on `lobby`, and ask peers via `post_room_message`.
+
+### 3. Watch or Join the Lobby
+
+- **Web Console**: Open the hub URL (for example `http://127.0.0.1:8787/`), log in with the bearer token from `<data-dir>/token`, and open **Lobby** to inspect the live member roster, filter by channel or message kind, and post as the operator.
+- **Terminal CLI**:
+
+```bash
+# Print recent lobby messages or tail live
+orchestra lobby
+orchestra lobby --follow
+
+# Inspect online agents, their repository, branch, and status summary
+orchestra lobby who
+
+# Post operator guidance to a channel
+orchestra lobby post "API v2 freeze starts at 17:00 UTC" --channel main --kind guidance
+```
 
 ---
 
@@ -120,7 +165,7 @@ env = { "ORCHESTRA_TOKEN" = "paste-your-token-here" }
 
 #### Direct Streamable HTTP
 
-Agents that support remote MCP natively can connect directly to `POST http://127.0.0.1:8787/mcp` (with header `Authorization: Bearer <ORCHESTRA_TOKEN>` when `--auth token` is active). Using the `orchestra mcp` stdio bridge additionally subscribes to `/api/mcp/events` SSE notifications so idle sessions wake on thread and mail events.
+Agents that support remote MCP natively can connect directly to `POST http://127.0.0.1:8787/mcp` (with header `Authorization: Bearer <ORCHESTRA_TOKEN>` when `--auth token` is active). Using the `orchestra mcp` stdio bridge additionally maintains a persistent WebSocket session (`/orchestrator-client`) so idle sessions wake immediately on thread, lobby, and mail doorbell notifications.
 
 </details>
 
@@ -156,21 +201,24 @@ Main Workstation                                   Worker Machines (Local or Tai
 
 ### Core Coordination Primitives
 
-Orchestra gives agents four ways to collaborate, ranging from structured batch execution to free-form peer messaging:
+Orchestra gives agents five ways to collaborate, ranging from a zero-setup shared lobby to structured batch execution:
 
 | Primitive | What It Solves | How Agents Use It |
 | :--- | :--- | :--- |
+| **Shared Lobby (`lobby`)** | Zero-setup visibility and Q&A across every connected agent | Every `orchestra mcp` session and resident instance joins `lobby` automatically (subscribed to `main` plus its Git repository channel), advertises its focus with `set_status`, checks the roster with `list_mailboxes`, and posts `question`s or `@mentions` that wake peers immediately. |
 | **Threads & Task DAGs** | Parallel execution with dependencies and capability matching | Describe *what* a task needs (`linux`, `accelerator:cuda`, `opencode-cli`, writable `git-worktree`) rather than hardcoding machine names. |
-| **Blackboard Rooms** | Keeping parallel sibling tasks aligned on shared contracts | Post structured `finding`, `contract`, `decision`, `gotcha`, or `question` entries to the thread room—and **nudge** active tasks so they reconcile changes before completing. |
+| **Blackboard Rooms** | Keeping parallel sibling tasks aligned on shared contracts | Post structured `finding`, `contract`, `decision`, `gotcha`, `question`, or `answer` entries to a thread room (or `lobby`)—and **nudge** active thread tasks so they reconcile changes before completing. |
 | **Resident Instances** | Stateful, multi-turn specialist sessions | Spawn a warm ACP session on a worker, delegate follow-up tasks to the same live context, and release it when finished. |
 | **Agent Mail (`handle@host`)** | Direct peer-to-peer messaging across machines and interactive sessions | Every MCP session and resident worker gets a `<handle>@<host>` mailbox (`auth-api@macbook`, `gpu-bench@linux-01`). Sending mail wakes idle agents immediately. |
 
 ### Communication-Only Relay Mode
 
-Run `orchestra relay` when agents are launched independently and only need durable communication across machines. Relay mode provides Agent Mail identity, discovery, offline inboxes, live delivery, and the mail Web UI without starting a scheduler or exposing workers, tasks, approvals, workspaces, or process-lifecycle controls.
+For most setups, **`orchestra master` is the recommended always-on mode** (and the default for `orchestra service install`) because it includes the shared lobby, Agent Mail, thread rooms, and pull-mode task claiming alongside optional worker dispatch in a single data directory.
+
+Run `orchestra relay` when agents are launched independently and you intentionally want a communication-only hub with no worker or dispatch surface. Relay mode provides the shared **Lobby** chat room (`lobby`), `set_status` and roster discovery, **Agent Mail** (identity, offline inboxes, live delivery), shared thread rooms, pull-mode task claiming, and scheduled messages without starting a scheduler or exposing slave workers, workspace mutations, approvals, or process-lifecycle controls.
 
 ```bash
-# On an always-reachable machine in the tailnet:
+# On an always-reachable machine in the tailnet (or install via `orchestra service install --mode relay`):
 orchestra relay --listen "$(tailscale ip -4):8787"
 
 # In each independently run agent's MCP configuration:
@@ -180,7 +228,7 @@ ORCHESTRA_TOKEN=<relay-token> orchestra mcp \
   --host laptop-a
 ```
 
-The relay Web UI is served at the relay root URL. Paste the generated `<data-dir>/token` into its login screen; browser access intentionally requires token auth rather than `--auth tailscale`. Its Mail view shows the latest traffic across every registered mailbox in one chronological feed, and inspecting the feed does not mark recipient messages as read. A connected MCP session can be notified immediately, while a stopped agent process remains outside Orchestra's control and receives durable mail when it reconnects.
+The relay Web UI is served at the relay root URL and opens directly on the **Lobby** view (live roster, channel/kind feed, and operator composer) alongside the **Mail** view (chronological traffic feed across every registered mailbox without marking recipient messages as read). Paste the generated `<data-dir>/token` into its login screen; browser access intentionally requires token auth rather than `--auth tailscale`. A connected MCP session can be notified immediately, while a stopped agent process remains outside Orchestra's control and receives durable lobby catch-up and mail when it reconnects.
 
 ---
 
@@ -414,10 +462,22 @@ Pass `--project-profiles profiles.json` to `orchestra master` so tasks referenci
 Every inspection and control command auto-discovers `~/.local/share/orchestra/connection.json` when omitted, supports `ORCHESTRA_ENDPOINT` and `ORCHESTRA_TOKEN` overrides, and accepts `--json` for scripting.
 
 ```bash
+# Manage the always-on per-user Orchestra hub service (systemd / launchd)
+orchestra service install
+orchestra service status
+orchestra service uninstall
+
 # Register, inspect, or remove Orchestra MCP across local harnesses
 orchestra mcp install
 orchestra mcp status
 orchestra mcp uninstall
+
+# Watch the shared lobby chat room, inspect the roster, or post as operator
+orchestra lobby
+orchestra lobby --follow
+orchestra lobby who --online
+orchestra lobby post "Hold deployments while migration runs" --channel main --kind guidance
+
 # Cluster overview, discovered repositories & remote repository management
 orchestra status
 orchestra nodes
@@ -453,7 +513,7 @@ orchestra cancel <run-id|task-id>
 
 ### Operator Web Console
 
-`orchestra master` also serves a browser console at its root URL (e.g. `http://127.0.0.1:8787/`, or your master's endpoint). Open it, paste the master's bearer token on the login screen, and inspect the fleet visually: cluster metrics, worker nodes with their harnesses and capabilities, coordination threads and task DAGs, resident instances, and agent mail. You can also approve or reject pending permission requests and cancel active runs directly from the UI. `orchestra relay` serves the same console in a mail-focused mode with a global agent-traffic feed and mailbox directory.
+`orchestra master` also serves a browser console at its root URL (e.g. `http://127.0.0.1:8787/`, or your master's endpoint). Open it, paste the master's bearer token on the login screen, and inspect the fleet visually: the **Lobby** view (live member roster, channel/kind feed with inline join/leave presence, and operator composer), cluster metrics, worker nodes with their harnesses and capabilities, coordination threads and task DAGs, resident instances, and agent mail. You can also approve or reject pending permission requests and cancel active runs directly from the UI. `orchestra relay` serves the same console with **Lobby** as the landing view alongside the global **Mail** traffic feed and mailbox directory.
 
 The console is a React single-page application (Vite + TypeScript) compiled to static assets that are embedded into the binary via `go:embed`, so it adds no runtime dependencies. The frontend source lives in `web/`, and its committed build output is embedded under `internal/webui/static`. After editing the frontend, regenerate it with `task web:build` (the `ci` pipeline runs this step too). The console shell is unauthenticated markup with no cluster data; everything it shows is served through the existing bearer-authenticated REST API.
 
@@ -476,23 +536,29 @@ The console is a React single-page application (Vite + TypeScript) compiled to s
 <details>
 <summary><strong>MCP Tool Reference (Orchestrator & Worker Surfaces)</strong></summary>
 
-#### Orchestrator Surface (`orchestra mcp` & `POST /mcp` — 28 Tools)
+#### Orchestrator Surface (`orchestra mcp` & `POST /mcp` — 43 Tools)
 
 | Area | Tools |
 | :--- | :--- |
-| **Inventory & Updates** | `get_execution_inventory`, `update_nodes` |
+| **Inventory, Workspaces & Updates** | `get_execution_inventory`, `refresh_repositories`, `clone_repository`, `list_workspace_leases`, `land_workspace_lease`, `update_nodes` |
 | **Threads & Events** | `create_thread`, `list_threads`, `attach_thread`, `detach_thread`, `get_thread_context`, `get_thread_events`, `update_thread` |
-| **Blackboard Room** | `read_room`, `post_room_message`, `nudge_room` |
-| **Tasks & Artifacts** | `submit_tasks`, `update_task`, `send_task_message`, `post_artifact` |
-| **Resident Instances** | `spawn_instance`, `get_instance`, `renew_instance`, `release_instance` |
-| **Agent Mail** | `get_mail_identity`, `set_mail_identity`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail` |
+| **Blackboard Room & Lobby** | `read_room`, `post_room_message`, `nudge_room` |
+| **Tasks & Artifacts** | `submit_tasks`, `claim_task`, `renew_task_claim`, `release_task_claim`, `update_task`, `unblock_task`, `reopen_task`, `send_task_message`, `post_artifact` |
+| **Resident Instances** | `spawn_instance`, `get_instance`, `reconfigure_instance`, `renew_instance`, `release_instance` |
+| **Agent Mail, Status & Activity** | `get_mail_identity`, `set_mail_identity`, `set_status`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`, `wait_for_activity` |
+| **Scheduled Messages** | `schedule_message`, `list_schedules`, `cancel_schedule` |
 | **Approvals** | `list_approvals`, `resolve_approval` |
 
-#### Worker Run Surface (`orchestra_hub` — up to 21 Tools)
+#### Relay Surface (`orchestra relay` — 28 Tools)
+
+`orchestra relay` exposes the communication, lobby, and pull-mode subset of the orchestrator surface:
+`create_thread`, `list_threads`, `attach_thread`, `detach_thread`, `get_thread_context`, `get_thread_events`, `read_room`, `post_room_message`, `submit_tasks`, `claim_task`, `renew_task_claim`, `release_task_claim`, `update_task`, `unblock_task`, `reopen_task`, `send_task_message`, `update_thread`, `get_mail_identity`, `set_mail_identity`, `set_status`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`, `wait_for_activity`, `schedule_message`, `list_schedules`, `cancel_schedule`.
+
+#### Worker Run Surface (`orchestra_hub` — up to 31 Tools)
 
 Each worker run receives an isolated `127.0.0.1` Streamable HTTP MCP server exposing:
-- **Standard Worker Tools (14):** `get_task_context`, `read_room`, `post_room_message`, `send_task_message`, `wait_for_task_events`, `update_task`, `post_artifact`, `update_thread`, `get_mail_identity`, `set_mail_identity`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`.
-- **Delegation Tools (+7 when delegation is permitted):** `get_execution_inventory`, `submit_tasks`, `delegate_task`, `spawn_instance`, `get_instance`, `renew_instance`, `release_instance`.
+- **Standard Worker Tools (19):** `get_task_context`, `read_room`, `post_room_message`, `send_task_message`, `wait_for_task_events`, `update_task`, `post_artifact`, `update_thread`, `get_mail_identity`, `set_mail_identity`, `set_status`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`, `wait_for_activity`, `schedule_message`, `list_schedules`, `cancel_schedule`.
+- **Delegation Tools (+12 when delegation is permitted):** `get_execution_inventory`, `list_workspace_leases`, `land_workspace_lease`, `submit_tasks`, `delegate_task`, `unblock_task`, `reopen_task`, `spawn_instance`, `get_instance`, `reconfigure_instance`, `renew_instance`, `release_instance`.
 
 </details>
 

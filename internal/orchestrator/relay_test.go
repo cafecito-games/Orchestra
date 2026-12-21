@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -224,4 +225,44 @@ func TestRelayToolDefinitionsAndConfiguration(t *testing.T) {
 
 	_, err = ParseRelayConfiguration([]string{"--with-local-worker"}, func(string) (string, bool) { return "", false })
 	require.ErrorContains(t, err, "unavailable in relay mode")
+}
+
+func TestParseServerConfiguration_LobbyPresenceGracePeriodEnvironment(t *testing.T) {
+	testCases := []struct {
+		name             string
+		rawValue         string
+		expectedDuration time.Duration
+		expectError      bool
+	}{
+		{name: "unset uses zero value for service default", rawValue: "", expectedDuration: 0},
+		{name: "valid shortened duration", rawValue: "500ms", expectedDuration: 500 * time.Millisecond},
+		{name: "invalid duration syntax", rawValue: "not-a-duration", expectError: true},
+		{name: "zero duration rejected", rawValue: "0s", expectError: true},
+		{name: "negative duration rejected", rawValue: "-2s", expectError: true},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			lookup := func(key string) (string, bool) {
+				if key == "ORCHESTRA_LOBBY_PRESENCE_GRACE_PERIOD" && testCase.rawValue != "" {
+					return testCase.rawValue, true
+				}
+				return "", false
+			}
+			arguments := []string{"--config", "none", "--connection-file", "none"}
+
+			masterConfig, masterErr := ParseConfiguration(arguments, lookup)
+			relayConfig, relayErr := ParseRelayConfiguration(arguments, lookup)
+
+			if testCase.expectError {
+				require.ErrorContains(t, masterErr, "ORCHESTRA_LOBBY_PRESENCE_GRACE_PERIOD")
+				require.ErrorContains(t, relayErr, "ORCHESTRA_LOBBY_PRESENCE_GRACE_PERIOD")
+				return
+			}
+			require.NoError(t, masterErr)
+			require.NoError(t, relayErr)
+			assert.Equal(t, testCase.expectedDuration, masterConfig.LobbyPresenceGracePeriod)
+			assert.Equal(t, testCase.expectedDuration, relayConfig.LobbyPresenceGracePeriod)
+		})
+	}
 }
