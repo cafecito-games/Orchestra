@@ -29,41 +29,42 @@ var (
 )
 
 const (
-	collectionNodes               = "nodes"
-	collectionNodeUpdates         = "node_updates"
-	collectionCapabilityReports   = "capability_reports"
-	collectionComponentReports    = "component_reports"
-	collectionRepositoryReports   = "repository_reports"
-	collectionProjectProfiles     = "project_profiles"
-	collectionThreads             = "threads"
-	collectionAttachments         = "attachments"
-	collectionTasks               = "tasks"
-	collectionTaskSubmissions     = "task_submissions"
-	collectionTaskUpdates         = "task_updates"
-	collectionInstances           = "instances"
-	collectionAllocations         = "allocations"
-	collectionInstanceReceipts    = "instance_receipts"
-	collectionReleaseIntents      = "release_intents"
-	collectionInstanceDeliveries  = "instance_deliveries"
-	collectionRuns                = "runs"
-	collectionSessionBindings     = "session_bindings"
-	collectionWorkspaceLeases     = "workspace_leases"
-	collectionApprovals           = "approvals"
-	collectionArtifacts           = "artifacts"
-	collectionArtifactGrants      = "artifact_grants"
-	collectionMessages            = "messages"
-	collectionMessageAcks         = "message_acks"
-	collectionRunActivities       = "run_activities"
-	collectionRunTranscripts      = "run_transcripts"
-	collectionRoomMessageReceipts = "room_message_receipts"
-	collectionRoomNudgeReceipts   = "room_nudge_receipts"
-	collectionMailboxes           = "mailboxes"
-	collectionMailMessages        = "mail_messages"
-	collectionMailReceipts        = "mail_receipts"
-	collectionAccessGrants        = "access_grants"
-	collectionSchedules           = "schedules"
-	collectionInternalSecrets     = "internal_secrets"
-	recordCursorSigningKey        = "cursor_signing_key"
+	collectionNodes                = "nodes"
+	collectionNodeUpdates          = "node_updates"
+	collectionCapabilityReports    = "capability_reports"
+	collectionComponentReports     = "component_reports"
+	collectionRepositoryReports    = "repository_reports"
+	collectionProjectProfiles      = "project_profiles"
+	collectionThreads              = "threads"
+	collectionAttachments          = "attachments"
+	collectionTasks                = "tasks"
+	collectionTaskSubmissions      = "task_submissions"
+	collectionTaskUpdates          = "task_updates"
+	collectionInstances            = "instances"
+	collectionAllocations          = "allocations"
+	collectionInstanceReceipts     = "instance_receipts"
+	collectionReleaseIntents       = "release_intents"
+	collectionInstanceDeliveries   = "instance_deliveries"
+	collectionRuns                 = "runs"
+	collectionSessionBindings      = "session_bindings"
+	collectionWorkspaceLeases      = "workspace_leases"
+	collectionApprovals            = "approvals"
+	collectionArtifacts            = "artifacts"
+	collectionArtifactGrants       = "artifact_grants"
+	collectionMessages             = "messages"
+	collectionMessageAcks          = "message_acks"
+	collectionRunActivities        = "run_activities"
+	collectionRunTranscripts       = "run_transcripts"
+	collectionRoomMessageReceipts  = "room_message_receipts"
+	collectionRoomNudgeReceipts    = "room_nudge_receipts"
+	collectionMailboxes            = "mailboxes"
+	collectionMailboxAgentChannels = "mailbox_agent_channels"
+	collectionMailMessages         = "mail_messages"
+	collectionMailReceipts         = "mail_receipts"
+	collectionAccessGrants         = "access_grants"
+	collectionSchedules            = "schedules"
+	collectionInternalSecrets      = "internal_secrets"
+	recordCursorSigningKey         = "cursor_signing_key"
 )
 
 type Mutation struct {
@@ -913,6 +914,9 @@ func serializeCollections(state *State) (map[string]map[string]string, error) {
 	if result[collectionMailboxes], err = serializeMap(state.Mailboxes); err != nil {
 		return nil, err
 	}
+	if result[collectionMailboxAgentChannels], err = serializeMap(state.MailboxAgentChannels); err != nil {
+		return nil, err
+	}
 	if result[collectionMailMessages], err = serializeMap(state.MailMessages); err != nil {
 		return nil, err
 	}
@@ -997,6 +1001,8 @@ func decodeRecordIntoState(state *State, collection, recordID string, data []byt
 		return decodeInto(state.RoomNudgeReceipts, recordID, data)
 	case collectionMailboxes:
 		return decodeInto(state.Mailboxes, recordID, data)
+	case collectionMailboxAgentChannels:
+		return decodeInto(state.MailboxAgentChannels, recordID, data)
 	case collectionMailMessages:
 		return decodeInto(state.MailMessages, recordID, data)
 	case collectionMailReceipts:

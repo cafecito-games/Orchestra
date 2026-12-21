@@ -419,10 +419,13 @@ func (service *Service) SetStatus(
 
 		target.Summary = redactedSummary
 		if replaceChannels {
-			target.Channels = buildLobbyChannels(target.Repository, instanceRoomChannels, requestedChannels)
-		} else {
-			target.Channels = buildLobbyChannels(target.Repository, instanceRoomChannels, target.Channels)
+			if len(requestedChannels) > 0 {
+				state.MailboxAgentChannels[target.ID] = slices.Clone(requestedChannels)
+			} else {
+				delete(state.MailboxAgentChannels, target.ID)
+			}
 		}
+		target.Channels = buildLobbyChannels(target.Repository, instanceRoomChannels, state.MailboxAgentChannels[target.ID])
 		target.UpdatedAt = nowText
 		target.LastSeenAt = nowText
 		state.Mailboxes[target.ID] = target
@@ -1050,10 +1053,10 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 			mailbox.Repository = repository
 			mailbox.Branch = branch
 			if protocol.IsLobbyMemberMailbox(mailbox) {
-				mailbox.Channels = buildLobbyChannels(repository, mailbox.Channels)
+				mailbox.Channels = buildLobbyChannels(repository, state.MailboxAgentChannels[mailbox.ID])
 			}
 		} else if protocol.IsLobbyMemberMailbox(mailbox) {
-			mailbox.Channels = buildLobbyChannels(mailbox.Repository, mailbox.Channels)
+			mailbox.Channels = buildLobbyChannels(mailbox.Repository, state.MailboxAgentChannels[mailbox.ID])
 		}
 		if pushCapable {
 			mailbox.PushCapable = true
@@ -1181,7 +1184,7 @@ func (service *Service) ensureInstanceMailboxInState(
 			existing.Repository = leaseRepository
 			existing.Branch = leaseBranch
 			if protocol.IsLobbyMemberMailbox(existing) {
-				existing.Channels = buildLobbyChannels(leaseRepository, instance.RoomChannels, existing.Channels)
+				existing.Channels = buildLobbyChannels(leaseRepository, instance.RoomChannels, state.MailboxAgentChannels[existing.ID])
 			}
 			existing.PushCapable = true
 			existing.UnreadCount = countUnreadMailForMailbox(state, existing.ID)

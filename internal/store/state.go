@@ -22,85 +22,87 @@ type InstanceDelivery struct {
 }
 
 type State struct {
-	Nodes               map[string]protocol.ComputeNode
-	NodeUpdates         map[string]protocol.NodeUpdateState
-	CapabilityReports   map[string]protocol.NodeCapabilityReport
-	ComponentReports    map[string]protocol.ComponentInventoryReport
-	RepositoryReports   map[string]protocol.NodeRepositoryReport
-	ProjectProfiles     map[string]protocol.ProjectProfile
-	Threads             map[string]protocol.Thread
-	Attachments         map[string]protocol.ThreadAttachment
-	Tasks               map[string]protocol.Task
-	TaskSubmissions     map[string]protocol.TaskSubmissionReceipt
-	TaskUpdates         map[string]protocol.TaskUpdateReceipt
-	Instances           map[string]protocol.AgentInstance
-	Allocations         map[string]protocol.InstanceAllocation
-	InstanceReceipts    map[string]protocol.InstanceLifecycleReceipt
-	ReleaseIntents      map[string]protocol.InstanceReleaseIntent
-	InstanceDeliveries  map[string]InstanceDelivery
-	Runs                map[string]protocol.Run
-	SessionBindings     map[string]protocol.HarnessSessionBinding
-	WorkspaceLeases     map[string]protocol.WorkspaceLease
-	Approvals           map[string]protocol.ApprovalRequest
-	Artifacts           map[string]protocol.Artifact
-	ArtifactGrants      map[string]protocol.ArtifactUploadGrantRecord
-	Messages            map[string]protocol.TaskMessage
-	MessageAcks         map[string]protocol.TaskMessageAck
-	RunActivities       map[string]protocol.RunActivity
-	RunTranscripts      map[string]protocol.RunTranscript
-	RoomHeads           map[string]protocol.ThreadRoomHead
-	RoomMessages        map[string][]protocol.RoomMessage
-	RoomMessageReceipts map[string]protocol.RoomMessageReceipt
-	RoomNudgeReceipts   map[string]protocol.RoomNudgeReceipt
-	Mailboxes           map[string]protocol.AgentMailbox
-	MailMessages        map[string]protocol.MailMessage
-	MailReceipts        map[string]protocol.MailReceipt
-	AccessGrants        map[string]protocol.AccessGrantRecord
-	Schedules           map[string]protocol.ScheduledMessage
-	EventStreams        map[string]protocol.ThreadEventStream
-	ThreadEvents        map[string][]protocol.TaskEventEntry
-	CursorSigningKey    string
+	Nodes                map[string]protocol.ComputeNode
+	NodeUpdates          map[string]protocol.NodeUpdateState
+	CapabilityReports    map[string]protocol.NodeCapabilityReport
+	ComponentReports     map[string]protocol.ComponentInventoryReport
+	RepositoryReports    map[string]protocol.NodeRepositoryReport
+	ProjectProfiles      map[string]protocol.ProjectProfile
+	Threads              map[string]protocol.Thread
+	Attachments          map[string]protocol.ThreadAttachment
+	Tasks                map[string]protocol.Task
+	TaskSubmissions      map[string]protocol.TaskSubmissionReceipt
+	TaskUpdates          map[string]protocol.TaskUpdateReceipt
+	Instances            map[string]protocol.AgentInstance
+	Allocations          map[string]protocol.InstanceAllocation
+	InstanceReceipts     map[string]protocol.InstanceLifecycleReceipt
+	ReleaseIntents       map[string]protocol.InstanceReleaseIntent
+	InstanceDeliveries   map[string]InstanceDelivery
+	Runs                 map[string]protocol.Run
+	SessionBindings      map[string]protocol.HarnessSessionBinding
+	WorkspaceLeases      map[string]protocol.WorkspaceLease
+	Approvals            map[string]protocol.ApprovalRequest
+	Artifacts            map[string]protocol.Artifact
+	ArtifactGrants       map[string]protocol.ArtifactUploadGrantRecord
+	Messages             map[string]protocol.TaskMessage
+	MessageAcks          map[string]protocol.TaskMessageAck
+	RunActivities        map[string]protocol.RunActivity
+	RunTranscripts       map[string]protocol.RunTranscript
+	RoomHeads            map[string]protocol.ThreadRoomHead
+	RoomMessages         map[string][]protocol.RoomMessage
+	RoomMessageReceipts  map[string]protocol.RoomMessageReceipt
+	RoomNudgeReceipts    map[string]protocol.RoomNudgeReceipt
+	Mailboxes            map[string]protocol.AgentMailbox
+	MailboxAgentChannels map[string][]string
+	MailMessages         map[string]protocol.MailMessage
+	MailReceipts         map[string]protocol.MailReceipt
+	AccessGrants         map[string]protocol.AccessGrantRecord
+	Schedules            map[string]protocol.ScheduledMessage
+	EventStreams         map[string]protocol.ThreadEventStream
+	ThreadEvents         map[string][]protocol.TaskEventEntry
+	CursorSigningKey     string
 }
 
 func NewState() *State {
 	return &State{
-		Nodes:               map[string]protocol.ComputeNode{},
-		NodeUpdates:         map[string]protocol.NodeUpdateState{},
-		CapabilityReports:   map[string]protocol.NodeCapabilityReport{},
-		ComponentReports:    map[string]protocol.ComponentInventoryReport{},
-		RepositoryReports:   map[string]protocol.NodeRepositoryReport{},
-		ProjectProfiles:     map[string]protocol.ProjectProfile{},
-		Threads:             map[string]protocol.Thread{},
-		Attachments:         map[string]protocol.ThreadAttachment{},
-		Tasks:               map[string]protocol.Task{},
-		TaskSubmissions:     map[string]protocol.TaskSubmissionReceipt{},
-		TaskUpdates:         map[string]protocol.TaskUpdateReceipt{},
-		Instances:           map[string]protocol.AgentInstance{},
-		Allocations:         map[string]protocol.InstanceAllocation{},
-		InstanceReceipts:    map[string]protocol.InstanceLifecycleReceipt{},
-		ReleaseIntents:      map[string]protocol.InstanceReleaseIntent{},
-		InstanceDeliveries:  map[string]InstanceDelivery{},
-		Runs:                map[string]protocol.Run{},
-		SessionBindings:     map[string]protocol.HarnessSessionBinding{},
-		WorkspaceLeases:     map[string]protocol.WorkspaceLease{},
-		Approvals:           map[string]protocol.ApprovalRequest{},
-		Artifacts:           map[string]protocol.Artifact{},
-		ArtifactGrants:      map[string]protocol.ArtifactUploadGrantRecord{},
-		Messages:            map[string]protocol.TaskMessage{},
-		MessageAcks:         map[string]protocol.TaskMessageAck{},
-		RunActivities:       map[string]protocol.RunActivity{},
-		RunTranscripts:      map[string]protocol.RunTranscript{},
-		RoomHeads:           map[string]protocol.ThreadRoomHead{},
-		RoomMessages:        map[string][]protocol.RoomMessage{},
-		RoomMessageReceipts: map[string]protocol.RoomMessageReceipt{},
-		RoomNudgeReceipts:   map[string]protocol.RoomNudgeReceipt{},
-		Mailboxes:           map[string]protocol.AgentMailbox{},
-		MailMessages:        map[string]protocol.MailMessage{},
-		MailReceipts:        map[string]protocol.MailReceipt{},
-		AccessGrants:        map[string]protocol.AccessGrantRecord{},
-		Schedules:           map[string]protocol.ScheduledMessage{},
-		EventStreams:        map[string]protocol.ThreadEventStream{},
-		ThreadEvents:        map[string][]protocol.TaskEventEntry{},
+		Nodes:                map[string]protocol.ComputeNode{},
+		NodeUpdates:          map[string]protocol.NodeUpdateState{},
+		CapabilityReports:    map[string]protocol.NodeCapabilityReport{},
+		ComponentReports:     map[string]protocol.ComponentInventoryReport{},
+		RepositoryReports:    map[string]protocol.NodeRepositoryReport{},
+		ProjectProfiles:      map[string]protocol.ProjectProfile{},
+		Threads:              map[string]protocol.Thread{},
+		Attachments:          map[string]protocol.ThreadAttachment{},
+		Tasks:                map[string]protocol.Task{},
+		TaskSubmissions:      map[string]protocol.TaskSubmissionReceipt{},
+		TaskUpdates:          map[string]protocol.TaskUpdateReceipt{},
+		Instances:            map[string]protocol.AgentInstance{},
+		Allocations:          map[string]protocol.InstanceAllocation{},
+		InstanceReceipts:     map[string]protocol.InstanceLifecycleReceipt{},
+		ReleaseIntents:       map[string]protocol.InstanceReleaseIntent{},
+		InstanceDeliveries:   map[string]InstanceDelivery{},
+		Runs:                 map[string]protocol.Run{},
+		SessionBindings:      map[string]protocol.HarnessSessionBinding{},
+		WorkspaceLeases:      map[string]protocol.WorkspaceLease{},
+		Approvals:            map[string]protocol.ApprovalRequest{},
+		Artifacts:            map[string]protocol.Artifact{},
+		ArtifactGrants:       map[string]protocol.ArtifactUploadGrantRecord{},
+		Messages:             map[string]protocol.TaskMessage{},
+		MessageAcks:          map[string]protocol.TaskMessageAck{},
+		RunActivities:        map[string]protocol.RunActivity{},
+		RunTranscripts:       map[string]protocol.RunTranscript{},
+		RoomHeads:            map[string]protocol.ThreadRoomHead{},
+		RoomMessages:         map[string][]protocol.RoomMessage{},
+		RoomMessageReceipts:  map[string]protocol.RoomMessageReceipt{},
+		RoomNudgeReceipts:    map[string]protocol.RoomNudgeReceipt{},
+		Mailboxes:            map[string]protocol.AgentMailbox{},
+		MailboxAgentChannels: map[string][]string{},
+		MailMessages:         map[string]protocol.MailMessage{},
+		MailReceipts:         map[string]protocol.MailReceipt{},
+		AccessGrants:         map[string]protocol.AccessGrantRecord{},
+		Schedules:            map[string]protocol.ScheduledMessage{},
+		EventStreams:         map[string]protocol.ThreadEventStream{},
+		ThreadEvents:         map[string][]protocol.TaskEventEntry{},
 	}
 }
 
@@ -210,6 +212,9 @@ func (state *State) ensureInitialized() {
 	}
 	if state.Mailboxes == nil {
 		state.Mailboxes = map[string]protocol.AgentMailbox{}
+	}
+	if state.MailboxAgentChannels == nil {
+		state.MailboxAgentChannels = map[string][]string{}
 	}
 	if state.MailMessages == nil {
 		state.MailMessages = map[string]protocol.MailMessage{}

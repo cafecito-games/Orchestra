@@ -105,17 +105,7 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, "feature-y", reconnectedBuilder.Branch)
 	assert.Equal(t, []string{"main", "backend", "orchestra", "qa_1"}, reconnectedBuilder.Channels)
 
-	// Reconnect across repositories: preserves explicit subscriptions even when one overlaps a visited repository.
-	explicitBilling := []string{"backend", "billing", "QA_1"}
-	_, err = service.SetStatus(
-		CallerIdentity{Kind: "orchestrator-client", ClientID: "client-repo", SessionID: "sess-repo-2"},
-		SetStatusInput{
-			Summary:  "Working on mailbox roster metadata",
-			Channels: &explicitBilling,
-		},
-	)
-	require.NoError(t, err)
-
+	// Reconnect in a different repository: swaps automatic repository channel while keeping agent-added channels.
 	service.DisconnectClientMailbox("sess-repo-2")
 	switchedRepoBuilder, err := service.RegisterClientMailbox("client-repo", "sess-repo-3", &protocol.ClientMailRegistration{
 		RequestedName: "builder",
@@ -131,7 +121,18 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, "Working on mailbox roster metadata", switchedRepoBuilder.Summary)
 	assert.Equal(t, "Billing", switchedRepoBuilder.Repository)
 	assert.Equal(t, "main", switchedRepoBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "orchestra", "qa_1"}, switchedRepoBuilder.Channels)
+	assert.Equal(t, []string{"main", "backend", "billing", "qa_1"}, switchedRepoBuilder.Channels)
+
+	// Explicitly subscribing to a channel that overlaps the current repository preserves it across later repo switches.
+	explicitBilling := []string{"backend", "billing", "QA_1"}
+	_, err = service.SetStatus(
+		CallerIdentity{Kind: "orchestrator-client", ClientID: "client-repo", SessionID: "sess-repo-3"},
+		SetStatusInput{
+			Summary:  "Working on mailbox roster metadata",
+			Channels: &explicitBilling,
+		},
+	)
+	require.NoError(t, err)
 
 	service.DisconnectClientMailbox("sess-repo-3")
 	movedAgainBuilder, err := service.RegisterClientMailbox("client-repo", "sess-repo-4", &protocol.ClientMailRegistration{
@@ -147,7 +148,7 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, withRepo.ID, movedAgainBuilder.ID)
 	assert.Equal(t, "Core", movedAgainBuilder.Repository)
 	assert.Equal(t, "release", movedAgainBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "core", "orchestra", "qa_1"}, movedAgainBuilder.Channels)
+	assert.Equal(t, []string{"main", "backend", "billing", "core", "qa_1"}, movedAgainBuilder.Channels)
 
 	// Verify ListMailboxes and /api/mail/agents return all new fields.
 	listed, err := service.ListMailboxes(ListMailboxesInput{})
@@ -161,7 +162,7 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, "Working on mailbox roster metadata", listedBuilder.Summary)
 	assert.Equal(t, "Core", listedBuilder.Repository)
 	assert.Equal(t, "release", listedBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "core", "orchestra", "qa_1"}, listedBuilder.Channels)
+	assert.Equal(t, []string{"main", "backend", "billing", "core", "qa_1"}, listedBuilder.Channels)
 
 	server := httptest.NewServer(service.Handler())
 	defer server.Close()
@@ -184,7 +185,7 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, "Working on mailbox roster metadata", apiBuilder.Summary)
 	assert.Equal(t, "Core", apiBuilder.Repository)
 	assert.Equal(t, "release", apiBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "core", "orchestra", "qa_1"}, apiBuilder.Channels)
+	assert.Equal(t, []string{"main", "backend", "billing", "core", "qa_1"}, apiBuilder.Channels)
 }
 
 func TestClientMailboxRegistrationMalformedFieldsDroppedAndLoggedOnce(t *testing.T) {
@@ -422,6 +423,27 @@ func TestInstanceMailboxDerivesWorkspaceLeaseMetadataAndMergesRoomChannels(t *te
 	assert.Equal(t, "Orchestra", listed.Mailboxes[0].Repository)
 	assert.Equal(t, "orchestra/task-1/run-resident", listed.Mailboxes[0].Branch)
 	assert.Equal(t, []string{"main", "orchestra", "qa", "review", "security"}, listed.Mailboxes[0].Channels)
+
+	// Switching the instance's active workspace lease repository drops the old automatic repo channel
+	// while retaining RoomChannels and agent-added channels.
+	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		lease := state.WorkspaceLeases["lease-active"]
+		lease.Repository = "https://github.com/cafecito-games/Billing"
+		lease.SourcePath = "/srv/repos/Billing"
+		lease.Branch = "orchestra/task-2/run-resident"
+		lease.UpdatedAt = "2098-01-01T00:00:00Z"
+		state.WorkspaceLeases["lease-active"] = lease
+		service.syncInstanceMailboxInState(state, "inst-resident", service.nowUTC())
+		return nil
+	})
+	require.NoError(t, err)
+
+	listedAfterLeaseSwitch, err := service.ListMailboxes(ListMailboxesInput{})
+	require.NoError(t, err)
+	require.Len(t, listedAfterLeaseSwitch.Mailboxes, 1)
+	assert.Equal(t, "Billing", listedAfterLeaseSwitch.Mailboxes[0].Repository)
+	assert.Equal(t, "orchestra/task-2/run-resident", listedAfterLeaseSwitch.Mailboxes[0].Branch)
+	assert.Equal(t, []string{"main", "billing", "qa", "review", "security"}, listedAfterLeaseSwitch.Mailboxes[0].Channels)
 }
 
 func TestSetStatusValidationAndFailClosedContract(t *testing.T) {
