@@ -284,6 +284,8 @@ export type RoomMessageKind =
   | "question"
   | "answer";
 
+export type RoomEntryKind = RoomMessageKind | "presence";
+
 export interface RoomAuthor {
   kind: string;
   taskId?: string;
@@ -310,7 +312,7 @@ export interface RoomMessage {
   threadId: string;
   createdAt: string;
   author: RoomAuthor;
-  kind: RoomMessageKind | string;
+  kind: RoomEntryKind | string;
   channel?: string;
   topic?: string;
   body: string;
@@ -341,6 +343,17 @@ export interface ReadRoomResult {
   unreadNudge: boolean;
   throughSequence: number;
   hasMore: boolean;
+}
+
+export interface WaitRoomResult {
+  threadId: string;
+  channel?: string;
+  messages: RoomMessage[];
+  headSequence: number;
+  throughSequence: number;
+  eventCursor?: string;
+  cursorExpired: boolean;
+  timedOut: boolean;
 }
 
 export interface PostRoomMessageRequest {
@@ -448,13 +461,30 @@ export interface AgentMailbox {
   handle: string;
   host: string;
   aliases?: string[];
+  customHandle?: boolean;
   kind: string;
   status: string;
   harness?: string;
   workspace?: string;
+  summary?: string;
+  repository?: string;
+  branch?: string;
+  channels?: string[];
+  lobbyJoinedAt?: string;
+  lobbyOfflineAt?: string;
+  lobbyReadSequence?: number;
+  lobbyUnreadCount?: number;
+  lobbyUnreadMentionCount?: number;
+  pushCapable?: boolean;
+  clientId?: string;
+  sessionId?: string;
+  instanceId?: string;
+  nodeId?: string;
+  threadId?: string;
   unreadCount: number;
   createdAt: string;
   updatedAt: string;
+  lastSeenAt?: string;
 }
 
 export interface MailMessage {

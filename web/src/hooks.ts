@@ -8,7 +8,16 @@ import {
   useState,
 } from "react";
 import type { DependencyList } from "react";
-import { AuthError, getToken, setToken, subscribeToken } from "./api";
+import {
+  AuthError,
+  fetchThreadRoom,
+  getToken,
+  RequestAbortedError,
+  setToken,
+  subscribeToken,
+  waitThreadRoom,
+} from "./api";
+import type { RoomMessage, ThreadRoomHead } from "./types";
 
 export const DEFAULT_POLL_MS = 5000;
 
@@ -81,11 +90,16 @@ export function navigateToThread(threadId: string, anchor?: string): void {
   navigate(basePath);
 }
 
-export function replaceThreadAnchor(threadId: string, anchor: string): void {
-  const nextHash = `#/thread/${encodeURIComponent(threadId)}?anchor=${encodeURIComponent(anchor)}`;
+export function replaceRouteAnchor(basePath: string, anchor: string): void {
+  const normalizedBase = basePath.startsWith("/") ? basePath : `/${basePath}`;
+  const nextHash = `#${normalizedBase}?anchor=${encodeURIComponent(anchor)}`;
   if (typeof window.history?.replaceState === "function") {
     window.history.replaceState(null, "", nextHash);
   }
+}
+
+export function replaceThreadAnchor(threadId: string, anchor: string): void {
+  replaceRouteAnchor(`/thread/${encodeURIComponent(threadId)}`, anchor);
 }
 
 export function scrollToAnchor(anchorId: string): boolean {
@@ -173,4 +187,241 @@ export function useTokenState(): [string, (value: string) => void] {
   const [token, setLocalToken] = useState<string>(() => getToken());
   useEffect(() => subscribeToken(setLocalToken), []);
   return [token, setToken];
+}
+
+export function mergeRoomMessages(
+  existing: RoomMessage[],
+  incoming: RoomMessage[],
+): RoomMessage[] {
+  if (incoming.length === 0) {
+    return existing;
+  }
+  const messagesBySequence = new Map<number, RoomMessage>();
+  for (const entry of existing) {
+    messagesBySequence.set(entry.seq, entry);
+  }
+  for (const entry of incoming) {
+    messagesBySequence.set(entry.seq, entry);
+  }
+  return Array.from(messagesBySequence.values()).sort((left, right) => left.seq - right.seq);
+}
+
+function sleepWithAbort(milliseconds: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, milliseconds);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve(false);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export interface LiveRoomOptions {
+  live: boolean;
+  refreshNonce: number;
+  waitTimeoutMs?: number;
+  onPresenceChange?: () => void;
+}
+
+export interface LiveRoomState {
+  roomHead: ThreadRoomHead | undefined;
+  messages: RoomMessage[];
+  loaded: boolean;
+  error: string | null;
+  liveError: string | null;
+  reload: () => void;
+  appendMessage: (message: RoomMessage) => void;
+}
+
+// Loads a room snapshot via /room and keeps it live via long-polling /room/wait.
+// Pauses long-polling cleanly when live is false and aborts in-flight waits on unmount.
+export function useLiveRoom(threadId: string, options: LiveRoomOptions): LiveRoomState {
+  const { live, refreshNonce, waitTimeoutMs = 15_000, onPresenceChange } = options;
+  const [roomHead, setRoomHead] = useState<ThreadRoomHead | undefined>(undefined);
+  const [messages, setMessages] = useState<RoomMessage[]>([]);
+  const [loaded, setLoaded] = useState<boolean>(false);
+  const [error, setError] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
+
+  const onPresenceChangeRef = useRef(onPresenceChange);
+  onPresenceChangeRef.current = onPresenceChange;
+  const loadedThreadRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const abortController = new AbortController();
+    let disposed = false;
+
+    if (loadedThreadRef.current !== threadId) {
+      loadedThreadRef.current = threadId;
+      setRoomHead(undefined);
+      setMessages([]);
+      setLoaded(false);
+      setError(null);
+      setLiveError(null);
+    }
+
+    async function run() {
+      let cursorSequence = 0;
+      let eventCursor: string | undefined;
+
+      try {
+        const snapshot = await fetchThreadRoom(threadId, abortController.signal);
+        if (disposed || abortController.signal.aborted) {
+          return;
+        }
+        setRoomHead(snapshot.room);
+        setMessages(snapshot.messages);
+        setLoaded(true);
+        setError(null);
+        setLiveError(null);
+        cursorSequence = snapshot.throughSequence;
+      } catch (initialError: unknown) {
+        if (disposed || abortController.signal.aborted) {
+          return;
+        }
+        if (initialError instanceof AuthError || initialError instanceof RequestAbortedError) {
+          return;
+        }
+        const message =
+          initialError instanceof Error ? initialError.message : String(initialError);
+        setError(message);
+        return;
+      }
+
+      if (!live) {
+        return;
+      }
+
+      let consecutiveErrors = 0;
+
+      while (!disposed && !abortController.signal.aborted) {
+        try {
+          const waitResult = await waitThreadRoom(threadId, {
+            afterSequence: cursorSequence,
+            eventCursor,
+            timeoutMs: waitTimeoutMs,
+            limit: 200,
+            signal: abortController.signal,
+          });
+          if (disposed || abortController.signal.aborted) {
+            return;
+          }
+
+          consecutiveErrors = 0;
+          setLiveError(null);
+
+          if (waitResult.eventCursor) {
+            eventCursor = waitResult.eventCursor;
+          }
+          if (waitResult.throughSequence > cursorSequence) {
+            cursorSequence = waitResult.throughSequence;
+          }
+
+          if (waitResult.messages.length > 0) {
+            const incoming = waitResult.messages;
+            const latestIncoming = incoming[incoming.length - 1];
+            setMessages((previous) => mergeRoomMessages(previous, incoming));
+            setRoomHead((previous) => {
+              const nextHeadSequence = Math.max(
+                previous?.headSequence ?? 0,
+                waitResult.headSequence,
+                latestIncoming?.seq ?? 0,
+              );
+              if (!previous) {
+                return {
+                  threadId,
+                  directoryName: "",
+                  headSequence: nextHeadSequence,
+                  createdAt: latestIncoming?.createdAt ?? "",
+                  updatedAt: latestIncoming?.createdAt ?? "",
+                };
+              }
+              return {
+                ...previous,
+                headSequence: nextHeadSequence,
+                updatedAt: latestIncoming?.createdAt ?? previous.updatedAt,
+              };
+            });
+
+            if (incoming.some((entry) => entry.kind === "presence")) {
+              onPresenceChangeRef.current?.();
+            }
+          } else if (!waitResult.timedOut) {
+            // Avoid tight loops if the wait returned early on non-room events.
+            const shouldContinue = await sleepWithAbort(250, abortController.signal);
+            if (!shouldContinue || disposed) {
+              return;
+            }
+          }
+        } catch (waitError: unknown) {
+          if (disposed || abortController.signal.aborted) {
+            return;
+          }
+          if (waitError instanceof AuthError || waitError instanceof RequestAbortedError) {
+            return;
+          }
+          consecutiveErrors += 1;
+          const message = waitError instanceof Error ? waitError.message : String(waitError);
+          setLiveError(message);
+          const delayMs = Math.min(5_000, 1_500 * consecutiveErrors);
+          const shouldContinue = await sleepWithAbort(delayMs, abortController.signal);
+          if (!shouldContinue || disposed) {
+            return;
+          }
+        }
+      }
+    }
+
+    void run();
+
+    return () => {
+      disposed = true;
+      abortController.abort();
+    };
+  }, [threadId, live, refreshNonce, reloadNonce, waitTimeoutMs]);
+
+  const reload = useCallback(() => setReloadNonce((value) => value + 1), []);
+  const appendMessage = useCallback(
+    (message: RoomMessage) => {
+      setMessages((previous) => mergeRoomMessages(previous, [message]));
+      setRoomHead((previous) => {
+        if (!previous) {
+          return {
+            threadId,
+            directoryName: "",
+            headSequence: message.seq,
+            createdAt: message.createdAt,
+            updatedAt: message.createdAt,
+          };
+        }
+        return {
+          ...previous,
+          headSequence: Math.max(previous.headSequence, message.seq),
+          updatedAt: message.createdAt || previous.updatedAt,
+        };
+      });
+    },
+    [threadId],
+  );
+
+  return useMemo(
+    () => ({
+      roomHead,
+      messages,
+      loaded,
+      error,
+      liveError,
+      reload,
+      appendMessage,
+    }),
+    [roomHead, messages, loaded, error, liveError, reload, appendMessage],
+  );
 }

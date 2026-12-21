@@ -1,7 +1,7 @@
 // Thin fetch client for the master's bearer-authenticated operator API.
 
 import { useEffect, useState } from "react";
-import type { ReadRoomResult, RoomMessage } from "./types";
+import type { ReadRoomResult, RoomMessage, WaitRoomResult } from "./types";
 
 const TOKEN_KEY = "orchestra.token";
 
@@ -12,6 +12,13 @@ export class AuthError extends Error {
   constructor() {
     super("unauthorized");
     this.name = "AuthError";
+  }
+}
+
+export class RequestAbortedError extends Error {
+  constructor() {
+    super("request aborted");
+    this.name = "RequestAbortedError";
   }
 }
 
@@ -62,6 +69,9 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   try {
     response = await fetch(path, init);
   } catch {
+    if (options.signal?.aborted) {
+      throw new RequestAbortedError();
+    }
     throw new Error("Network error — is Orchestra reachable?");
   }
 
@@ -310,9 +320,14 @@ export function generateIdempotencyKey(): string {
   return `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-${hex.slice(10, 16).join("")}`;
 }
 
-export async function fetchThreadRoom(threadId: string): Promise<ReadRoomResult> {
+export async function fetchThreadRoom(
+  threadId: string,
+  signal?: AbortSignal,
+): Promise<ReadRoomResult> {
   const encodedThreadId = encodeURIComponent(threadId);
-  const firstPage = await api<ReadRoomResult>(`/api/threads/${encodedThreadId}/room?limit=200`);
+  const firstPage = await api<ReadRoomResult>(`/api/threads/${encodedThreadId}/room?limit=200`, {
+    signal,
+  });
   if (!firstPage.hasMore || firstPage.throughSequence <= 0) {
     return firstPage;
   }
@@ -324,6 +339,7 @@ export async function fetchThreadRoom(threadId: string): Promise<ReadRoomResult>
   for (let pageIndex = 1; pageIndex < maximumPages && currentResult.hasMore; pageIndex += 1) {
     const nextPage = await api<ReadRoomResult>(
       `/api/threads/${encodedThreadId}/room?after=${currentResult.throughSequence}&limit=200`,
+      { signal },
     );
     if (nextPage.messages.length === 0 || nextPage.throughSequence <= currentResult.throughSequence) {
       currentResult = nextPage;
@@ -337,4 +353,34 @@ export async function fetchThreadRoom(threadId: string): Promise<ReadRoomResult>
     ...currentResult,
     messages: combinedMessages,
   };
+}
+
+export interface WaitThreadRoomOptions {
+  afterSequence: number;
+  eventCursor?: string;
+  timeoutMs?: number;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export async function waitThreadRoom(
+  threadId: string,
+  options: WaitThreadRoomOptions,
+): Promise<WaitRoomResult> {
+  const encodedThreadId = encodeURIComponent(threadId);
+  const parameters = new URLSearchParams();
+  parameters.set("after", String(Math.max(0, options.afterSequence)));
+  if (options.eventCursor) {
+    parameters.set("cursor", options.eventCursor);
+  }
+  if (options.timeoutMs != null) {
+    parameters.set("timeoutMs", String(Math.max(0, options.timeoutMs)));
+  }
+  if (options.limit != null && options.limit > 0) {
+    parameters.set("limit", String(options.limit));
+  }
+  return api<WaitRoomResult>(
+    `/api/threads/${encodedThreadId}/room/wait?${parameters.toString()}`,
+    { signal: options.signal },
+  );
 }
