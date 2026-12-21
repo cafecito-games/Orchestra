@@ -150,6 +150,9 @@ type Service struct {
 	mailSubscriberMutex    sync.Mutex
 	mailSubscribers        map[int64]chan protocol.MailMessage
 
+	malformedRegistrationMutex sync.Mutex
+	malformedRegistrationSeen  map[string]struct{}
+
 	backgroundCancel context.CancelFunc
 	backgroundGroup  sync.WaitGroup
 	mcpHandler       http.Handler
@@ -233,31 +236,32 @@ func NewService(options ServiceOptions) (*Service, error) {
 	}
 
 	service := &Service{
-		baseContext:       context.Background(),
-		mode:              mode,
-		store:             options.Store,
-		token:             options.Token,
-		authMode:          authMode,
-		hostName:          strings.TrimSpace(hostName),
-		tailscaleVerifier: options.TailscaleVerifier,
-		redactor:          protocol.NewRedactor(options.Token),
-		logger:            options.Logger,
-		doorbellDebounce:  debounce,
-		pingInterval:      pingInterval,
-		pongTimeout:       pongTimeout,
-		sweepInterval:     sweepInterval,
-		nodeUpdateTimeout: nodeUpdateTimeout,
-		mcpSessionTimeout: mcpSessionTimeout,
-		releaseClient:     releaseClient,
-		updateCache:       updateCache,
-		now:               nowFunction,
-		startedAt:         nowFunction().UTC().Format(time.RFC3339Nano),
-		scheduleWakeup:    make(chan struct{}, 1),
-		slaves:            map[string]*slaveSession{},
-		clients:           map[string]*orchestratorClientSession{},
-		replayWindows:     map[string]*replayWindow{},
-		mailSubscribers:   map[int64]chan protocol.MailMessage{},
-		cursorSigningKey:  cursorSigningKey,
+		baseContext:               context.Background(),
+		mode:                      mode,
+		store:                     options.Store,
+		token:                     options.Token,
+		authMode:                  authMode,
+		hostName:                  strings.TrimSpace(hostName),
+		tailscaleVerifier:         options.TailscaleVerifier,
+		redactor:                  protocol.NewRedactor(options.Token),
+		logger:                    options.Logger,
+		doorbellDebounce:          debounce,
+		pingInterval:              pingInterval,
+		pongTimeout:               pongTimeout,
+		sweepInterval:             sweepInterval,
+		nodeUpdateTimeout:         nodeUpdateTimeout,
+		mcpSessionTimeout:         mcpSessionTimeout,
+		releaseClient:             releaseClient,
+		updateCache:               updateCache,
+		now:                       nowFunction,
+		startedAt:                 nowFunction().UTC().Format(time.RFC3339Nano),
+		scheduleWakeup:            make(chan struct{}, 1),
+		slaves:                    map[string]*slaveSession{},
+		clients:                   map[string]*orchestratorClientSession{},
+		replayWindows:             map[string]*replayWindow{},
+		mailSubscribers:           map[int64]chan protocol.MailMessage{},
+		malformedRegistrationSeen: map[string]struct{}{},
+		cursorSigningKey:          cursorSigningKey,
 	}
 	if err := service.ensureLobbyThread(); err != nil {
 		return nil, err

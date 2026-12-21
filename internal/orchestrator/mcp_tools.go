@@ -421,6 +421,21 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 			}, []string{"name"}),
 		},
 		{
+			Name:        "set_status",
+			Description: "Update this agent mailbox's one-line summary (1 to 280 bytes after trimming) and optional additional lobby channel subscriptions (at most 16 entries; main and the automatic repository channel are always retained).",
+			InputSchema: objectSchema(map[string]any{
+				"summary": map[string]any{
+					"type":        "string",
+					"description": "One-line summary of current work (1 to 280 bytes after trimming).",
+				},
+				"channels": map[string]any{
+					"type":        "array",
+					"description": "Optional additional lobby channel subscriptions (at most 16 normalized channel names); replaces prior agent-added channels while always keeping main and any automatic repository channel.",
+					"items":       map[string]any{"type": "string"},
+				},
+			}, []string{"summary"}),
+		},
+		{
 			Name:        "list_mailboxes",
 			Description: "List registered peer agent mailboxes (<handle>@<host>) across interactive MCP sessions and slave nodes.",
 			InputSchema: objectSchema(map[string]any{
@@ -1534,6 +1549,19 @@ func (service *Service) ExecuteOrchestratorTool(
 			return nil, decodeErr
 		}
 		mailbox, setErr := service.SetMailIdentity(caller, input)
+		if setErr != nil {
+			return nil, setErr
+		}
+		responseValue = map[string]any{"mailbox": mailbox}
+	case "set_status":
+		if err = requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
+			return nil, err
+		}
+		input, decodeErr := decodeToolArguments[SetStatusInput](rawArguments)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		mailbox, setErr := service.SetStatus(caller, input)
 		if setErr != nil {
 			return nil, setErr
 		}

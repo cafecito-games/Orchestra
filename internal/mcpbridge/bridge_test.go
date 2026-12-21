@@ -24,6 +24,7 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/slave"
 	"github.com/cafecito-games/Orchestra/internal/store"
+	"github.com/cafecito-games/Orchestra/internal/workspace"
 )
 
 func TestToolDefinitionsForRelayScopes(t *testing.T) {
@@ -1164,4 +1165,154 @@ func TestBridgeDropsWithdrawnSlaveEndpointAndTokenOnReconnect(t *testing.T) {
 	if transport, ok := afterClient.Transport.(*http.Transport); ok && transport != nil && transport.TLSClientConfig != nil {
 		assert.False(t, transport.TLSClientConfig.InsecureSkipVerify)
 	}
+}
+
+func TestBridgeGitRegistrationInsideAndOutsideRepository(t *testing.T) {
+	git, err := workspace.FindGit()
+	require.NoError(t, err)
+
+	baseDir := t.TempDir()
+	repositoryPath := filepath.Join(baseDir, "Alpha-Service")
+	require.NoError(t, os.MkdirAll(filepath.Join(repositoryPath, "pkg", "sub"), 0o755))
+
+	runGit := func(directory string, arguments ...string) {
+		t.Helper()
+		output, runErr := git.Run(t.Context(), directory, arguments...)
+		require.NoError(t, runErr, "git %v failed: %s", arguments, string(output))
+	}
+
+	runGit(repositoryPath, "init", "-b", "feature-x")
+	runGit(repositoryPath, "config", "user.name", "Orchestra Test")
+	runGit(repositoryPath, "config", "user.email", "test@orchestra.local")
+	require.NoError(t, os.WriteFile(filepath.Join(repositoryPath, "README.md"), []byte("# Alpha Service\n"), 0o600))
+	runGit(repositoryPath, "add", "README.md")
+	runGit(repositoryPath, "commit", "-m", "Initial commit")
+
+	worktreePath := filepath.Join(baseDir, "wt-branch-y")
+	runGit(repositoryPath, "worktree", "add", "-b", "feature-y", worktreePath)
+
+	plainDirectory := filepath.Join(baseDir, "plain-dir")
+	require.NoError(t, os.MkdirAll(plainDirectory, 0o755))
+
+	repoName, branchName := detectGitRepositoryAndBranch(t.Context(), filepath.Join(repositoryPath, "pkg", "sub"))
+	assert.Equal(t, "Alpha-Service", repoName)
+	assert.Equal(t, "feature-x", branchName)
+
+	worktreeRepo, worktreeBranch := detectGitRepositoryAndBranch(t.Context(), worktreePath)
+	assert.Equal(t, "Alpha-Service", worktreeRepo)
+	assert.Equal(t, "feature-y", worktreeBranch)
+
+	plainRepo, plainBranch := detectGitRepositoryAndBranch(t.Context(), plainDirectory)
+	assert.Empty(t, plainRepo)
+	assert.Empty(t, plainBranch)
+
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := orchestrator.NewService(orchestrator.ServiceOptions{
+		Store: openedStore,
+		Token: "git-bridge-token",
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	server := httptest.NewServer(service.Handler())
+	defer server.Close()
+
+	repoBridge := NewBridge(Configuration{
+		Endpoint:  server.URL,
+		Token:     "git-bridge-token",
+		ClientID:  "git-repo-client",
+		MailName:  "repo-agent",
+		MailHost:  "fabrica",
+		Workspace: repositoryPath,
+	})
+	plainBridge := NewBridge(Configuration{
+		Endpoint:  server.URL,
+		Token:     "git-bridge-token",
+		ClientID:  "plain-dir-client",
+		MailName:  "plain-agent",
+		MailHost:  "fabrica",
+		Workspace: plainDirectory,
+	})
+
+	startBridge := func(bridge *Bridge) func() {
+		t.Helper()
+		bridgeContext, cancelBridge := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			bridge.maintainWebSocketLoop(bridgeContext)
+		}()
+		waitContext, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelWait()
+		_, waitErr := bridge.awaitConnection(waitContext)
+		require.NoError(t, waitErr)
+		return func() {
+			cancelBridge()
+			<-done
+		}
+	}
+
+	stopRepoBridge := startBridge(repoBridge)
+	stopPlainBridge := startBridge(plainBridge)
+	defer stopPlainBridge()
+
+	listed, err := service.ListMailboxes(orchestrator.ListMailboxesInput{})
+	require.NoError(t, err)
+	mailboxesByHandle := map[string]protocol.AgentMailbox{}
+	for _, mailbox := range listed.Mailboxes {
+		mailboxesByHandle[mailbox.Handle] = mailbox
+	}
+
+	repoMailbox := mailboxesByHandle["repo-agent"]
+	assert.Equal(t, "Alpha-Service", repoMailbox.Repository)
+	assert.Equal(t, "feature-x", repoMailbox.Branch)
+	assert.Equal(t, []string{"main", "alpha-service"}, repoMailbox.Channels)
+
+	plainMailbox := mailboxesByHandle["plain-agent"]
+	assert.Empty(t, plainMailbox.Repository)
+	assert.Empty(t, plainMailbox.Branch)
+	assert.Equal(t, []string{"main"}, plainMailbox.Channels)
+
+	setStatusArgs, err := json.Marshal(map[string]any{
+		"summary":  "Implementing mailbox metadata",
+		"channels": []string{"backend"},
+	})
+	require.NoError(t, err)
+	_, rpcErr := repoBridge.invokeTool(t.Context(), "set_status", setStatusArgs)
+	require.Nil(t, rpcErr)
+
+	cachedMailbox := repoBridge.Mailbox()
+	require.NotNil(t, cachedMailbox)
+	assert.Equal(t, "Implementing mailbox metadata", cachedMailbox.Summary)
+	assert.Equal(t, []string{"main", "alpha-service", "backend"}, cachedMailbox.Channels)
+
+	stopRepoBridge()
+	runGit(repositoryPath, "checkout", "-b", "feature-z")
+
+	reconnectedBridge := NewBridge(Configuration{
+		Endpoint:  server.URL,
+		Token:     "git-bridge-token",
+		ClientID:  "git-repo-client",
+		MailName:  "repo-agent",
+		MailHost:  "fabrica",
+		Workspace: repositoryPath,
+	})
+	stopReconnected := startBridge(reconnectedBridge)
+	defer stopReconnected()
+
+	listedAfterReconnect, err := service.ListMailboxes(orchestrator.ListMailboxesInput{})
+	require.NoError(t, err)
+	var reconnectedMailbox protocol.AgentMailbox
+	for _, mailbox := range listedAfterReconnect.Mailboxes {
+		if mailbox.Handle == "repo-agent" {
+			reconnectedMailbox = mailbox
+		}
+	}
+	assert.Equal(t, "Alpha-Service", reconnectedMailbox.Repository)
+	assert.Equal(t, "feature-z", reconnectedMailbox.Branch)
+	assert.Equal(t, "Implementing mailbox metadata", reconnectedMailbox.Summary)
+	assert.Equal(t, []string{"main", "alpha-service", "backend"}, reconnectedMailbox.Channels)
 }
