@@ -875,6 +875,11 @@ func (service *Service) runDoorbellLoop(operationContext context.Context) {
 				if event.ThreadID == "" {
 					continue
 				}
+				if event.Type == "room.message_posted" && event.Detail != nil {
+					if kind, ok := event.Detail["kind"].(string); ok && kind == protocol.RoomMessageKindPresence {
+						continue
+					}
+				}
 				urgentEvent := event.Type == "approval.requested" || event.Type == "thread.stalled"
 				if !urgentEvent && event.Detail != nil {
 					if urgentFlag, ok := event.Detail["urgentDoorbell"].(bool); ok && urgentFlag {

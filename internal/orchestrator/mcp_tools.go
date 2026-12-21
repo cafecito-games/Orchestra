@@ -161,7 +161,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 			InputSchema: objectSchema(map[string]any{
 				"threadId":                map[string]any{"type": "string"},
 				"idempotencyKey":          map[string]any{"type": "string"},
-				"kind":                    map[string]any{"type": "string", "enum": protocol.RoomMessageKinds},
+				"kind":                    map[string]any{"type": "string", "enum": protocol.PostableRoomMessageKinds},
 				"channel":                 map[string]any{"type": "string"},
 				"topic":                   map[string]any{"type": "string"},
 				"body":                    map[string]any{"type": "string"},
@@ -506,7 +506,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				"targetKind":          map[string]any{"type": "string", "enum": protocol.ScheduleTargetKinds},
 				"threadId":            map[string]any{"type": "string"},
 				"channel":             map[string]any{"type": "string"},
-				"kind":                map[string]any{"type": "string", "enum": protocol.RoomMessageKinds},
+				"kind":                map[string]any{"type": "string", "enum": protocol.PostableRoomMessageKinds},
 				"topic":               map[string]any{"type": "string"},
 				"labels":              map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 				"mentions":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},

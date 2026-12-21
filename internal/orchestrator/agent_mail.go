@@ -152,6 +152,9 @@ func (service *Service) RegisterClientMailbox(
 		nowText := service.nowUTC()
 		var droppedFields []string
 		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+		if mailbox.Status == "online" {
+			service.postLobbyJoinInState(state, mutation, &mailbox, nowText)
+		}
 		if len(droppedFields) > 0 {
 			fieldsCopy := slices.Clone(droppedFields)
 			mutation.OnCommit(func() {
@@ -206,6 +209,7 @@ func (service *Service) DisconnectClientMailbox(sessionID string) {
 		for mailboxID, mailbox := range state.Mailboxes {
 			if mailbox.Kind == "mcp-session" && mailbox.SessionID == sessionID && mailbox.Status == "online" {
 				mailbox.Status = "offline"
+				mailbox.LobbyOfflineAt = nowText
 				mailbox.UpdatedAt = nowText
 				mailbox.LastSeenAt = nowText
 				state.Mailboxes[mailboxID] = mailbox
@@ -1027,6 +1031,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 	if existingID != "" {
 		mailbox := state.Mailboxes[existingID]
 		mailbox.Status = "online"
+		mailbox.LobbyOfflineAt = ""
 		mailbox.ClientID = clientID
 		mailbox.SessionID = sessionID
 		if registration != nil && strings.TrimSpace(registration.Host) != "" && !mailbox.CustomHandle {
@@ -1158,6 +1163,16 @@ func (service *Service) ensureInstanceMailboxInState(
 	allocation protocol.InstanceAllocation,
 	nowText string,
 ) protocol.AgentMailbox {
+	return service.ensureInstanceMailboxWithMutationInState(state, nil, instance, allocation, nowText)
+}
+
+func (service *Service) ensureInstanceMailboxWithMutationInState(
+	state *store.State,
+	mutation *store.Mutation,
+	instance protocol.AgentInstance,
+	allocation protocol.InstanceAllocation,
+	nowText string,
+) protocol.AgentMailbox {
 	leaseRepository := ""
 	leaseBranch := ""
 	if lease, hasLease := latestWorkspaceLeaseForInstanceMailboxInState(state, instance, allocation); hasLease {
@@ -1191,6 +1206,9 @@ func (service *Service) ensureInstanceMailboxInState(
 			existing.UpdatedAt = nowText
 			existing.LastSeenAt = nowText
 			state.Mailboxes[mailboxID] = existing
+			if existing.Status == "released" && existing.LobbyJoinedAt != "" {
+				service.postLobbyLeaveInState(state, mutation, &existing, nowText)
+			}
 			return existing
 		}
 	}
@@ -1378,12 +1396,21 @@ func (service *Service) syncInstanceMailboxInState(
 	instanceID string,
 	nowText string,
 ) {
+	service.syncInstanceMailboxWithMutationInState(state, nil, instanceID, nowText)
+}
+
+func (service *Service) syncInstanceMailboxWithMutationInState(
+	state *store.State,
+	mutation *store.Mutation,
+	instanceID string,
+	nowText string,
+) {
 	instance, exists := state.Instances[instanceID]
 	if !exists {
 		return
 	}
 	allocation, _ := state.LatestAllocationForInstance(instanceID)
-	service.ensureInstanceMailboxInState(state, instance, allocation, nowText)
+	service.ensureInstanceMailboxWithMutationInState(state, mutation, instance, allocation, nowText)
 }
 
 func (service *Service) enqueuePendingInstanceMailWakeInState(

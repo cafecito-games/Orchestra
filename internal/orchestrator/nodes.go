@@ -813,6 +813,7 @@ func (service *Service) handleSyncComplete(session *slaveSession, message protoc
 					instance.Status = "released"
 					instance.UpdatedAt = nowText
 					state.Instances[instance.ID] = instance
+					service.syncInstanceMailboxWithMutationInState(state, mutation, instance.ID, nowText)
 					delete(state.ReleaseIntents, instance.ID)
 					_ = intent
 					continue
@@ -836,6 +837,7 @@ func (service *Service) handleSyncComplete(session *slaveSession, message protoc
 				instance.Status = "failed"
 				instance.UpdatedAt = nowText
 				state.Instances[instance.ID] = instance
+				service.syncInstanceMailboxWithMutationInState(state, mutation, instance.ID, nowText)
 			}
 			delete(state.ReleaseIntents, instance.ID)
 			for bindingID, binding := range state.SessionBindings {

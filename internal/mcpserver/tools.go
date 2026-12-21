@@ -518,7 +518,7 @@ var definitions = map[string]toolDefinition{
 			"targetKind":          enum(protocol.ScheduleTargetKinds...),
 			"threadId":            text(),
 			"channel":             text(),
-			"kind":                enum(protocol.RoomMessageKinds...),
+			"kind":                enum(protocol.PostableRoomMessageKinds...),
 			"topic":               text(),
 			"labels":              schema{"type": "object", "additionalProperties": text()},
 			"mentions":            list(text()),
@@ -559,7 +559,7 @@ func postRoomMessageInputSchema(canDelegate bool) schema {
 	properties := schema{
 		"threadId":                text(),
 		"idempotencyKey":          text(),
-		"kind":                    enum(protocol.RoomMessageKinds...),
+		"kind":                    enum(protocol.PostableRoomMessageKinds...),
 		"channel":                 text(),
 		"topic":                   text(),
 		"body":                    text(),

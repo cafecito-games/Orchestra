@@ -153,7 +153,7 @@ func runRoomSchedule(
 	flagSet.SetOutput(standardError)
 	connection := registerOperatorFlags(flagSet, lookupEnvironment)
 	channel := flagSet.String("channel", "", "Optional room sub-channel name (default \"main\")")
-	kind := flagSet.String("kind", "guidance", "Room message kind ("+strings.Join(protocol.RoomMessageKinds, ", ")+")")
+	kind := flagSet.String("kind", "guidance", "Room message kind ("+strings.Join(protocol.PostableRoomMessageKinds, ", ")+")")
 	topic := flagSet.String("topic", "", "Optional short topic summary")
 	inDuration := flagSet.Duration("in", 0, "Relative delay before first delivery (for example 5m)")
 	deliverAt := flagSet.String("at", "", "Absolute RFC 3339 delivery timestamp")

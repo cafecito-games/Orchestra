@@ -72,21 +72,23 @@ type Configuration struct {
 }
 
 type ServiceOptions struct {
-	Mode                 ServiceMode
-	Store                *store.Store
-	Token                string
-	TailscaleVerifier    *tailscaleauth.Verifier
-	ProjectProfiles      []protocol.ProjectProfile
-	DoorbellDebounce     time.Duration
-	PingInterval         time.Duration
-	PongTimeout          time.Duration
-	SweepInterval        time.Duration
-	NodeUpdateTimeout    time.Duration
-	MCPSessionTimeout    time.Duration
-	ReleaseClient        *selfupdate.ReleaseClient
-	UpdateCacheDirectory string
-	Logger               *activitylog.Logger
-	Now                  func() time.Time
+	Mode                       ServiceMode
+	Store                      *store.Store
+	Token                      string
+	TailscaleVerifier          *tailscaleauth.Verifier
+	ProjectProfiles            []protocol.ProjectProfile
+	DoorbellDebounce           time.Duration
+	PingInterval               time.Duration
+	PongTimeout                time.Duration
+	SweepInterval              time.Duration
+	LobbyPresenceGracePeriod   time.Duration
+	LobbyPresenceCheckInterval time.Duration
+	NodeUpdateTimeout          time.Duration
+	MCPSessionTimeout          time.Duration
+	ReleaseClient              *selfupdate.ReleaseClient
+	UpdateCacheDirectory       string
+	Logger                     *activitylog.Logger
+	Now                        func() time.Time
 }
 
 type orchestratorClientSession struct {
@@ -115,25 +117,27 @@ type replayWindow struct {
 }
 
 type Service struct {
-	baseContext       context.Context
-	mode              ServiceMode
-	store             *store.Store
-	token             string
-	authMode          string
-	hostName          string
-	tailscaleVerifier *tailscaleauth.Verifier
-	redactor          *protocol.Redactor
-	logger            *activitylog.Logger
-	doorbellDebounce  time.Duration
-	pingInterval      time.Duration
-	pongTimeout       time.Duration
-	sweepInterval     time.Duration
-	nodeUpdateTimeout time.Duration
-	mcpSessionTimeout time.Duration
-	releaseClient     *selfupdate.ReleaseClient
-	updateCache       *selfupdate.BundleCache
-	now               func() time.Time
-	startedAt         string
+	baseContext                context.Context
+	mode                       ServiceMode
+	store                      *store.Store
+	token                      string
+	authMode                   string
+	hostName                   string
+	tailscaleVerifier          *tailscaleauth.Verifier
+	redactor                   *protocol.Redactor
+	logger                     *activitylog.Logger
+	doorbellDebounce           time.Duration
+	pingInterval               time.Duration
+	pongTimeout                time.Duration
+	sweepInterval              time.Duration
+	lobbyPresenceGracePeriod   time.Duration
+	lobbyPresenceCheckInterval time.Duration
+	nodeUpdateTimeout          time.Duration
+	mcpSessionTimeout          time.Duration
+	releaseClient              *selfupdate.ReleaseClient
+	updateCache                *selfupdate.BundleCache
+	now                        func() time.Time
+	startedAt                  string
 
 	scheduleWakeup chan struct{}
 
@@ -191,6 +195,14 @@ func NewService(options ServiceOptions) (*Service, error) {
 	if sweepInterval <= 0 {
 		sweepInterval = 5 * time.Second
 	}
+	lobbyPresenceGracePeriod := options.LobbyPresenceGracePeriod
+	if lobbyPresenceGracePeriod <= 0 {
+		lobbyPresenceGracePeriod = defaultLobbyPresenceGracePeriod
+	}
+	lobbyPresenceCheckInterval := options.LobbyPresenceCheckInterval
+	if lobbyPresenceCheckInterval <= 0 {
+		lobbyPresenceCheckInterval = min(max(lobbyPresenceGracePeriod/4, minimumLobbyPresenceCheckInterval), maximumLobbyPresenceCheckInterval)
+	}
 	nodeUpdateTimeout := options.NodeUpdateTimeout
 	if nodeUpdateTimeout <= 0 {
 		nodeUpdateTimeout = defaultNodeUpdateTimeout
@@ -236,32 +248,34 @@ func NewService(options ServiceOptions) (*Service, error) {
 	}
 
 	service := &Service{
-		baseContext:               context.Background(),
-		mode:                      mode,
-		store:                     options.Store,
-		token:                     options.Token,
-		authMode:                  authMode,
-		hostName:                  strings.TrimSpace(hostName),
-		tailscaleVerifier:         options.TailscaleVerifier,
-		redactor:                  protocol.NewRedactor(options.Token),
-		logger:                    options.Logger,
-		doorbellDebounce:          debounce,
-		pingInterval:              pingInterval,
-		pongTimeout:               pongTimeout,
-		sweepInterval:             sweepInterval,
-		nodeUpdateTimeout:         nodeUpdateTimeout,
-		mcpSessionTimeout:         mcpSessionTimeout,
-		releaseClient:             releaseClient,
-		updateCache:               updateCache,
-		now:                       nowFunction,
-		startedAt:                 nowFunction().UTC().Format(time.RFC3339Nano),
-		scheduleWakeup:            make(chan struct{}, 1),
-		slaves:                    map[string]*slaveSession{},
-		clients:                   map[string]*orchestratorClientSession{},
-		replayWindows:             map[string]*replayWindow{},
-		mailSubscribers:           map[int64]chan protocol.MailMessage{},
-		malformedRegistrationSeen: map[string]struct{}{},
-		cursorSigningKey:          cursorSigningKey,
+		baseContext:                context.Background(),
+		mode:                       mode,
+		store:                      options.Store,
+		token:                      options.Token,
+		authMode:                   authMode,
+		hostName:                   strings.TrimSpace(hostName),
+		tailscaleVerifier:          options.TailscaleVerifier,
+		redactor:                   protocol.NewRedactor(options.Token),
+		logger:                     options.Logger,
+		doorbellDebounce:           debounce,
+		pingInterval:               pingInterval,
+		pongTimeout:                pongTimeout,
+		sweepInterval:              sweepInterval,
+		lobbyPresenceGracePeriod:   lobbyPresenceGracePeriod,
+		lobbyPresenceCheckInterval: lobbyPresenceCheckInterval,
+		nodeUpdateTimeout:          nodeUpdateTimeout,
+		mcpSessionTimeout:          mcpSessionTimeout,
+		releaseClient:              releaseClient,
+		updateCache:                updateCache,
+		now:                        nowFunction,
+		startedAt:                  nowFunction().UTC().Format(time.RFC3339Nano),
+		scheduleWakeup:             make(chan struct{}, 1),
+		slaves:                     map[string]*slaveSession{},
+		clients:                    map[string]*orchestratorClientSession{},
+		replayWindows:              map[string]*replayWindow{},
+		mailSubscribers:            map[int64]chan protocol.MailMessage{},
+		malformedRegistrationSeen:  map[string]struct{}{},
+		cursorSigningKey:           cursorSigningKey,
 	}
 	if err := service.ensureLobbyThread(); err != nil {
 		return nil, err
@@ -292,9 +306,16 @@ func NewService(options ServiceOptions) (*Service, error) {
 			}
 		}
 		for mailboxID, mailbox := range state.Mailboxes {
-			if mailbox.Kind == "mcp-session" && mailbox.Status == "online" {
+			if mailbox.Kind != "mcp-session" {
+				continue
+			}
+			if mailbox.Status == "online" {
 				mailbox.Status = "offline"
 				mailbox.UpdatedAt = nowText
+				mailbox.LobbyOfflineAt = nowText
+				state.Mailboxes[mailboxID] = mailbox
+			} else if mailbox.Status == "offline" && mailbox.LobbyJoinedAt != "" && mailbox.LobbyOfflineAt == "" {
+				mailbox.LobbyOfflineAt = nowText
 				state.Mailboxes[mailboxID] = mailbox
 			}
 		}
@@ -315,6 +336,9 @@ func NewService(options ServiceOptions) (*Service, error) {
 	})
 	service.backgroundGroup.Go(func() {
 		service.runSweepLoop(backgroundContext)
+	})
+	service.backgroundGroup.Go(func() {
+		service.runLobbyPresenceLoop(backgroundContext)
 	})
 
 	return service, nil
@@ -2663,6 +2687,7 @@ func (service *Service) WaitRoom(
 			throughSequence := min(roomBaselineSequence, roomHead.HeadSequence)
 			hasMoreMessages := false
 
+			includePresence := caller.Kind == "operator" || slices.Contains(input.Kinds, protocol.RoomMessageKindPresence)
 			for _, entry := range state.RoomMessages[threadID] {
 				if entry.Sequence <= roomBaselineSequence {
 					continue
@@ -2672,6 +2697,10 @@ func (service *Service) WaitRoom(
 					continue
 				}
 				if !protocol.ScopeAllowsRoomChannel(caller.Scope, entry.Channel) {
+					throughSequence = entry.Sequence
+					continue
+				}
+				if entry.Kind == protocol.RoomMessageKindPresence && !includePresence {
 					throughSequence = entry.Sequence
 					continue
 				}

@@ -202,6 +202,9 @@ func (service *Service) WaitForActivity(
 				allRoomMessages := state.RoomMessages[threadID]
 				matchingEventRoomMessageIDs := map[string]bool{}
 				for _, entry := range allRoomMessages {
+					if caller.Kind != "operator" && entry.Kind == protocol.RoomMessageKindPresence {
+						continue
+					}
 					if caller.Kind == "run" && !protocol.InstanceSubscribesToRoomChannel(callerRoomChannels, entry.Channel) {
 						continue
 					}
@@ -257,6 +260,12 @@ func (service *Service) WaitForActivity(
 				for _, entry := range allEvents {
 					if entry.Sequence <= eventBaselineSequence {
 						continue
+					}
+					if caller.Kind != "operator" && entry.Type == "room.message_posted" && entry.Detail != nil {
+						if kind, ok := entry.Detail["kind"].(string); ok && kind == protocol.RoomMessageKindPresence {
+							lastScanned = entry.Sequence
+							continue
+						}
 					}
 					if entry.Type == "room.message_posted" && entry.MessageID != "" {
 						if len(labelFilters) > 0 && !matchingEventRoomMessageIDs[entry.MessageID] {

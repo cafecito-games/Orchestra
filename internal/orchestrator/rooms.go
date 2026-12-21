@@ -183,6 +183,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		throughSequence := min(input.AfterSequence, head.HeadSequence)
 		hasMore := false
 
+		includePresence := caller.Kind == "operator" || slices.Contains(input.Kinds, protocol.RoomMessageKindPresence)
 		for _, entry := range allMessages {
 			if entry.Sequence <= input.AfterSequence {
 				continue
@@ -192,6 +193,10 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 				continue
 			}
 			if !protocol.ScopeAllowsRoomChannel(caller.Scope, entry.Channel) {
+				throughSequence = entry.Sequence
+				continue
+			}
+			if entry.Kind == protocol.RoomMessageKindPresence && !includePresence {
 				throughSequence = entry.Sequence
 				continue
 			}
@@ -396,8 +401,11 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		return PostRoomMessageResult{}, invalidRequest("room channel must not contain secret material")
 	}
 	kind := strings.TrimSpace(input.Kind)
-	if !slices.Contains(protocol.RoomMessageKinds, kind) {
-		return PostRoomMessageResult{}, invalidRequest("kind must be one of " + strings.Join(protocol.RoomMessageKinds, ", "))
+	if kind == protocol.RoomMessageKindPresence {
+		return PostRoomMessageResult{}, invalidRequest("presence room messages can only be posted by the hub")
+	}
+	if !slices.Contains(protocol.PostableRoomMessageKinds, kind) {
+		return PostRoomMessageResult{}, invalidRequest("kind must be one of " + strings.Join(protocol.PostableRoomMessageKinds, ", "))
 	}
 	topic := strings.TrimSpace(input.Topic)
 	if !protocol.IsBoundedString(topic, protocol.RoomTopicMaximumBytes) {
@@ -1101,6 +1109,9 @@ func hasMainRoomMessageBetween(messages []protocol.RoomMessage, afterSequence in
 		if entry.Sequence > throughSequence {
 			break
 		}
+		if entry.Kind == protocol.RoomMessageKindPresence {
+			continue
+		}
 		if protocol.EffectiveRoomChannel(entry.Channel) == protocol.DefaultRoomChannel {
 			return true
 		}
@@ -1122,6 +1133,9 @@ func hasOtherSubscribedChannelRoomMessageBetween(
 		if entry.Sequence > throughSequence {
 			break
 		}
+		if entry.Kind == protocol.RoomMessageKindPresence {
+			continue
+		}
 		entryChannel := protocol.EffectiveRoomChannel(entry.Channel)
 		if entryChannel != selectedChannel && protocol.InstanceSubscribesToRoomChannel(subscribedChannels, entryChannel) {
 			return true
@@ -1142,6 +1156,9 @@ func hasOtherChannelRoomMessageBetween(
 		}
 		if entry.Sequence > throughSequence {
 			break
+		}
+		if entry.Kind == protocol.RoomMessageKindPresence {
+			continue
 		}
 		if protocol.EffectiveRoomChannel(entry.Channel) != selectedChannel {
 			return true
@@ -1436,6 +1453,8 @@ func formatRoomAuthorLabel(author protocol.RoomAuthor) string {
 			return "coordinator (" + author.ClientID + ")"
 		}
 		return "coordinator"
+	case protocol.RoomAuthorKindSystem:
+		return "system"
 	default:
 		if author.OperatorID != "" {
 			return "operator (" + author.OperatorID + ")"

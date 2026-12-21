@@ -1205,7 +1205,7 @@ func (service *Service) handleWorkspaceLeaseUpdate(nodeID string, message protoc
 		lease.UpdatedAt = service.nowUTC()
 		state.WorkspaceLeases[lease.ID] = lease
 		if runRecord, hasRun := state.Runs[lease.RunID]; hasRun && runRecord.InstanceID != "" {
-			service.syncInstanceMailboxInState(state, runRecord.InstanceID, lease.UpdatedAt)
+			service.syncInstanceMailboxWithMutationInState(state, mutation, runRecord.InstanceID, lease.UpdatedAt)
 		}
 
 		if update.Status == "active" || update.Status == "cleaned" || update.Status == "retained" || update.Status == "failed" {

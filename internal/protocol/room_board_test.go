@@ -1,12 +1,48 @@
 package protocol
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRoomPresenceKindAndSystemAuthor(t *testing.T) {
+	assert.Equal(t, "presence", RoomMessageKindPresence)
+	assert.Equal(t, "system", RoomAuthorKindSystem)
+	assert.True(t, slices.Contains(RoomMessageKinds, RoomMessageKindPresence))
+	assert.False(t, slices.Contains(PostableRoomMessageKinds, RoomMessageKindPresence))
+	assert.True(t, slices.Contains(RoomAuthorKinds, RoomAuthorKindSystem))
+
+	mailbox := AgentMailbox{
+		ID:             "mbox-presence-1",
+		Address:        "builder@macbook",
+		Handle:         "builder",
+		Host:           "macbook",
+		Kind:           "mcp-session",
+		Status:         "offline",
+		LobbyJoinedAt:  "2026-12-21T12:00:00Z",
+		LobbyOfflineAt: "2026-12-21T12:05:00Z",
+	}
+	encoded, err := json.Marshal(mailbox)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"lobbyJoinedAt":"2026-12-21T12:00:00Z"`)
+	assert.Contains(t, string(encoded), `"lobbyOfflineAt":"2026-12-21T12:05:00Z"`)
+
+	var decoded AgentMailbox
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.Equal(t, mailbox.LobbyJoinedAt, decoded.LobbyJoinedAt)
+	assert.Equal(t, mailbox.LobbyOfflineAt, decoded.LobbyOfflineAt)
+
+	emptyMailbox := AgentMailbox{ID: "mbox-empty", Kind: "mcp-session", Status: "online"}
+	emptyEncoded, err := json.Marshal(emptyMailbox)
+	require.NoError(t, err)
+	assert.NotContains(t, string(emptyEncoded), "lobbyJoinedAt")
+	assert.NotContains(t, string(emptyEncoded), "lobbyOfflineAt")
+}
 
 func TestLobbyThreadID(t *testing.T) {
 	assert.Equal(t, "lobby", LobbyThreadID)
