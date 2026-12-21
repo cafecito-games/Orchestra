@@ -33,6 +33,8 @@ const FILTERABLE_ROOM_KINDS: readonly RoomEntryKind[] = [
   "presence",
 ];
 
+const ALL_CHANNELS_VALUE = "*";
+const ALL_KINDS_VALUE = "*";
 const CUSTOM_CHANNEL_OPTION = "__custom__";
 
 const INLINE_TOKEN_PATTERN =
@@ -189,7 +191,7 @@ export interface BlackboardRoomProps {
   availableChannels?: string[];
   composerPlaceholder?: string;
   composerSubmitLabel?: string;
-  liveError?: string | null;
+  liveNotice?: string | null;
   autoScrollOnNewMessages?: boolean;
 }
 
@@ -213,11 +215,11 @@ export function BlackboardRoom({
   availableChannels,
   composerPlaceholder = "Write to the blackboard room… Reference @handle or #seq (⌘/Ctrl+Enter to send)",
   composerSubmitLabel = "Post to room",
-  liveError = null,
+  liveNotice = null,
   autoScrollOnNewMessages = false,
 }: BlackboardRoomProps) {
-  const [selectedChannel, setSelectedChannel] = useState<string>("all");
-  const [selectedKind, setSelectedKind] = useState<string>("all");
+  const [selectedChannel, setSelectedChannel] = useState<string>(ALL_CHANNELS_VALUE);
+  const [selectedKind, setSelectedKind] = useState<string>(ALL_KINDS_VALUE);
   const [showPresence, setShowPresence] = useState<boolean>(true);
   const [composerChannel, setComposerChannel] = useState<string>("main");
   const [useCustomChannel, setUseCustomChannel] = useState<boolean>(false);
@@ -265,7 +267,7 @@ export function BlackboardRoom({
     for (const entry of messages) {
       discovered.add(normalizeChannel(entry.channel));
     }
-    if (selectedChannel !== "all") {
+    if (selectedChannel !== ALL_CHANNELS_VALUE) {
       discovered.add(selectedChannel);
     }
     const list = Array.from(discovered);
@@ -298,13 +300,16 @@ export function BlackboardRoom({
 
   const visibleMessages = useMemo(() => {
     return messages.filter((entry) => {
-      if (selectedChannel !== "all" && normalizeChannel(entry.channel) !== selectedChannel) {
+      if (
+        selectedChannel !== ALL_CHANNELS_VALUE &&
+        normalizeChannel(entry.channel) !== selectedChannel
+      ) {
         return false;
       }
       if (showPresenceToggle && !showPresence && entry.kind === "presence") {
         return false;
       }
-      if (showKindFilter && selectedKind !== "all" && entry.kind !== selectedKind) {
+      if (showKindFilter && selectedKind !== ALL_KINDS_VALUE && entry.kind !== selectedKind) {
         return false;
       }
       return true;
@@ -312,8 +317,8 @@ export function BlackboardRoom({
   }, [messages, selectedChannel, selectedKind, showKindFilter, showPresence, showPresenceToggle]);
 
   const hasActiveFilters =
-    selectedChannel !== "all" ||
-    (showKindFilter && selectedKind !== "all") ||
+    selectedChannel !== ALL_CHANNELS_VALUE ||
+    (showKindFilter && selectedKind !== ALL_KINDS_VALUE) ||
     (showPresenceToggle && !showPresence);
 
   const headSequence = roomHead?.headSequence ?? messages[messages.length - 1]?.seq ?? 0;
@@ -348,8 +353,8 @@ export function BlackboardRoom({
   }
 
   function resetFilters() {
-    setSelectedChannel("all");
-    setSelectedKind("all");
+    setSelectedChannel(ALL_CHANNELS_VALUE);
+    setSelectedKind(ALL_KINDS_VALUE);
     setShowPresence(true);
   }
 
@@ -358,12 +363,15 @@ export function BlackboardRoom({
     const targetMessage = messages.find((entry) => entry.seq === sequenceNumber);
     let filterChanged = false;
     if (targetMessage) {
-      if (selectedChannel !== "all" && normalizeChannel(targetMessage.channel) !== selectedChannel) {
-        setSelectedChannel("all");
+      if (
+        selectedChannel !== ALL_CHANNELS_VALUE &&
+        normalizeChannel(targetMessage.channel) !== selectedChannel
+      ) {
+        setSelectedChannel(ALL_CHANNELS_VALUE);
         filterChanged = true;
       }
-      if (showKindFilter && selectedKind !== "all" && targetMessage.kind !== selectedKind) {
-        setSelectedKind("all");
+      if (showKindFilter && selectedKind !== ALL_KINDS_VALUE && targetMessage.kind !== selectedKind) {
+        setSelectedKind(ALL_KINDS_VALUE);
         filterChanged = true;
       }
       if (showPresenceToggle && !showPresence && targetMessage.kind === "presence") {
@@ -584,8 +592,8 @@ export function BlackboardRoom({
             <div className="room-channel-tabs">
               <button
                 type="button"
-                className={`room-channel-tab${selectedChannel === "all" ? " active" : ""}`}
-                onClick={() => setSelectedChannel("all")}
+                className={`room-channel-tab${selectedChannel === ALL_CHANNELS_VALUE ? " active" : ""}`}
+                onClick={() => setSelectedChannel(ALL_CHANNELS_VALUE)}
               >
                 All channels
               </button>
@@ -617,7 +625,7 @@ export function BlackboardRoom({
                       }}
                       aria-label="Filter by kind"
                     >
-                      <option value="all">All kinds</option>
+                      <option value={ALL_KINDS_VALUE}>All kinds</option>
                       {FILTERABLE_ROOM_KINDS.map((optionKind) => (
                         <option key={optionKind} value={optionKind}>
                           {optionKind}
@@ -635,7 +643,7 @@ export function BlackboardRoom({
                         const nextVisible = event.target.checked;
                         setShowPresence(nextVisible);
                         if (!nextVisible && selectedKind === "presence") {
-                          setSelectedKind("all");
+                          setSelectedKind(ALL_KINDS_VALUE);
                         }
                       }}
                     />
@@ -649,9 +657,9 @@ export function BlackboardRoom({
           </div>
         ) : null}
 
-        {liveError ? (
+        {liveNotice ? (
           <div className="room-live-notice" role="status">
-            <span>Live updates interrupted: {liveError}. Retrying…</span>
+            <span>{liveNotice}</span>
           </div>
         ) : null}
 

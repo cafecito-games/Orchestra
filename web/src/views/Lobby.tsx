@@ -134,6 +134,13 @@ export function Lobby() {
     return <LoadingCard />;
   }
 
+  const roomNoticeError = roomState.error ?? roomState.liveError;
+  const liveNotice = roomNoticeError
+    ? live
+      ? `Live updates interrupted: ${roomNoticeError}. Retrying…`
+      : `Refresh failed: ${roomNoticeError}`
+    : null;
+
   return (
     <div className="lobby-layout">
       <div className="lobby-feed-pane">
@@ -156,7 +163,7 @@ export function Lobby() {
           availableChannels={availableChannels}
           composerPlaceholder="Write to the lobby… Reference @handle or #seq (⌘/Ctrl+Enter to send)"
           composerSubmitLabel="Post to lobby"
-          liveError={roomState.error ?? roomState.liveError}
+          liveNotice={liveNotice}
           autoScrollOnNewMessages
         />
       </div>

@@ -254,6 +254,7 @@ export function useLiveRoom(threadId: string, options: LiveRoomOptions): LiveRoo
   const onPresenceChangeRef = useRef(onPresenceChange);
   onPresenceChangeRef.current = onPresenceChange;
   const loadedThreadRef = useRef<string | null>(null);
+  const hasLoadedRef = useRef<boolean>(false);
 
   useEffect(() => {
     const abortController = new AbortController();
@@ -261,6 +262,7 @@ export function useLiveRoom(threadId: string, options: LiveRoomOptions): LiveRoo
 
     if (loadedThreadRef.current !== threadId) {
       loadedThreadRef.current = threadId;
+      hasLoadedRef.current = false;
       setRoomHead(undefined);
       setMessages([]);
       setLoaded(false);
@@ -271,36 +273,52 @@ export function useLiveRoom(threadId: string, options: LiveRoomOptions): LiveRoo
     async function run() {
       let cursorSequence = 0;
       let eventCursor: string | undefined;
+      let consecutiveErrors = 0;
 
-      try {
-        const snapshot = await fetchThreadRoom(threadId, abortController.signal);
-        if (disposed || abortController.signal.aborted) {
-          return;
+      while (!disposed && !abortController.signal.aborted) {
+        try {
+          const snapshot = await fetchThreadRoom(threadId, abortController.signal);
+          if (disposed || abortController.signal.aborted) {
+            return;
+          }
+          hasLoadedRef.current = true;
+          consecutiveErrors = 0;
+          setRoomHead(snapshot.room);
+          setMessages(snapshot.messages);
+          setLoaded(true);
+          setError(null);
+          setLiveError(null);
+          cursorSequence = snapshot.throughSequence;
+          break;
+        } catch (initialError: unknown) {
+          if (disposed || abortController.signal.aborted) {
+            return;
+          }
+          if (initialError instanceof AuthError || initialError instanceof RequestAbortedError) {
+            return;
+          }
+          const message =
+            initialError instanceof Error ? initialError.message : String(initialError);
+          if (hasLoadedRef.current) {
+            setLiveError(message);
+          } else {
+            setError(message);
+          }
+          if (!live) {
+            return;
+          }
+          consecutiveErrors += 1;
+          const delayMs = Math.min(5_000, 1_500 * consecutiveErrors);
+          const shouldContinue = await sleepWithAbort(delayMs, abortController.signal);
+          if (!shouldContinue || disposed) {
+            return;
+          }
         }
-        setRoomHead(snapshot.room);
-        setMessages(snapshot.messages);
-        setLoaded(true);
-        setError(null);
-        setLiveError(null);
-        cursorSequence = snapshot.throughSequence;
-      } catch (initialError: unknown) {
-        if (disposed || abortController.signal.aborted) {
-          return;
-        }
-        if (initialError instanceof AuthError || initialError instanceof RequestAbortedError) {
-          return;
-        }
-        const message =
-          initialError instanceof Error ? initialError.message : String(initialError);
-        setError(message);
-        return;
       }
 
       if (!live) {
         return;
       }
-
-      let consecutiveErrors = 0;
 
       while (!disposed && !abortController.signal.aborted) {
         try {
