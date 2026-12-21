@@ -382,3 +382,40 @@ func TestSystemLobbyEndToEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemLobbyCleanup(t *testing.T) {
+	binary := ensureCompiledBinaries(t).orchestraPath
+	for _, mode := range []string{"master", "relay"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			config := filepath.Join(home, "config.toml")
+			require.NoError(t, os.WriteFile(config, []byte("[default."+mode+"]\nlobby-retention = \"1ns\"\nlobby-cleanup-interval = \"0\"\n"), 0o600))
+			env := buildIsolatedBaseEnvironment(t, "HOME="+home, "ORCHESTRA_CONFIG="+config)
+			listen := allocateFreeLoopbackAddress(t)
+			hub := startManagedProcess(t, "cleanup-"+mode, binary, []string{mode, "--listen", listen, "--data-dir", t.TempDir()}, env)
+			waitForMasterReady(t, "http://"+listen, hub)
+			lobby := func(args ...string) string {
+				t.Helper()
+				out, _ := invokeOrchestraCLI(t, binary, env, append([]string{"lobby"}, args...)...)
+				return out
+			}
+			lobby("post", "first entry")
+			lobby("post", "keep this entry")
+			lobby("pin", "2")
+			var preview orchestrator.LobbyCleanupResult
+			require.NoError(t, json.Unmarshal([]byte(lobby("cleanup", "--dry-run", "--json")), &preview))
+			assert.True(t, preview.DryRun)
+			assert.Equal(t, 1, preview.Messages)
+			assert.Contains(t, lobby(), "first entry")
+			lobby("cleanup", "--apply")
+			var only protocol.RoomMessage
+			require.NoError(t, json.Unmarshal([]byte(lobby("--json")), &only))
+			assert.True(t, only.Pinned)
+			assert.Equal(t, int64(2), only.Sequence)
+			lobby("unpin", "2")
+			lobby("cleanup", "--apply")
+			assert.Empty(t, lobby("--json"))
+			assert.Contains(t, lobby("post", "third entry"), "#3")
+		})
+	}
+}

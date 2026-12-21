@@ -722,6 +722,20 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			}
 		}
 
+		if protocol.IsLobbyThreadID(threadID) {
+			for _, target := range []*int64{input.ReplyToSequence, input.SupersedesSequence} {
+				if target == nil {
+					continue
+				}
+				_, found := slices.BinarySearchFunc(state.RoomMessages[threadID], *target, func(entry protocol.RoomMessage, sequence int64) int {
+					return cmp.Compare(entry.Sequence, sequence)
+				})
+				if !found {
+					return invalidRequest(fmt.Sprintf("lobby message #%d has expired", *target))
+				}
+			}
+		}
+
 		if sourceLeaseID != "" {
 			sourceLease, leaseExists := state.WorkspaceLeases[sourceLeaseID]
 			if !leaseExists {

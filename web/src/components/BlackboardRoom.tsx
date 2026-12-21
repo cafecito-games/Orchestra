@@ -712,6 +712,7 @@ export function BlackboardRoom({
                     >
                       #{entry.seq}
                     </a>
+                    {entry.pinned && <span className="room-pill">Pinned</span>}
                     <span className="room-presence-text">{entry.body}</span>
                     <span
                       className="room-time room-presence-time"
@@ -750,6 +751,7 @@ export function BlackboardRoom({
                     >
                       #{entry.seq}
                     </a>
+                    {entry.pinned && <span className="room-pill">Pinned</span>}
                     <span className={`room-kind ${entry.kind}`}>{entry.kind}</span>
                     {entryChannel ? (
                       <span className="room-pill channel">#{entryChannel}</span>

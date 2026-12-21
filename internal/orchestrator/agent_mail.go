@@ -30,6 +30,7 @@ type SetStatusInput struct {
 }
 
 type ListMailboxesInput struct {
+	IncludeHidden   bool   `json:"includeHidden,omitempty"`
 	Host            string `json:"host,omitempty"`
 	OnlineOnly      bool   `json:"onlineOnly,omitempty"`
 	IncludeReleased bool   `json:"includeReleased,omitempty"`
@@ -480,6 +481,9 @@ func (service *Service) ListMailboxesForCaller(caller CallerIdentity, input List
 	var mailboxes []protocol.AgentMailbox
 	collectMailboxes := func(state *store.State, callerMailboxID string) {
 		for _, mailbox := range state.Mailboxes {
+			if mailbox.LobbyHidden && !input.IncludeHidden {
+				continue
+			}
 			if !input.IncludeReleased && mailbox.Status == "released" {
 				continue
 			}
@@ -1108,6 +1112,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 			service.postLobbyLeaveInState(state, mutation, &mailbox, nowText)
 		}
 		mailbox.Status = "online"
+		mailbox.LobbyHidden = false
 		mailbox.LobbyOfflineAt = ""
 		mailbox.ClientID = clientID
 		mailbox.SessionID = sessionID

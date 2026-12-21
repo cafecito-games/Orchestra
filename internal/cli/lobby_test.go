@@ -693,3 +693,31 @@ func TestCLILobbyFollowPreservesAfterBoundaryAcrossWaitTimeout(t *testing.T) {
 	assert.Equal(t, "100", recordedQueries[0])
 	assert.Equal(t, "100", recordedQueries[1])
 }
+
+func TestCLILobbyMaintenance(t *testing.T) {
+	_, runCLI, _ := startLobbyCLITestHub(t)
+	for _, tc := range []struct {
+		args     []string
+		code     int
+		expected string
+	}{
+		{[]string{"post", "keep this"}, 0, "#1"},
+		{[]string{"pin", "1", "--json"}, 0, `"pinned": true`},
+		{[]string{}, 0, "[pinned]"},
+		{[]string{"cleanup"}, 0, "Dry run"},
+		{[]string{"cleanup", "--help"}, 0, "--apply"},
+		{[]string{"cleanup", "--dry-run", "--json"}, 0, `"dryRun": true`},
+		{[]string{"cleanup", "--apply", "--json"}, 0, `"dryRun": false`},
+		{[]string{"unpin", "1"}, 0, "unpinned"},
+		{[]string{"pin", "9"}, 1, "no retained lobby message"},
+		{[]string{"pin", "0"}, 2, "Usage:"},
+		{[]string{"unpin"}, 2, "Usage:"},
+		{[]string{"cleanup", "--apply", "--dry-run"}, 2, "Usage:"},
+		{[]string{"cleanup", "extra"}, 2, "Usage:"},
+	} {
+		code, out, errText := runCLI(t.Context(), append([]string{"lobby"}, tc.args...)...)
+		require.Equal(t, tc.code, code, "lobby %v: %s", tc.args, errText)
+		assert.Contains(t, out+errText, tc.expected, "lobby %v", tc.args)
+		assert.NotContains(t, out+errText, "cli-lobby-test-secret-token")
+	}
+}

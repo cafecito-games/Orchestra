@@ -640,6 +640,7 @@ type RoomAuthor struct {
 }
 
 type RoomMessage struct {
+	Pinned                 bool              `json:"pinned,omitempty"`
 	Sequence               int64             `json:"seq"`
 	ID                     string            `json:"id"`
 	ThreadID               string            `json:"threadId"`

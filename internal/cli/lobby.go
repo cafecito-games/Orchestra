@@ -27,6 +27,8 @@ func runLobby(
 		case "-h", "--help", "-help", "help":
 			printLobbyUsage(standardOutput)
 			return 0
+		case "cleanup", "pin", "unpin":
+			return runLobbyMaintenance(operationContext, arguments[0], arguments[1:], standardOutput, standardError, lookupEnvironment)
 		case "who":
 			return runLobbyWho(operationContext, arguments[1:], standardOutput, standardError, lookupEnvironment)
 		case "post":
@@ -46,11 +48,16 @@ func printLobbyUsage(output io.Writer) {
 	fmt.Fprintf(output, `Usage:
   orchestra lobby [flags]
   orchestra lobby who [--online] [flags]
+  orchestra lobby cleanup [--dry-run | --apply] [flags]
+  orchestra lobby pin|unpin <sequence> [flags]
   orchestra lobby post <message> [--channel <name>] [--kind <k>] [--mention <target>...] [flags]
 
 Subcommands:
-  who    List lobby members with status, harness, repository, branch, channels, and summary
-  post   Post a lobby message as the operator (default channel "main", default kind "guidance")
+  cleanup   Preview the hub retention policy or apply it with --apply (admin only)
+  pin       Keep an entry across Lobby cleanup (admin only)
+  unpin     Restore normal expiration for an entry (admin only)
+  who       List lobby members with status, harness, repository, branch, channels, and summary
+  post      Post a lobby message as the operator (default channel "main", default kind "guidance")
 
 Read / Follow Flags:
   --channel string         Filter by lobby channel name or '*' for all channels (default all channels)
@@ -220,6 +227,9 @@ func runLobbyRead(
 func writeLobbyEntry(output io.Writer, entry protocol.RoomMessage, asJSON bool) error {
 	if asJSON {
 		return writeCompactJSONLine(output, entry)
+	}
+	if entry.Pinned {
+		fmt.Fprint(output, "[pinned] ")
 	}
 	channel := protocol.EffectiveRoomChannel(entry.Channel)
 	author := formatRoomAuthor(entry.Author)
