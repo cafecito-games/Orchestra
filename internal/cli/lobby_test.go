@@ -44,6 +44,17 @@ func TestCLILobbyUsageAndFlagValidation(t *testing.T) {
 			expectedStdout: "orchestra lobby post <message>",
 		},
 		{
+			name:           "tail help describes live controls",
+			arguments:      []string{"lobby", "tail", "--help"},
+			expectedStdout: "Press / to search",
+		},
+		{
+			name:           "bad mention rejected before connecting",
+			arguments:      []string{"lobby", "tail", "--mentions", "@"},
+			expectedCode:   2,
+			expectedStderr: []string{"--mentions"},
+		},
+		{
 			name:           "lobby who help prints usage",
 			arguments:      []string{"lobby", "who", "--help"},
 			expectedCode:   0,
@@ -298,6 +309,31 @@ func TestCLILobbyReadFiltersAndPost(t *testing.T) {
 			name:              "combine after and limit",
 			arguments:         []string{"lobby", "--after", "1", "--limit", "2", "--json"},
 			expectedSequences: []int64{2, 3},
+		},
+		{
+			name:              "no presence",
+			arguments:         []string{"lobby", "--no-presence", "--json"},
+			expectedSequences: []int64{2, 3, 4},
+		},
+		{
+			name:              "repeated author and text match before limit",
+			arguments:         []string{"lobby", "--from", "missing", "--from", "@ALPHA", "--search", "UNIT TESTS", "--limit", "1", "--json"},
+			expectedSequences: []int64{4},
+		},
+		{
+			name:              "mentions include group targets",
+			arguments:         []string{"lobby", "--mentions", "@alpha-2", "--json"},
+			expectedSequences: []int64{3},
+		},
+		{
+			name:              "author and channel and kind and search",
+			arguments:         []string{"lobby", "--from", "operator", "--channel", "repo", "--kind", "question", "--search", "cli", "--json"},
+			expectedSequences: []int64{3},
+		},
+		{
+			name:              "label filters",
+			arguments:         []string{"lobby", "--label", "event=join", "--json"},
+			expectedSequences: []int64{1},
 		},
 		{
 			name:              "no matching entries emits empty NDJSON",
@@ -720,4 +756,67 @@ func TestCLILobbyMaintenance(t *testing.T) {
 		assert.Contains(t, out+errText, tc.expected, "lobby %v", tc.args)
 		assert.NotContains(t, out+errText, "cli-lobby-test-secret-token")
 	}
+}
+
+func TestCLILobbyTailNewestAndLiveFilters(t *testing.T) {
+	_, runCLI, lookup := startLobbyCLITestHub(t)
+	post := func(body string) {
+		t.Helper()
+		code, _, errText := runCLI(t.Context(), "lobby", "post", body, "--kind", "decision")
+		require.Equal(t, 0, code, errText)
+	}
+	post("release 1")
+	post("unrelated")
+	post("release 2")
+	post("release 3")
+	post("skip me too")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout, stderr synchronizedBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(ctx, []string{"lobby", "tail", "--limit", "2", "--kind", "decision",
+			"--search", "RELEASE", "--from", "operator", "--json"}, nil, &stdout, &stderr, lookup)
+	}()
+	require.Eventually(t, func() bool { return strings.Contains(stdout.String(), "release 3") }, 5*time.Second, 10*time.Millisecond)
+	post("hidden live")
+	post("release 4")
+	require.Eventually(t, func() bool { return strings.Contains(stdout.String(), "release 4") }, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	select {
+	case code := <-done:
+		require.Equal(t, 0, code, stderr.String())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "tail did not stop")
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	require.Len(t, lines, 3)
+	for index, sequence := range []int64{3, 4, 7} {
+		var entry protocol.RoomMessage
+		require.NoError(t, json.Unmarshal([]byte(lines[index]), &entry))
+		assert.Equal(t, sequence, entry.Sequence)
+	}
+	assert.Empty(t, stderr.String())
+}
+
+func TestCLILobbyPinnedFilterAndPlain(t *testing.T) {
+	_, runCLI, _ := startLobbyCLITestHub(t)
+	for _, body := range []string{"not kept", "pinned body"} {
+		code, _, errText := runCLI(t.Context(), "lobby", "post", body)
+		require.Equal(t, 0, code, errText)
+	}
+	code, _, errText := runCLI(t.Context(), "lobby", "pin", "2")
+	require.Equal(t, 0, code, errText)
+	code, text, errText := runCLI(t.Context(), "lobby", "--pinned", "--plain")
+	require.Equal(t, 0, code, errText)
+	assert.Contains(t, text, "[pinned] #2")
+	assert.NotContains(t, text, "not kept")
+	assert.NotContains(t, text, "\x1b")
+	code, text, errText = runCLI(t.Context(), "lobby", "--pinned", "--json")
+	require.Equal(t, 0, code, errText)
+	var entry protocol.RoomMessage
+	require.NoError(t, json.Unmarshal([]byte(text), &entry))
+	assert.True(t, entry.Pinned)
+	assert.Equal(t, int64(2), entry.Sequence)
 }

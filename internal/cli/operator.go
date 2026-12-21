@@ -357,6 +357,7 @@ func runStatus(
 ) int {
 	flagSet := flag.NewFlagSet("orchestra status", flag.ContinueOnError)
 	flagSet.SetOutput(standardError)
+	plain := flagSet.Bool("plain", false, "Use the original text layout")
 	connection := registerOperatorFlags(flagSet, lookupEnvironment)
 	if err := flagSet.Parse(normalizeFlagOrder(flagSet, arguments)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -378,6 +379,10 @@ func runStatus(
 		return writePrettyJSON(standardOutput, standardError, status)
 	}
 
+	if display := newTerminalDisplay(standardOutput, lookupEnvironment); display.width > 0 && !*plain {
+		fmt.Fprintln(standardOutput, display.status(status))
+		return 0
+	}
 	fmt.Fprintf(standardOutput, "Orchestra Master %s (protocol v%s)\n", status.Version, status.ProtocolVersion)
 	fmt.Fprintf(standardOutput, "Started:           %s\n", status.StartedAt)
 	fmt.Fprintf(standardOutput, "Nodes:             %d connected / %d total\n", status.ConnectedNodes, status.TotalNodes)
@@ -391,12 +396,6 @@ func runStatus(
 		writer := tabwriter.NewWriter(standardOutput, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(writer, "NODE ID\tNAME\tSTATUS\tRUNS\tHARNESSES")
 		for _, node := range status.Nodes {
-			var harnessNames []string
-			for _, profile := range node.Harnesses {
-				if profile.Available {
-					harnessNames = append(harnessNames, profile.ID)
-				}
-			}
 			fmt.Fprintf(
 				writer,
 				"%s\t%s\t%s\t%d/%d\t%s\n",
@@ -405,12 +404,22 @@ func runStatus(
 				node.Status,
 				node.ActiveRuns,
 				node.Concurrency,
-				defaultIfEmpty(strings.Join(harnessNames, ","), "none"),
+				nodeHarnessNames(node),
 			)
 		}
 		_ = writer.Flush()
 	}
 	return 0
+}
+
+func nodeHarnessNames(node protocol.ComputeNode) string {
+	var names []string
+	for _, profile := range node.Harnesses {
+		if profile.Available {
+			names = append(names, profile.ID)
+		}
+	}
+	return defaultIfEmpty(strings.Join(names, ","), "none")
 }
 
 func runNodes(
