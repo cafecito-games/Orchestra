@@ -94,6 +94,8 @@ type ServiceOptions struct {
 type orchestratorClientSession struct {
 	clientID   string
 	sessionID  string
+	grantID    string
+	scope      *protocol.AccessGrantScope
 	connection *websocket.Conn
 	writeMutex sync.Mutex
 	cancel     context.CancelFunc
@@ -702,10 +704,19 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		sessionID = protocol.NewIdentifier("osess")
 	}
 
+	var sessionScope *protocol.AccessGrantScope
+	sessionGrantID := ""
+	if auth, ok := authContextFromContext(requestContext); ok {
+		sessionScope = cloneAccessGrantScope(auth.Scope)
+		sessionGrantID = auth.GrantID
+	}
+
 	sessionContext, cancelSession := context.WithCancel(requestContext)
 	session := &orchestratorClientSession{
 		clientID:   clientID,
 		sessionID:  sessionID,
+		grantID:    sessionGrantID,
+		scope:      sessionScope,
 		connection: connection,
 		cancel:     cancelSession,
 	}
@@ -756,6 +767,11 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		At:              service.nowUTC(),
 	}); err != nil {
 		return
+	}
+
+	catchUpDeliveredForMailboxID := ""
+	if mailboxPointer != nil && service.pushLobbyReconnectCatchUpDoorbell(sessionContext, session, mailboxPointer.ID) {
+		catchUpDeliveredForMailboxID = mailboxPointer.ID
 	}
 
 	harnessLabel := ""
@@ -818,7 +834,12 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 					activitylog.String("mail", identifiedMailbox.Address),
 				)
 			}
-			_ = session.send(sessionContext, response)
+			sendErr := session.send(sessionContext, response)
+			if sendErr == nil && identifyErr == nil && identifiedMailbox.ID != "" && identifiedMailbox.ID != catchUpDeliveredForMailboxID {
+				if service.pushLobbyReconnectCatchUpDoorbell(sessionContext, session, identifiedMailbox.ID) {
+					catchUpDeliveredForMailboxID = identifiedMailbox.ID
+				}
+			}
 		case "tool.call":
 			requestID := message.RequestID
 			toolName := message.Tool
@@ -865,6 +886,99 @@ func (service *Service) sendToOrchestratorSession(sessionID string, message prot
 		return
 	}
 	_ = session.send(context.Background(), message)
+}
+
+func (service *Service) sessionCanReadLobbyChannelInState(
+	state *store.State,
+	sessionID string,
+	channel string,
+	now time.Time,
+) bool {
+	if sessionID == "" {
+		return false
+	}
+	service.clientsMutex.RLock()
+	session, exists := service.clients[sessionID]
+	var sessionScope *protocol.AccessGrantScope
+	var sessionGrantID string
+	if exists {
+		sessionScope = session.scope
+		sessionGrantID = session.grantID
+	}
+	service.clientsMutex.RUnlock()
+	if !exists {
+		return false
+	}
+	if sessionGrantID != "" && !isAccessGrantActiveInState(state, sessionGrantID, now) {
+		return false
+	}
+	if !protocol.ScopeAllowsOperation(sessionScope, protocol.AccessOpRead) {
+		return false
+	}
+	if !protocol.ScopeAllowsThread(sessionScope, protocol.LobbyThreadID) {
+		return false
+	}
+	return protocol.ScopeAllowsRoomChannel(sessionScope, channel)
+}
+
+func (service *Service) pushLobbyReconnectCatchUpDoorbell(
+	sessionContext context.Context,
+	session *orchestratorClientSession,
+	mailboxID string,
+) bool {
+	if session == nil || mailboxID == "" {
+		return false
+	}
+	if session.scope != nil && !protocol.ScopeAllowsOperation(session.scope, protocol.AccessOpRead) {
+		return false
+	}
+
+	now := service.now()
+	var unreadMentionCount int
+	var firstUnreadMentionSequence int64
+	var streamHead int64
+	lobbyTitle := "Lobby"
+
+	readErr := service.store.Read(func(state *store.State) error {
+		if session.grantID != "" && !isAccessGrantActiveInState(state, session.grantID, now) {
+			return nil
+		}
+		mailbox, exists := state.Mailboxes[mailboxID]
+		if !exists || !protocol.IsLobbyMemberMailbox(mailbox) {
+			return nil
+		}
+		_, unreadMentionCount, firstUnreadMentionSequence = summarizeLobbyUnreadForMailbox(state, mailbox, session.scope)
+		if unreadMentionCount <= 0 {
+			return nil
+		}
+		if lobbyThread, hasLobby := state.Threads[protocol.LobbyThreadID]; hasLobby && strings.TrimSpace(lobbyThread.Title) != "" {
+			lobbyTitle = lobbyThread.Title
+		}
+		streamHead = state.EventStreams[protocol.LobbyThreadID].Head
+		return nil
+	})
+	if readErr != nil || unreadMentionCount <= 0 {
+		return false
+	}
+
+	summary := fmt.Sprintf("Lobby catch-up: %d unread mentions starting at #%d", unreadMentionCount, firstUnreadMentionSequence)
+	if unreadMentionCount == 1 {
+		summary = fmt.Sprintf("Lobby catch-up: 1 unread mention starting at #%d", firstUnreadMentionSequence)
+	}
+	occurredAt := service.nowUTC()
+	sendErr := session.send(sessionContext, protocol.OrchestratorServerMessage{
+		Type: "doorbell",
+		Doorbell: &protocol.DoorbellNotification{
+			ThreadID:        protocol.LobbyThreadID,
+			ThreadTitle:     lobbyTitle,
+			ThroughSequence: streamHead,
+			Summary:         summary,
+			Urgent:          true,
+			OccurredAt:      occurredAt,
+		},
+		At: occurredAt,
+	})
+	return sendErr == nil
 }
 
 func (service *Service) handleAPIStatus(writer http.ResponseWriter, request *http.Request) {

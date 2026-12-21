@@ -271,6 +271,7 @@ type TaskAssignment struct {
 type TaskOrigin struct {
 	Kind          string  `json:"kind"`
 	SubmissionID  string  `json:"submissionId,omitempty"`
+	RoomThreadID  string  `json:"roomThreadId,omitempty"`
 	RoomSequences []int64 `json:"roomSequences,omitempty"`
 	ClientID      string  `json:"clientId,omitempty"`
 	RunID         string  `json:"runId,omitempty"`
