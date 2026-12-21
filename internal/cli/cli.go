@@ -93,6 +93,8 @@ func Run(
 		return runUpdate(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "setup":
 		return runSetup(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
+	case "service":
+		return runService(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "doctor":
 		return runDoctor(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	default:
@@ -128,6 +130,7 @@ Operator Commands:
   cancel      Cancel an active run or task by identifier
 
 Node Setup, Updates & Diagnostics:
+  service     Install, inspect, or remove the Orchestra hub user service (systemd / launchd)
   update      Self-update the local Orchestra binary (and optionally slave nodes) from GitHub Releases
   setup       Manage pinned ACP adapters and harness components (plan, apply, activate, rollback, prune, uninstall)
   doctor      Inspect local harness readiness, managed components, auth gates, and master connectivity
