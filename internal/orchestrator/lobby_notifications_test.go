@@ -1164,3 +1164,79 @@ func TestLobbyNotifications_RelayModeNotifiesSessionsWithoutResidentWakes(t *tes
 	assert.Contains(t, doorbell.Summary, "(orchestra/question)")
 	assert.Empty(t, alpha.drainDoorbells(80*time.Millisecond))
 }
+
+func TestLobbyNotifications_SessionReplacementAndPostCommitRevocationDoNotLeak(t *testing.T) {
+	service, _, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
+	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+
+	mainOnlyGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+		Label: "replacement-main-only",
+		Scope: protocol.AccessGrantScope{
+			Operations:   []string{protocol.AccessOpRead},
+			ThreadIDs:    []string{protocol.LobbyThreadID},
+			RoomChannels: []string{"main"},
+		},
+	})
+	require.NoError(t, err)
+
+	// 1. Authorized full-access session connects under "sess-shared".
+	_ = connectTestLobbySession(t, server, "lobby-notify-secret", "client-shared", "sess-shared", &protocol.ClientMailRegistration{
+		RequestedName: "shared-agent",
+		Host:          "fabrica",
+		Repository:    "orchestra",
+		PushCapable:   true,
+	})
+
+	// Capture the authorized session pointer as target resolution does before commit.
+	service.clientsMutex.RLock()
+	capturedAuthorizedSession := service.clients["sess-shared"]
+	service.clientsMutex.RUnlock()
+	require.NotNil(t, capturedAuthorizedSession)
+
+	// 2. Before commit delivery runs, a narrower-scoped connection replaces "sess-shared".
+	narrowReplacement := connectTestLobbySession(t, server, mainOnlyGrant.Token, "client-shared", "sess-shared", &protocol.ClientMailRegistration{
+		RequestedName: "shared-agent",
+		Host:          "fabrica",
+		Repository:    "orchestra",
+		PushCapable:   true,
+	})
+
+	orchestraMessage := protocol.RoomMessage{
+		Sequence: 7,
+		ThreadID: protocol.LobbyThreadID,
+		Channel:  "orchestra",
+		Kind:     "question",
+		Author:   protocol.RoomAuthor{Kind: "operator", OperatorID: "ops"},
+		Body:     "Sensitive orchestra message for @shared-agent",
+	}
+	service.pushLobbyDoorbells("Lobby", orchestraMessage, []*orchestratorClientSession{capturedAuthorizedSession})
+	assert.Empty(t, narrowReplacement.drainDoorbells(100*time.Millisecond), "narrow replacement session must never receive doorbell authorized for replaced connection")
+
+	// 3. Even without session replacement, revoking the grant between target resolution and delivery suppresses delivery.
+	revocableGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+		Label: "post-commit-revoke",
+		Scope: protocol.AccessGrantScope{
+			Operations:   []string{protocol.AccessOpRead},
+			ThreadIDs:    []string{protocol.LobbyThreadID},
+			RoomChannels: []string{"orchestra"},
+		},
+	})
+	require.NoError(t, err)
+
+	revocableSession := connectTestLobbySession(t, server, revocableGrant.Token, "client-rev-race", "sess-rev-race", &protocol.ClientMailRegistration{
+		RequestedName: "rev-agent",
+		Host:          "fabrica",
+		Repository:    "orchestra",
+		PushCapable:   true,
+	})
+	service.clientsMutex.RLock()
+	capturedRevocableSession := service.clients["sess-rev-race"]
+	service.clientsMutex.RUnlock()
+	require.NotNil(t, capturedRevocableSession)
+
+	_, err = service.RevokeAccessGrant(operatorCaller, revocableGrant.Grant.ID)
+	require.NoError(t, err)
+
+	service.pushLobbyDoorbells("Lobby", orchestraMessage, []*orchestratorClientSession{capturedRevocableSession})
+	assert.Empty(t, revocableSession.drainDoorbells(100*time.Millisecond), "session whose grant was revoked before delivery must not receive doorbell")
+}

@@ -888,37 +888,53 @@ func (service *Service) sendToOrchestratorSession(sessionID string, message prot
 	_ = session.send(context.Background(), message)
 }
 
-func (service *Service) sessionCanReadLobbyChannelInState(
+func sessionCanReadLobbyChannelInState(
+	state *store.State,
+	session *orchestratorClientSession,
+	channel string,
+	now time.Time,
+) bool {
+	if session == nil {
+		return false
+	}
+	if session.grantID != "" && !isAccessGrantActiveInState(state, session.grantID, now) {
+		return false
+	}
+	if !protocol.ScopeAllowsOperation(session.scope, protocol.AccessOpRead) {
+		return false
+	}
+	if !protocol.ScopeAllowsThread(session.scope, protocol.LobbyThreadID) {
+		return false
+	}
+	return protocol.ScopeAllowsRoomChannel(session.scope, channel)
+}
+
+func (service *Service) lookupAuthorizedLobbySessionInState(
 	state *store.State,
 	sessionID string,
 	channel string,
 	now time.Time,
-) bool {
+) (*orchestratorClientSession, bool) {
 	if sessionID == "" {
-		return false
+		return nil, false
 	}
 	service.clientsMutex.RLock()
 	session, exists := service.clients[sessionID]
-	var sessionScope *protocol.AccessGrantScope
-	var sessionGrantID string
-	if exists {
-		sessionScope = session.scope
-		sessionGrantID = session.grantID
-	}
 	service.clientsMutex.RUnlock()
-	if !exists {
+	if !exists || !sessionCanReadLobbyChannelInState(state, session, channel, now) {
+		return nil, false
+	}
+	return session, true
+}
+
+func (service *Service) isCurrentOrchestratorSession(session *orchestratorClientSession) bool {
+	if session == nil || session.sessionID == "" {
 		return false
 	}
-	if sessionGrantID != "" && !isAccessGrantActiveInState(state, sessionGrantID, now) {
-		return false
-	}
-	if !protocol.ScopeAllowsOperation(sessionScope, protocol.AccessOpRead) {
-		return false
-	}
-	if !protocol.ScopeAllowsThread(sessionScope, protocol.LobbyThreadID) {
-		return false
-	}
-	return protocol.ScopeAllowsRoomChannel(sessionScope, channel)
+	service.clientsMutex.RLock()
+	current, exists := service.clients[session.sessionID]
+	service.clientsMutex.RUnlock()
+	return exists && current == session
 }
 
 func (service *Service) pushLobbyReconnectCatchUpDoorbell(

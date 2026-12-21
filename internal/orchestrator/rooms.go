@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -871,13 +872,14 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		var wakeTaskIDs []string
 		shouldTriggerSchedule := false
 		var doorbellSessionIDs []string
+		var lobbyDoorbellSessions []*orchestratorClientSession
 		notifyAttachedDoorbell := false
 		var releasedMentionTargets []releasedMentionTarget
 
 		if protocol.IsLobbyThreadID(threadID) {
 			if wakeEnabled && message.Kind != protocol.RoomMessageKindPresence {
 				allowResidentWakes := service.mode == ServiceModeOrchestrator
-				matchedResidentIDs, matchedSessionIDs := service.resolveLobbyNotificationTargetsInState(
+				matchedResidentIDs, matchedSessions := service.resolveLobbyNotificationTargetsInState(
 					state,
 					caller,
 					callerInstanceID,
@@ -887,7 +889,7 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 					allowResidentWakes,
 					service.now(),
 				)
-				doorbellSessionIDs = matchedSessionIDs
+				lobbyDoorbellSessions = matchedSessions
 				for _, instanceID := range matchedResidentIDs {
 					instance := state.Instances[instanceID]
 					targetThreadID := instance.ThreadID
@@ -1045,15 +1047,19 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			Replayed:         false,
 		}
 
-		if shouldTriggerSchedule || len(doorbellSessionIDs) > 0 || notifyAttachedDoorbell {
+		if shouldTriggerSchedule || len(doorbellSessionIDs) > 0 || len(lobbyDoorbellSessions) > 0 || notifyAttachedDoorbell {
 			messageCopy := message
 			threadTitle := thread.Title
 			sessionTargets := slices.Clone(doorbellSessionIDs)
+			lobbyTargets := slices.Clone(lobbyDoorbellSessions)
 			notifyAttached := notifyAttachedDoorbell
 			triggerSchedule := shouldTriggerSchedule
 			mutation.OnCommit(func() {
 				if triggerSchedule {
 					service.TriggerSchedule()
+				}
+				if len(lobbyTargets) > 0 {
+					service.pushLobbyDoorbells(threadTitle, messageCopy, lobbyTargets)
 				}
 				if notifyAttached || len(sessionTargets) > 0 {
 					service.pushRoomMentionDoorbells(threadID, threadTitle, messageCopy, sessionTargets, notifyAttached)
@@ -2758,7 +2764,7 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 	parsedMentions protocol.ParsedRoomMentions,
 	allowResidentWakes bool,
 	now time.Time,
-) ([]string, []string) {
+) ([]string, []*orchestratorClientSession) {
 	if state == nil || message.Kind == protocol.RoomMessageKindPresence {
 		return nil, nil
 	}
@@ -2772,7 +2778,8 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 	isQuestion := message.Kind == "question"
 
 	var residentInstanceIDs []string
-	var sessionIDs []string
+	var sessions []*orchestratorClientSession
+	seenSessions := map[*orchestratorClientSession]bool{}
 
 	for _, mailbox := range state.Mailboxes {
 		if !protocol.IsLobbyMemberMailbox(mailbox) {
@@ -2811,12 +2818,12 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 			if mailbox.Status != "online" || mailbox.SessionID == "" {
 				continue
 			}
-			if !service.sessionCanReadLobbyChannelInState(state, mailbox.SessionID, message.Channel, now) {
+			authorizedSession, allowed := service.lookupAuthorizedLobbySessionInState(state, mailbox.SessionID, message.Channel, now)
+			if !allowed || seenSessions[authorizedSession] {
 				continue
 			}
-			if !slices.Contains(sessionIDs, mailbox.SessionID) {
-				sessionIDs = append(sessionIDs, mailbox.SessionID)
-			}
+			seenSessions[authorizedSession] = true
+			sessions = append(sessions, authorizedSession)
 		case "instance":
 			if !allowResidentWakes || mailbox.InstanceID == "" || mailbox.Status == "released" {
 				continue
@@ -2841,8 +2848,62 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 	}
 
 	slices.Sort(residentInstanceIDs)
-	slices.Sort(sessionIDs)
-	return residentInstanceIDs, sessionIDs
+	slices.SortFunc(sessions, func(left, right *orchestratorClientSession) int {
+		return cmp.Compare(left.sessionID, right.sessionID)
+	})
+	return residentInstanceIDs, sessions
+}
+
+func (service *Service) pushLobbyDoorbells(
+	threadTitle string,
+	message protocol.RoomMessage,
+	targetSessions []*orchestratorClientSession,
+) {
+	summary := fmt.Sprintf(
+		"Lobby #%d (%s/%s) from %s: %s",
+		message.Sequence,
+		protocol.EffectiveRoomChannel(message.Channel),
+		message.Kind,
+		formatRoomAuthorLabel(message.Author),
+		protocol.TruncateUTF8Head(message.Body, 160),
+	)
+
+	now := service.now()
+	var streamHead int64
+	authorizedSessions := make([]*orchestratorClientSession, 0, len(targetSessions))
+	_ = service.store.Read(func(state *store.State) error {
+		streamHead = state.EventStreams[protocol.LobbyThreadID].Head
+		for _, session := range targetSessions {
+			if !service.isCurrentOrchestratorSession(session) {
+				continue
+			}
+			if !sessionCanReadLobbyChannelInState(state, session, message.Channel, now) {
+				continue
+			}
+			authorizedSessions = append(authorizedSessions, session)
+		}
+		return nil
+	})
+
+	occurredAt := service.nowUTC()
+	for _, session := range authorizedSessions {
+		if !service.isCurrentOrchestratorSession(session) {
+			continue
+		}
+		notification := &protocol.DoorbellNotification{
+			ThreadID:        protocol.LobbyThreadID,
+			ThreadTitle:     threadTitle,
+			ThroughSequence: streamHead,
+			Summary:         summary,
+			Urgent:          true,
+			OccurredAt:      occurredAt,
+		}
+		_ = session.send(context.Background(), protocol.OrchestratorServerMessage{
+			Type:     "doorbell",
+			Doorbell: notification,
+			At:       occurredAt,
+		})
+	}
 }
 
 func resolveMentionedOrchestratorSessionsInState(
@@ -2920,13 +2981,8 @@ func (service *Service) pushRoomMentionDoorbells(
 	targetSessionIDs []string,
 	notifyAttached bool,
 ) {
-	summaryPrefix := "Room"
-	if protocol.IsLobbyThreadID(threadID) {
-		summaryPrefix = "Lobby"
-	}
 	summary := fmt.Sprintf(
-		"%s #%d (%s/%s) from %s: %s",
-		summaryPrefix,
+		"Room #%d (%s/%s) from %s: %s",
 		message.Sequence,
 		protocol.EffectiveRoomChannel(message.Channel),
 		message.Kind,
