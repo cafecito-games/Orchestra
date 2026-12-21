@@ -105,7 +105,7 @@ func TestLobbyCursor_IndependentSessionsAndChannelFiltering(t *testing.T) {
 	alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
 	betaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-beta", SessionID: "sess-beta"}
 
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg1, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "msg-1",
 		Channel:        "main",
@@ -113,7 +113,7 @@ func TestLobbyCursor_IndependentSessionsAndChannelFiltering(t *testing.T) {
 		Body:           "Main announcement #1",
 	})
 	require.NoError(t, err)
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg2, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "msg-2",
 		Channel:        "orchestra",
@@ -121,7 +121,7 @@ func TestLobbyCursor_IndependentSessionsAndChannelFiltering(t *testing.T) {
 		Body:           "Orchestra update #2",
 	})
 	require.NoError(t, err)
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg3, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "msg-3",
 		Channel:        "frontend",
@@ -130,30 +130,30 @@ func TestLobbyCursor_IndependentSessionsAndChannelFiltering(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Alpha argument-less read gets main (#1) and orchestra (#2), skips frontend (#3), advances alpha cursor to 3.
+	// Alpha argument-less read omits hub presence join entries, returns main and orchestra, skips frontend, and advances cursor to msg3.
 	alphaFirst, err := service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	require.Len(t, alphaFirst.Messages, 2)
-	assert.Equal(t, int64(1), alphaFirst.Messages[0].Sequence)
-	assert.Equal(t, int64(2), alphaFirst.Messages[1].Sequence)
-	assert.Equal(t, int64(3), alphaFirst.ThroughSequence)
-	assert.Equal(t, int64(3), alphaFirst.LastReadSequence)
+	assert.Equal(t, msg1.Message.Sequence, alphaFirst.Messages[0].Sequence)
+	assert.Equal(t, msg2.Message.Sequence, alphaFirst.Messages[1].Sequence)
+	assert.Equal(t, msg3.Message.Sequence, alphaFirst.ThroughSequence)
+	assert.Equal(t, msg3.Message.Sequence, alphaFirst.LastReadSequence)
 
 	// Alpha second argument-less read returns nothing new.
 	alphaSecond, err := service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	assert.Empty(t, alphaSecond.Messages)
-	assert.Equal(t, int64(3), alphaSecond.LastReadSequence)
-	assert.Equal(t, int64(3), alphaSecond.ThroughSequence)
+	assert.Equal(t, msg3.Message.Sequence, alphaSecond.LastReadSequence)
+	assert.Equal(t, msg3.Message.Sequence, alphaSecond.ThroughSequence)
 
-	// Beta cursor is completely independent (still 0 before reading).
+	// Beta cursor is completely independent (still 0 before reading), and presence join entries are excluded from unread count.
 	betaIdentityBefore, err := service.GetMailIdentity(betaCaller)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), betaIdentityBefore.LobbyReadSequence)
 	require.NotNil(t, betaIdentityBefore.LobbyUnreadCount)
 	assert.Equal(t, 2, *betaIdentityBefore.LobbyUnreadCount)
 
-	// Beta channel:"*" read returns all 3 entries across every channel without advancing beta's cursor.
+	// Beta channel:"*" read returns all 3 non-presence entries across every channel without advancing beta's cursor.
 	betaWildcard, err := service.ReadRoom(betaCaller, ReadRoomInput{
 		ThreadID: protocol.LobbyThreadID,
 		Channel:  protocol.AllRoomChannels,
@@ -162,16 +162,16 @@ func TestLobbyCursor_IndependentSessionsAndChannelFiltering(t *testing.T) {
 	require.Len(t, betaWildcard.Messages, 3)
 	assert.Equal(t, int64(0), betaWildcard.LastReadSequence)
 
-	// Beta default read gets main (#1) and frontend (#3) and advances beta's cursor to 3.
+	// Beta default read gets main and frontend and advances beta's cursor to msg3.
 	betaDefault, err := service.ReadRoom(betaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	require.Len(t, betaDefault.Messages, 2)
-	assert.Equal(t, int64(1), betaDefault.Messages[0].Sequence)
-	assert.Equal(t, int64(3), betaDefault.Messages[1].Sequence)
-	assert.Equal(t, int64(3), betaDefault.LastReadSequence)
+	assert.Equal(t, msg1.Message.Sequence, betaDefault.Messages[0].Sequence)
+	assert.Equal(t, msg3.Message.Sequence, betaDefault.Messages[1].Sequence)
+	assert.Equal(t, msg3.Message.Sequence, betaDefault.LastReadSequence)
 
-	// Post #4 on orchestra: alpha sees #4; beta sees nothing new on default read, yet beta's cursor advances to 4.
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	// Post msg4 on orchestra: alpha sees msg4; beta's cursor remains at msg3 until beta reads again.
+	msg4, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "msg-4",
 		Channel:        "orchestra",
@@ -183,12 +183,12 @@ func TestLobbyCursor_IndependentSessionsAndChannelFiltering(t *testing.T) {
 	alphaThird, err := service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	require.Len(t, alphaThird.Messages, 1)
-	assert.Equal(t, int64(4), alphaThird.Messages[0].Sequence)
-	assert.Equal(t, int64(4), alphaThird.LastReadSequence)
+	assert.Equal(t, msg4.Message.Sequence, alphaThird.Messages[0].Sequence)
+	assert.Equal(t, msg4.Message.Sequence, alphaThird.LastReadSequence)
 
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		assert.Equal(t, int64(4), state.Mailboxes[alphaMailbox.ID].LobbyReadSequence)
-		assert.Equal(t, int64(3), state.Mailboxes[betaMailbox.ID].LobbyReadSequence)
+		assert.Equal(t, msg4.Message.Sequence, state.Mailboxes[alphaMailbox.ID].LobbyReadSequence)
+		assert.Equal(t, msg3.Message.Sequence, state.Mailboxes[betaMailbox.ID].LobbyReadSequence)
 		assert.Nil(t, state.Mailboxes[alphaMailbox.ID].LobbyUnreadCount)
 		assert.Nil(t, state.Mailboxes[alphaMailbox.ID].LobbyUnreadMentionCount)
 		return nil
@@ -294,18 +294,20 @@ func TestLobbyCursor_UnreadCountsMentionsAliasesAndListMailboxes(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// #7: inject a hub presence entry mentioning @reviewer-1 -> excluded (+0, +0).
+	// Inject a hub presence entry mentioning @reviewer-1 -> excluded (+0, +0).
+	var finalLobbyHead int64
 	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		head := state.RoomHeads[protocol.LobbyThreadID]
 		head.HeadSequence++
+		finalLobbyHead = head.HeadSequence
 		state.RoomHeads[protocol.LobbyThreadID] = head
 		state.RoomMessages[protocol.LobbyThreadID] = append(state.RoomMessages[protocol.LobbyThreadID], protocol.RoomMessage{
 			Sequence:  head.HeadSequence,
 			ID:        protocol.NewRoomMessageIdentifier(),
 			ThreadID:  protocol.LobbyThreadID,
 			CreatedAt: service.nowUTC(),
-			Author:    protocol.RoomAuthor{Kind: "system"},
-			Kind:      "presence",
+			Author:    protocol.RoomAuthor{Kind: protocol.RoomAuthorKindSystem},
+			Kind:      protocol.RoomMessageKindPresence,
 			Channel:   "main",
 			Body:      "joined @reviewer-1",
 			Mentions:  []string{"@reviewer-1"},
@@ -378,10 +380,14 @@ func TestLobbyCursor_UnreadCountsMentionsAliasesAndListMailboxes(t *testing.T) {
 		assert.Nil(t, item.LobbyUnreadMentionCount)
 	}
 
-	// Alice reads the lobby (default read) -> unread and unread-mention counts drop to explicit 0 in JSON.
+	// Alice reads the lobby (default read) -> presence entries are omitted, cursor advances to finalLobbyHead,
+	// and unread/unread-mention counts drop to explicit 0 in JSON.
 	readResult, err := service.ReadRoom(aliceCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
-	assert.Equal(t, int64(7), readResult.LastReadSequence)
+	assert.Equal(t, finalLobbyHead, readResult.LastReadSequence)
+	for _, entry := range readResult.Messages {
+		assert.NotEqual(t, protocol.RoomMessageKindPresence, entry.Kind)
+	}
 
 	rawIdentityAfter, err := service.ExecuteOrchestratorTool(t.Context(), aliceCaller, "get_mail_identity", json.RawMessage(`{}`))
 	require.NoError(t, err)
@@ -389,7 +395,9 @@ func TestLobbyCursor_UnreadCountsMentionsAliasesAndListMailboxes(t *testing.T) {
 		Mailbox map[string]json.RawMessage `json:"mailbox"`
 	}
 	require.NoError(t, json.Unmarshal(rawIdentityAfter, &identityPayload))
-	assert.Equal(t, "7", string(identityPayload.Mailbox["lobbyReadSequence"]))
+	var decodedReadSequence int64
+	require.NoError(t, json.Unmarshal(identityPayload.Mailbox["lobbyReadSequence"], &decodedReadSequence))
+	assert.Equal(t, finalLobbyHead, decodedReadSequence)
 	assert.Contains(t, identityPayload.Mailbox, "lobbyUnreadCount")
 	assert.Equal(t, "0", string(identityPayload.Mailbox["lobbyUnreadCount"]))
 	assert.Contains(t, identityPayload.Mailbox, "lobbyUnreadMentionCount")
@@ -409,7 +417,7 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "cli"}
 	alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
 
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg1, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "f-1",
 		Channel:        "main",
@@ -418,7 +426,7 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 		Body:           "Main finding #1",
 	})
 	require.NoError(t, err)
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg2, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "f-2",
 		Channel:        "orchestra",
@@ -427,7 +435,7 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 		Body:           "Orchestra question #2",
 	})
 	require.NoError(t, err)
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg3, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "f-3",
 		Channel:        "other",
@@ -435,7 +443,7 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 		Body:           "Other channel #3",
 	})
 	require.NoError(t, err)
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	msg4, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "f-4",
 		Channel:        "main",
@@ -452,8 +460,9 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 		{name: "explicit subscribed channel", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, Channel: "orchestra"}},
 		{name: "wildcard channel", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, Channel: "*"}},
 		{name: "kinds filter", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, Kinds: []string{"question"}}},
+		{name: "explicit presence kinds filter", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, Kinds: []string{protocol.RoomMessageKindPresence}}},
 		{name: "labels filter", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, Labels: []string{"area=db"}}},
-		{name: "out-of-order higher afterSequence", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, AfterSequence: 2}},
+		{name: "out-of-order higher afterSequence", input: ReadRoomInput{ThreadID: protocol.LobbyThreadID, AfterSequence: msg2.Message.Sequence}},
 	}
 
 	for _, testCase := range filteredCases {
@@ -468,36 +477,38 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 		})
 	}
 
-	// Paginated default read with limit: 2 returns #1 and #2, skips unsubscribed #3 before stopping at #4,
-	// so throughSequence and cursor advance to 3; the next default read finishes through 4.
+	// Paginated default read with limit: 2 returns msg1 and msg2, skips presence and unsubscribed msg3 before stopping at msg4,
+	// so throughSequence and cursor advance to msg3; the next default read finishes through msg4.
 	pageOne, err := service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID, Limit: 2})
 	require.NoError(t, err)
 	require.Len(t, pageOne.Messages, 2)
+	assert.Equal(t, msg1.Message.Sequence, pageOne.Messages[0].Sequence)
+	assert.Equal(t, msg2.Message.Sequence, pageOne.Messages[1].Sequence)
 	assert.True(t, pageOne.HasMore)
-	assert.Equal(t, int64(3), pageOne.ThroughSequence)
-	assert.Equal(t, int64(3), pageOne.LastReadSequence)
+	assert.Equal(t, msg3.Message.Sequence, pageOne.ThroughSequence)
+	assert.Equal(t, msg3.Message.Sequence, pageOne.LastReadSequence)
 
 	pageTwo, err := service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	require.Len(t, pageTwo.Messages, 1)
-	assert.Equal(t, int64(4), pageTwo.Messages[0].Sequence)
+	assert.Equal(t, msg4.Message.Sequence, pageTwo.Messages[0].Sequence)
 	assert.False(t, pageTwo.HasMore)
-	assert.Equal(t, int64(4), pageTwo.ThroughSequence)
-	assert.Equal(t, int64(4), pageTwo.LastReadSequence)
+	assert.Equal(t, msg4.Message.Sequence, pageTwo.ThroughSequence)
+	assert.Equal(t, msg4.Message.Sequence, pageTwo.LastReadSequence)
 
 	// Replaying with lower afterSequence (and small limit) never lowers cursor.
 	replayLower, err := service.ReadRoom(alphaCaller, ReadRoomInput{
 		ThreadID:      protocol.LobbyThreadID,
-		AfterSequence: 1,
+		AfterSequence: msg1.Message.Sequence,
 		Limit:         1,
 	})
 	require.NoError(t, err)
 	require.Len(t, replayLower.Messages, 1)
-	assert.Equal(t, int64(2), replayLower.Messages[0].Sequence)
-	assert.Equal(t, int64(3), replayLower.ThroughSequence)
-	assert.Equal(t, int64(4), replayLower.LastReadSequence)
+	assert.Equal(t, msg2.Message.Sequence, replayLower.Messages[0].Sequence)
+	assert.Equal(t, msg3.Message.Sequence, replayLower.ThroughSequence)
+	assert.Equal(t, msg4.Message.Sequence, replayLower.LastReadSequence)
 
-	// Explicit JSON afterSequence: 0 replays from start while keeping cursor at 4.
+	// Explicit JSON afterSequence: 0 replays from start (skipping presence) while keeping cursor at msg4.
 	rawReplayZero, err := service.ExecuteOrchestratorTool(
 		t.Context(),
 		alphaCaller,
@@ -508,8 +519,8 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 	var replayZero ReadRoomResult
 	require.NoError(t, json.Unmarshal(rawReplayZero, &replayZero))
 	require.Len(t, replayZero.Messages, 1)
-	assert.Equal(t, int64(1), replayZero.Messages[0].Sequence)
-	assert.Equal(t, int64(4), replayZero.LastReadSequence)
+	assert.Equal(t, msg1.Message.Sequence, replayZero.Messages[0].Sequence)
+	assert.Equal(t, msg4.Message.Sequence, replayZero.LastReadSequence)
 
 	// Failed reads leave cursor and mailboxes unchanged.
 	failedCases := []struct {
@@ -549,7 +560,7 @@ func TestLobbyCursor_FilteredReadsAndMonotonicity(t *testing.T) {
 			_, callErr := service.ReadRoom(testCase.caller, testCase.input)
 			assertOperationErrorCode(t, callErr, testCase.expectedCode)
 			require.NoError(t, openedStore.Read(func(state *store.State) error {
-				assert.Equal(t, int64(4), state.Mailboxes[alphaMailbox.ID].LobbyReadSequence)
+				assert.Equal(t, msg4.Message.Sequence, state.Mailboxes[alphaMailbox.ID].LobbyReadSequence)
 				return nil
 			}))
 		})
@@ -594,12 +605,14 @@ func TestLobbyCursor_OperatorReadLeavesStateIdentical(t *testing.T) {
 	var httpRoom ReadRoomResult
 	require.NoError(t, json.NewDecoder(httpResponse.Body).Decode(&httpRoom))
 	require.NoError(t, httpResponse.Body.Close())
-	require.Len(t, httpRoom.Messages, 1)
+	require.Len(t, httpRoom.Messages, 2)
+	assert.Equal(t, protocol.RoomMessageKindPresence, httpRoom.Messages[0].Kind)
+	assert.Equal(t, "finding", httpRoom.Messages[1].Kind)
 	assert.Equal(t, int64(0), httpRoom.LastReadSequence)
 
 	cliRoom, err := service.ReadRoom(operatorCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
-	require.Len(t, cliRoom.Messages, 1)
+	require.Len(t, cliRoom.Messages, 2)
 	assert.Equal(t, int64(0), cliRoom.LastReadSequence)
 
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
@@ -632,26 +645,28 @@ func TestLobbyCursor_DisconnectReconnectAndHubRestartPersistence(t *testing.T) {
 	require.NoError(t, err)
 
 	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "cli"}
+	var secondPostedSequence int64
 	for index := 1; index <= 2; index++ {
-		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		posted, postErr := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 			ThreadID:       protocol.LobbyThreadID,
 			IdempotencyKey: "persist-" + string(rune('0'+index)),
 			Channel:        "main",
 			Kind:           "finding",
 			Body:           "Persisted lobby entry",
 		})
-		require.NoError(t, err)
+		require.NoError(t, postErr)
+		secondPostedSequence = posted.Message.Sequence
 	}
 
 	alphaSessionOne := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-1"}
 	firstRead, err := service.ReadRoom(alphaSessionOne, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	require.Len(t, firstRead.Messages, 2)
-	assert.Equal(t, int64(2), firstRead.LastReadSequence)
+	assert.Equal(t, secondPostedSequence, firstRead.LastReadSequence)
 
-	// Disconnect and post #3 while offline.
+	// Disconnect and post third entry while offline.
 	service.DisconnectClientMailbox("sess-1")
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+	thirdPosted, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
 		ThreadID:       protocol.LobbyThreadID,
 		IdempotencyKey: "persist-3",
 		Channel:        "main",
@@ -660,7 +675,7 @@ func TestLobbyCursor_DisconnectReconnectAndHubRestartPersistence(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Reconnect with a new session ID reclaiming the same mailbox -> cursor stays at 2.
+	// Reconnect with a new session ID reclaiming the same mailbox -> cursor stays at secondPostedSequence.
 	reconnected, err := service.RegisterClientMailbox("client-alpha", "sess-2", &protocol.ClientMailRegistration{
 		RequestedName: "alpha",
 		Host:          "fabrica",
@@ -669,12 +684,12 @@ func TestLobbyCursor_DisconnectReconnectAndHubRestartPersistence(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, registered.ID, reconnected.ID)
-	assert.Equal(t, int64(2), reconnected.LobbyReadSequence)
+	assert.Equal(t, secondPostedSequence, reconnected.LobbyReadSequence)
 
 	alphaSessionTwo := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-2"}
 	identityAfterReconnect, err := service.GetMailIdentity(alphaSessionTwo)
 	require.NoError(t, err)
-	assert.Equal(t, int64(2), identityAfterReconnect.LobbyReadSequence)
+	assert.Equal(t, secondPostedSequence, identityAfterReconnect.LobbyReadSequence)
 	require.NotNil(t, identityAfterReconnect.LobbyUnreadCount)
 	require.NotNil(t, identityAfterReconnect.LobbyUnreadMentionCount)
 	assert.Equal(t, 1, *identityAfterReconnect.LobbyUnreadCount)
@@ -705,14 +720,14 @@ func TestLobbyCursor_DisconnectReconnectAndHubRestartPersistence(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, registered.ID, reconnectedAfterRestart.ID)
-	assert.Equal(t, int64(2), reconnectedAfterRestart.LobbyReadSequence)
+	assert.Equal(t, secondPostedSequence, reconnectedAfterRestart.LobbyReadSequence)
 
 	alphaSessionThree := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-3"}
 	afterRestartRead, err := restartedService.ReadRoom(alphaSessionThree, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
 	require.Len(t, afterRestartRead.Messages, 1)
-	assert.Equal(t, int64(3), afterRestartRead.Messages[0].Sequence)
-	assert.Equal(t, int64(3), afterRestartRead.LastReadSequence)
+	assert.Equal(t, thirdPosted.Message.Sequence, afterRestartRead.Messages[0].Sequence)
+	assert.Equal(t, thirdPosted.Message.Sequence, afterRestartRead.LastReadSequence)
 }
 
 func TestLobbyCursor_DoesNotTouchTaskInstanceOrAttachmentCursors(t *testing.T) {

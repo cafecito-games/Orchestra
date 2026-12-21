@@ -1953,7 +1953,7 @@ func countLobbyUnreadForMailbox(
 		if entry.Sequence <= mailbox.LobbyReadSequence {
 			continue
 		}
-		if strings.EqualFold(entry.Kind, "presence") {
+		if strings.EqualFold(entry.Kind, protocol.RoomMessageKindPresence) {
 			continue
 		}
 		if !protocol.InstanceSubscribesToRoomChannel(mailbox.Channels, entry.Channel) {

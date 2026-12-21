@@ -844,8 +844,10 @@ func TestLobbyPresence_ReadRoomFilteringAndOperatorWaitRoom(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			readResult, readErr := service.ReadRoom(testCase.caller, ReadRoomInput{
-				ThreadID: protocol.LobbyThreadID,
-				Kinds:    testCase.kinds,
+				ThreadID:               protocol.LobbyThreadID,
+				AfterSequence:          0,
+				AfterSequenceSpecified: true,
+				Kinds:                  testCase.kinds,
 			})
 			require.NoError(t, readErr)
 			actualKinds := make([]string, 0, len(readResult.Messages))

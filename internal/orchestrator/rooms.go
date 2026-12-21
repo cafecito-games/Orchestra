@@ -399,6 +399,15 @@ func (service *Service) readLobbyRoomForMember(
 		if !exists {
 			return notFound(fmt.Sprintf("thread %s does not exist", protocol.LobbyThreadID))
 		}
+		nowText := service.nowUTC()
+		mailbox, mailboxErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText)
+		if mailboxErr != nil {
+			return mailboxErr
+		}
+		if !protocol.IsLobbyMemberMailbox(mailbox) {
+			return forbiddenError("only lobby member mailboxes have a lobby read cursor")
+		}
+
 		head, hasHead := state.RoomHeads[protocol.LobbyThreadID]
 		if !hasHead {
 			head = protocol.ThreadRoomHead{
@@ -408,15 +417,6 @@ func (service *Service) readLobbyRoomForMember(
 				CreatedAt:     thread.CreatedAt,
 				UpdatedAt:     thread.UpdatedAt,
 			}
-		}
-
-		nowText := service.nowUTC()
-		mailbox, mailboxErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText)
-		if mailboxErr != nil {
-			return mailboxErr
-		}
-		if !protocol.IsLobbyMemberMailbox(mailbox) {
-			return forbiddenError("only lobby member mailboxes have a lobby read cursor")
 		}
 
 		effectiveAfterSequence := input.AfterSequence
@@ -429,6 +429,7 @@ func (service *Service) readLobbyRoomForMember(
 		throughSequence := min(effectiveAfterSequence, head.HeadSequence)
 		hasMore := false
 		skippedSubscribedByScope := false
+		includePresence := slices.Contains(input.Kinds, protocol.RoomMessageKindPresence)
 
 		for _, entry := range allMessages {
 			if entry.Sequence <= effectiveAfterSequence {
@@ -440,6 +441,10 @@ func (service *Service) readLobbyRoomForMember(
 			}
 			if !protocol.ScopeAllowsRoomChannel(caller.Scope, entry.Channel) {
 				skippedSubscribedByScope = true
+				throughSequence = entry.Sequence
+				continue
+			}
+			if entry.Kind == protocol.RoomMessageKindPresence && !includePresence {
 				throughSequence = entry.Sequence
 				continue
 			}
@@ -759,7 +764,6 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		}
 
 		nowText := service.nowUTC()
-		nextSequence := head.HeadSequence + 1
 
 		authorMailboxID := ""
 		if protocol.IsLobbyThreadID(threadID) {
@@ -779,7 +783,12 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 					}
 				}
 			}
+			if refreshedHead, hasRefreshedHead := state.RoomHeads[threadID]; hasRefreshedHead {
+				head = refreshedHead
+			}
 		}
+
+		nextSequence := head.HeadSequence + 1
 
 		var replyCopy *int64
 		if input.ReplyToSequence != nil {
