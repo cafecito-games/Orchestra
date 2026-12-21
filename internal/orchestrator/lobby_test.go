@@ -591,6 +591,20 @@ func TestLobbyRejectedOperationsLeaveStateUnchanged(t *testing.T) {
 			},
 		},
 		{
+			name: "spawn_instance rejected via service",
+			invoke: func() error {
+				_, callErr := service.SpawnInstance(orchestratorCaller, SpawnInstanceInput{
+					ThreadID:       protocol.LobbyThreadID,
+					IdempotencyKey: "spawn-lobby-1",
+					InitialTask: &protocol.InstanceInitialTask{
+						Title:        "Disallowed lobby task",
+						Instructions: "Never create tasks in lobby",
+					},
+				})
+				return callErr
+			},
+		},
+		{
 			name: "submit_tasks rejected via MCP tool",
 			invoke: func() error {
 				_, callErr := service.ExecuteOrchestratorTool(t.Context(), orchestratorCaller, "submit_tasks", json.RawMessage(`{
@@ -626,6 +640,17 @@ func TestLobbyRejectedOperationsLeaveStateUnchanged(t *testing.T) {
 			name: "claim_task rejected via MCP tool",
 			invoke: func() error {
 				_, callErr := service.ExecuteOrchestratorTool(t.Context(), orchestratorCaller, "claim_task", json.RawMessage(`{"threadId":"lobby"}`))
+				return callErr
+			},
+		},
+		{
+			name: "spawn_instance rejected via MCP tool",
+			invoke: func() error {
+				_, callErr := service.ExecuteOrchestratorTool(t.Context(), orchestratorCaller, "spawn_instance", json.RawMessage(`{
+					"threadId": "lobby",
+					"idempotencyKey": "mcp-spawn-lobby",
+					"initialTask": {"title": "Disallowed", "instructions": "No"}
+				}`))
 				return callErr
 			},
 		},
@@ -670,6 +695,9 @@ func TestLobbyRejectedOperationsLeaveStateUnchanged(t *testing.T) {
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
 		assert.Equal(t, lobbyBefore, state.Threads[protocol.LobbyThreadID])
 		assert.Empty(t, state.Tasks)
+		assert.Empty(t, state.Instances)
+		assert.Empty(t, state.Allocations)
+		assert.Empty(t, state.InstanceReceipts)
 		assert.Empty(t, state.Attachments)
 		assert.Empty(t, state.RoomNudgeReceipts)
 		assert.Empty(t, state.TaskSubmissions)

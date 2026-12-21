@@ -87,6 +87,9 @@ func (service *Service) SpawnInstance(
 	if !protocol.IsIdentifier(threadID) {
 		return protocol.InstanceLifecycleResult{}, invalidRequest("threadId is required")
 	}
+	if protocol.IsLobbyThreadID(threadID) {
+		return protocol.InstanceLifecycleResult{}, invalidRequest("cannot spawn instances in the lobby thread")
+	}
 	if caller.Kind == "run" {
 		if !caller.CanDelegate {
 			return protocol.InstanceLifecycleResult{}, forbiddenError("this worker instance is not authorized to spawn instances")
