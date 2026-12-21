@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -596,4 +598,98 @@ func TestCLILobbyEmptyStateTextFollowAndConnectionFileDiscovery(t *testing.T) {
 	assert.Contains(t, output, "Cut release branch now")
 	assert.NotContains(t, output, "Unrelated main channel update")
 	assert.NotContains(t, output, "Posted via connection.json")
+}
+
+func TestCLILobbyFollowPreservesAfterBoundaryAcrossWaitTimeout(t *testing.T) {
+	var mutex sync.Mutex
+	var waitAfterQueries []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/api/threads/lobby/room":
+			_ = json.NewEncoder(writer).Encode(orchestrator.ReadRoomResult{
+				ThreadID:        protocol.LobbyThreadID,
+				Messages:        []protocol.RoomMessage{},
+				HeadSequence:    90,
+				ThroughSequence: 90,
+			})
+		case "/api/threads/lobby/room/wait":
+			mutex.Lock()
+			waitAfterQueries = append(waitAfterQueries, request.URL.Query().Get("after"))
+			callIndex := len(waitAfterQueries)
+			mutex.Unlock()
+
+			if callIndex == 1 {
+				// Simulate a wait timeout while head (90) is still below the requested --after (100).
+				_ = json.NewEncoder(writer).Encode(orchestrator.WaitRoomResult{
+					ThreadID:        protocol.LobbyThreadID,
+					Messages:        []protocol.RoomMessage{},
+					HeadSequence:    90,
+					ThroughSequence: 90,
+					TimedOut:        true,
+				})
+				return
+			}
+			_ = json.NewEncoder(writer).Encode(orchestrator.WaitRoomResult{
+				ThreadID: protocol.LobbyThreadID,
+				Messages: []protocol.RoomMessage{
+					{
+						Sequence: 101,
+						ID:       "msg_101",
+						ThreadID: protocol.LobbyThreadID,
+						Channel:  "main",
+						Kind:     "guidance",
+						Author:   protocol.RoomAuthor{Kind: "operator"},
+						Body:     "Past the boundary",
+					},
+				},
+				HeadSequence:    101,
+				ThroughSequence: 101,
+			})
+		default:
+			writer.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	followCtx, cancelFollow := context.WithCancel(t.Context())
+	defer cancelFollow()
+
+	var stdout, stderr synchronizedBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- cli.Run(
+			followCtx,
+			[]string{"lobby", "--follow", "--after", "100", "--json"},
+			nil,
+			&stdout,
+			&stderr,
+			func(name string) (string, bool) {
+				if name == "ORCHESTRA_ENDPOINT" {
+					return server.URL, true
+				}
+				return "", false
+			},
+		)
+	}()
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(stdout.String(), "Past the boundary")
+	}, 5*time.Second, 15*time.Millisecond, "stdout=%s stderr=%s", stdout.String(), stderr.String())
+
+	cancelFollow()
+	select {
+	case exitCode := <-done:
+		assert.Equal(t, 0, exitCode, stderr.String())
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "timed out waiting for lobby follow to stop")
+	}
+
+	mutex.Lock()
+	recordedQueries := append([]string(nil), waitAfterQueries...)
+	mutex.Unlock()
+	require.GreaterOrEqual(t, len(recordedQueries), 2)
+	assert.Equal(t, "100", recordedQueries[0])
+	assert.Equal(t, "100", recordedQueries[1])
 }

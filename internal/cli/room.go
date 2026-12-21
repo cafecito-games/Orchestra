@@ -455,8 +455,10 @@ func runRoomWait(
 			return 1
 		}
 		lastResult = result
+		if !hasAfter || result.ThroughSequence > currentAfter {
+			currentAfter = result.ThroughSequence
+		}
 		hasAfter = true
-		currentAfter = result.ThroughSequence
 		if result.EventCursor != "" {
 			currentCursor = result.EventCursor
 		}
@@ -735,8 +737,10 @@ func streamRoomActivity(
 			}
 			return err
 		}
+		if !hasAfter || result.ThroughSequence > currentAfter {
+			currentAfter = result.ThroughSequence
+		}
 		hasAfter = true
-		currentAfter = result.ThroughSequence
 		if result.EventCursor != "" {
 			currentCursor = result.EventCursor
 		}
