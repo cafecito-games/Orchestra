@@ -224,3 +224,14 @@ export function ReplyIcon(props: IconProps) {
     </Icon>
   );
 }
+
+export function LobbyIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="5.7" cy="5.5" r="2" />
+      <circle cx="11" cy="6.2" r="1.6" />
+      <path d="M2.2 12.8a3.5 3.5 0 0 1 7 0" />
+      <path d="M9.6 12.8a2.7 2.7 0 0 1 4.2-2.2" />
+    </Icon>
+  );
+}

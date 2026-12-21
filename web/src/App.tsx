@@ -7,6 +7,7 @@ import { DEFAULT_POLL_MS } from "./hooks";
 import type { ApprovalRequest, Health } from "./types";
 import {
   GridIcon,
+  LobbyIcon,
   MailIcon,
   RefreshIcon,
   ServerIcon,
@@ -15,6 +16,8 @@ import {
   SparkIcon,
   ThreadIcon,
 } from "./components/Icons";
+import { LoadingCard } from "./components/ui";
+import { Lobby } from "./views/Lobby";
 import { Login } from "./views/Login";
 import { Overview } from "./views/Overview";
 import { Nodes } from "./views/Nodes";
@@ -30,6 +33,7 @@ interface NavItem {
 }
 
 const NAV: NavItem[] = [
+  { name: "lobby", label: "Lobby", icon: <LobbyIcon /> },
   { name: "overview", label: "Overview", icon: <GridIcon /> },
   { name: "nodes", label: "Nodes", icon: <ServerIcon /> },
   { name: "threads", label: "Threads", icon: <ThreadIcon /> },
@@ -38,6 +42,7 @@ const NAV: NavItem[] = [
 ];
 
 const TITLES: Record<string, [string, string]> = {
+  lobby: ["Lobby", "Shared agent room, live feed, and member roster"],
   overview: ["Overview", "Fleet health and activity at a glance"],
   nodes: ["Nodes", "Worker machines, harnesses, and capabilities"],
   threads: ["Threads", "Coordination threads and their task graphs"],
@@ -57,7 +62,8 @@ function activeFor(routeName: string, item: string): boolean {
 export default function App() {
   const [token] = useTokenState();
   const route = useRoute();
-  const health = useFetch<Health>(() => api<Health>("/healthz"), []).data;
+  const healthState = useFetch<Health>(() => api<Health>("/healthz"), []);
+  const health = healthState.data;
 
   const [live, setLive] = useState(true);
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -78,31 +84,44 @@ export default function App() {
 
   return (
     <LiveContext.Provider value={liveControls}>
-      <Shell route={route} health={health} />
+      <Shell route={route} health={health} healthLoading={!health && !healthState.error} />
     </LiveContext.Provider>
   );
 }
 
-function Shell({ route, health }: { route: ReturnType<typeof useRoute>; health: Health | null }) {
+function Shell({
+  route,
+  health,
+  healthLoading,
+}: {
+  route: ReturnType<typeof useRoute>;
+  health: Health | null;
+  healthLoading: boolean;
+}) {
   const live = useLive();
   const isRelay = health?.mode === "relay";
   const pending = usePolledFetch<{ approvals: ApprovalRequest[] }>(
-    () => isRelay
+    () => isRelay || healthLoading
       ? Promise.resolve({ approvals: [] })
       : api<{ approvals: ApprovalRequest[] }>("/api/approvals?status=pending"),
-    [isRelay, live.refreshNonce],
+    [isRelay, healthLoading, live.refreshNonce],
     live.pollMs,
   ).data;
   const pendingCount = pending?.approvals.length ?? 0;
 
-  const relayAllowed = route.name === "mail" || route.name === "mailbox" || route.name === "threads" || route.name === "thread";
-  const effectiveRoute = isRelay && !relayAllowed ? { name: "mail" } : route;
+  const relayAllowed =
+    route.name === "lobby" ||
+    route.name === "mail" ||
+    route.name === "mailbox" ||
+    route.name === "threads" ||
+    route.name === "thread";
+  const effectiveRoute = isRelay && !relayAllowed ? { name: "lobby" } : route;
   const [title, subtitle] = isRelay && effectiveRoute.name === "mail"
     ? ["Mail", "Live traffic between connected agents"]
     : (TITLES[effectiveRoute.name] ?? TITLES.overview!);
   const connected = health?.authMode === "token";
   const navigation = isRelay
-    ? NAV.filter((item) => item.name === "threads" || item.name === "mail")
+    ? NAV.filter((item) => item.name === "lobby" || item.name === "threads" || item.name === "mail")
     : NAV;
 
   return (
@@ -172,7 +191,7 @@ function Shell({ route, health }: { route: ReturnType<typeof useRoute>; health: 
           </div>
         </div>
         <div className="content">
-          <View route={effectiveRoute} />
+          {healthLoading && !relayAllowed ? <LoadingCard /> : <View route={effectiveRoute} />}
         </div>
       </div>
     </div>
@@ -181,6 +200,8 @@ function Shell({ route, health }: { route: ReturnType<typeof useRoute>; health: 
 
 function View({ route }: { route: ReturnType<typeof useRoute> }) {
   switch (route.name) {
+    case "lobby":
+      return <Lobby />;
     case "nodes":
       return <Nodes />;
     case "threads":

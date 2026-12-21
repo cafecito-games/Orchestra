@@ -231,6 +231,20 @@ a {
   box-shadow: 0 0 0 3px var(--err-dim);
 }
 
+.dot.warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px var(--warn-dim);
+}
+
+.dot.info {
+  background: var(--info);
+  box-shadow: 0 0 0 3px var(--info-dim);
+}
+
+.dot.faint {
+  background: var(--text-4);
+}
+
 .dot.muted {
   background: var(--text-4);
 }
@@ -1237,11 +1251,84 @@ a {
 .room-channels-bar {
   display: flex;
   align-items: center;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 10px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
+  flex-wrap: wrap;
+}
+
+.room-channel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   overflow-x: auto;
+  min-width: 0;
+  flex: 1;
+}
+
+.room-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.room-filter-select {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.room-filter-select:hover,
+.room-filter-select:focus {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.room-presence-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-3);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.room-presence-toggle input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.room-presence-toggle:hover {
+  color: var(--text-2);
+}
+
+.room-live-notice {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--warn);
+  background: var(--warn-dim);
+  border-bottom: 1px solid rgba(232, 179, 75, 0.25);
+}
+
+.room-empty-filter-sub {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
 }
 
 .room-channel-tab {
@@ -1309,6 +1396,47 @@ a {
 
 .room-entry.superseded .room-entry-body {
   color: var(--text-3);
+}
+
+.room-entry.room-presence-entry {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--text-3);
+  background: rgba(255, 255, 255, 0.01);
+}
+
+.room-presence-entry .dot {
+  width: 6px;
+  height: 6px;
+}
+
+.room-presence-seq {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-4);
+  flex: none;
+  transition: color 120ms ease;
+}
+
+.room-presence-seq:hover {
+  color: var(--accent-strong);
+}
+
+.room-presence-text {
+  min-width: 0;
+  flex: 1;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-presence-time {
+  flex: none;
+  margin-left: auto;
 }
 
 .room-entry-head {
@@ -1385,6 +1513,11 @@ a {
 .room-kind.guidance {
   color: #c29dff;
   background: rgba(194, 157, 255, 0.14);
+}
+
+.room-kind.presence {
+  color: var(--text-3);
+  background: var(--surface-2);
 }
 
 .room-pill {
@@ -1622,6 +1755,72 @@ a {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+}
+
+.room-custom-channel {
+  display: inline-flex;
+  align-items: center;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 6px 0 9px;
+  gap: 4px;
+  flex: none;
+}
+
+.room-custom-channel:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+
+.room-custom-channel-prefix {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.room-custom-channel-input {
+  width: 118px;
+  background: none;
+  border: none;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 6px 2px;
+  outline: none;
+}
+
+.room-custom-channel-input::placeholder {
+  color: var(--text-4);
+}
+
+.room-custom-channel-clear {
+  background: none;
+  border: none;
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 3px;
+  cursor: pointer;
+}
+
+.room-custom-channel-clear:hover {
+  color: var(--text);
+}
+
+.room-composer-error {
+  font-size: 12px;
+  color: var(--err);
+  background: var(--err-dim);
+  border: 1px solid rgba(240, 106, 106, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 8px 11px;
+}
+
+.room-composer-hint {
+  font-size: 11.5px;
+  color: var(--text-4);
 }
 
 .room-select-wrap {
@@ -2176,6 +2375,114 @@ a {
   margin-left: auto;
   padding: 2px 8px;
   font-size: 11.5px;
+}
+
+/* ---------- Lobby ---------- */
+.lobby-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 20px;
+  align-items: start;
+}
+
+.lobby-feed-pane {
+  min-width: 0;
+}
+
+.lobby-feed-pane .room-feed {
+  max-height: clamp(360px, calc(100vh - 380px), 680px);
+}
+
+.lobby-roster-pane {
+  min-width: 0;
+}
+
+.lobby-roster-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.lobby-roster-list {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 200px);
+  overflow-y: auto;
+}
+
+.lobby-member {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lobby-member:last-child {
+  border-bottom: none;
+}
+
+.lobby-member.offline {
+  opacity: 0.62;
+}
+
+.lobby-member-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lobby-member-address {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.lobby-member-address:hover {
+  color: var(--accent-strong);
+}
+
+.lobby-member-summary {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.lobby-member-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.lobby-member-seen {
+  margin-left: auto;
+}
+
+.lobby-member-channels {
+  gap: 5px;
+}
+
+@media (max-width: 1080px) {
+  .lobby-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .lobby-roster-list {
+    max-height: 360px;
+  }
 }
 
 @media (max-width: 720px) {
