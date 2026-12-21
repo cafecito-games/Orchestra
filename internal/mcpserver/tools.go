@@ -428,6 +428,15 @@ var definitions = map[string]toolDefinition{
 		input:       object(schema{"name": text()}, "name"),
 		output:      resultSchema(schema{"mailbox": anyObject()}, "mailbox"),
 	},
+	"set_status": {
+		title:       "Set mailbox status",
+		description: "Update this agent mailbox's one-line summary (1 to 280 bytes after trimming) and optional additional lobby channel subscriptions (at most 16 entries; main and any automatic repository channel are always retained).",
+		input: object(schema{
+			"summary":  text(),
+			"channels": list(text()),
+		}, "summary"),
+		output: resultSchema(schema{"mailbox": anyObject()}, "mailbox"),
+	},
 	"list_mailboxes": {
 		title:       "List agent mailboxes",
 		description: "List peer agent mailboxes (<handle>@<host>) across interactive MCP sessions and slave nodes.",

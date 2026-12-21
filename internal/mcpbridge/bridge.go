@@ -31,11 +31,13 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/slave"
+	"github.com/cafecito-games/Orchestra/internal/workspace"
 )
 
 const (
-	maximumLineBytes = 4 * 1024 * 1024
-	rpcCallTimeout   = 30 * time.Second
+	maximumLineBytes     = 4 * 1024 * 1024
+	rpcCallTimeout       = 30 * time.Second
+	gitInspectionTimeout = 5 * time.Second
 )
 
 type Configuration struct {
@@ -262,12 +264,13 @@ func NewBridge(configuration Configuration) *Bridge {
 	} else {
 		host = protocol.NormalizeHostnameSlug(host)
 	}
-	workspace := strings.TrimSpace(configuration.Workspace)
-	if workspace == "" {
+	workspaceDirectory := strings.TrimSpace(configuration.Workspace)
+	if workspaceDirectory == "" {
 		if currentDirectory, err := os.Getwd(); err == nil {
-			workspace = currentDirectory
+			workspaceDirectory = currentDirectory
 		}
 	}
+	repository, branch := detectGitRepositoryAndBranch(context.Background(), workspaceDirectory)
 	processID := configuration.ProcessID
 	if processID <= 0 {
 		processID = os.Getppid()
@@ -281,7 +284,9 @@ func NewBridge(configuration Configuration) *Bridge {
 		mailRegistration: protocol.ClientMailRegistration{
 			RequestedName: strings.TrimSpace(configuration.MailName),
 			Host:          host,
-			Workspace:     workspace,
+			Workspace:     workspaceDirectory,
+			Repository:    repository,
+			Branch:        branch,
 			PushCapable:   true,
 			ProcessID:     processID,
 		},
@@ -597,10 +602,17 @@ func (bridge *Bridge) invokeTool(
 			if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.Handle != "" {
 				bridge.mailMutex.Lock()
 				bridge.mailRegistration.RequestedName = updated.Mailbox.Handle
-				mailboxCopy := updated.Mailbox
+				mailboxCopy := cloneAgentMailbox(updated.Mailbox)
 				bridge.mailbox = &mailboxCopy
 				bridge.mailMutex.Unlock()
 			}
+		}
+	case "set_status":
+		var updated struct {
+			Mailbox protocol.AgentMailbox `json:"mailbox"`
+		}
+		if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.ID != "" {
+			bridge.storeMailbox(updated.Mailbox)
 		}
 	}
 
@@ -856,6 +868,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		_ = connection.Close(websocket.StatusNormalClosure, "closing")
 	}()
 
+	bridge.refreshGitRegistration(operationContext)
 	initialRegistration, wasIdentified := bridge.snapshotMailRegistration()
 	registrationBytes, _ := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:            "register",
@@ -949,15 +962,79 @@ func (bridge *Bridge) Mailbox() *protocol.AgentMailbox {
 	if bridge.mailbox == nil {
 		return nil
 	}
-	copyValue := *bridge.mailbox
+	copyValue := cloneAgentMailbox(*bridge.mailbox)
 	return &copyValue
 }
 
 func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	bridge.mailMutex.Lock()
-	copyValue := mailbox
+	copyValue := cloneAgentMailbox(mailbox)
 	bridge.mailbox = &copyValue
 	bridge.mailMutex.Unlock()
+}
+
+func cloneAgentMailbox(mailbox protocol.AgentMailbox) protocol.AgentMailbox {
+	mailbox.Aliases = slices.Clone(mailbox.Aliases)
+	mailbox.Channels = slices.Clone(mailbox.Channels)
+	return mailbox
+}
+
+func (bridge *Bridge) refreshGitRegistration(operationContext context.Context) {
+	bridge.mailMutex.RLock()
+	workspaceDirectory := bridge.mailRegistration.Workspace
+	bridge.mailMutex.RUnlock()
+	if strings.TrimSpace(workspaceDirectory) == "" {
+		return
+	}
+	repository, branch := detectGitRepositoryAndBranch(operationContext, workspaceDirectory)
+	bridge.mailMutex.Lock()
+	bridge.mailRegistration.Repository = repository
+	bridge.mailRegistration.Branch = branch
+	bridge.mailMutex.Unlock()
+}
+
+func detectGitRepositoryAndBranch(operationContext context.Context, directory string) (string, string) {
+	trimmedDirectory := strings.TrimSpace(directory)
+	if trimmedDirectory == "" {
+		return "", ""
+	}
+	git, err := workspace.FindGit()
+	if err != nil {
+		return "", ""
+	}
+	toplevelBytes, err := git.RunWithTimeout(operationContext, gitInspectionTimeout, trimmedDirectory, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", ""
+	}
+	toplevel := strings.TrimSpace(string(toplevelBytes))
+	if toplevel == "" {
+		return "", ""
+	}
+
+	repositoryRoot := toplevel
+	if commonDirBytes, commonErr := git.RunWithTimeout(operationContext, gitInspectionTimeout, trimmedDirectory, "rev-parse", "--git-common-dir"); commonErr == nil {
+		commonDir := strings.TrimSpace(string(commonDirBytes))
+		if commonDir != "" {
+			if !filepath.IsAbs(commonDir) {
+				commonDir = filepath.Join(trimmedDirectory, commonDir)
+			}
+			commonDir = filepath.Clean(commonDir)
+			if filepath.Base(commonDir) == ".git" {
+				repositoryRoot = filepath.Dir(commonDir)
+			}
+		}
+	}
+
+	repository := filepath.Base(filepath.Clean(repositoryRoot))
+	if repository == "" || repository == "." || repository == string(filepath.Separator) {
+		repository = ""
+	}
+
+	branch := ""
+	if branchBytes, branchErr := git.RunWithTimeout(operationContext, gitInspectionTimeout, trimmedDirectory, "symbolic-ref", "--quiet", "--short", "HEAD"); branchErr == nil {
+		branch = strings.TrimSpace(string(branchBytes))
+	}
+	return repository, branch
 }
 
 func (bridge *Bridge) snapshotMailRegistration() (protocol.ClientMailRegistration, bool) {

@@ -1,6 +1,7 @@
 package protocol_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -85,4 +86,114 @@ func TestMailAddressNormalizationAndParsing(t *testing.T) {
 	require.Error(t, err)
 	_, _, _, err = protocol.NormalizeRenameTarget("bad name!", "fabrica")
 	require.Error(t, err)
+}
+
+func TestIsLobbyMemberMailbox(t *testing.T) {
+	testCases := []struct {
+		name     string
+		kind     string
+		expected bool
+	}{
+		{name: "mcp session is a lobby member", kind: "mcp-session", expected: true},
+		{name: "instance is a lobby member", kind: "instance", expected: true},
+		{name: "operator is not a lobby member", kind: "operator", expected: false},
+		{name: "empty kind is not a lobby member", kind: "", expected: false},
+		{name: "unknown kind is not a lobby member", kind: "task-run", expected: false},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, protocol.IsLobbyMemberMailbox(protocol.AgentMailbox{Kind: testCase.kind}))
+		})
+	}
+}
+
+func TestSetStatusToolCatalogMembership(t *testing.T) {
+	assert.True(t, protocol.IsOrchestratorToolName("set_status"))
+	assert.True(t, protocol.IsRelayToolName("set_status"))
+	assert.True(t, protocol.IsHubToolName("set_status"))
+	assert.False(t, protocol.IsDelegationHubToolName("set_status"))
+}
+
+func TestMailboxAndRegistrationJSONRoundTripAndBackwardCompatibility(t *testing.T) {
+	populatedMailbox := protocol.AgentMailbox{
+		ID:         "mbox-1",
+		Address:    "claude1234@fabrica",
+		Handle:     "claude1234",
+		Host:       "fabrica",
+		Kind:       "mcp-session",
+		Status:     "online",
+		Summary:    "Implementing issue #55",
+		Repository: "Orchestra",
+		Branch:     "issue-55",
+		Channels:   []string{"main", "orchestra", "qa"},
+		CreatedAt:  "2026-12-21T15:00:00Z",
+		UpdatedAt:  "2026-12-21T15:00:00Z",
+		LastSeenAt: "2026-12-21T15:00:00Z",
+	}
+	encodedMailbox, err := json.Marshal(populatedMailbox)
+	require.NoError(t, err)
+
+	var decodedMailbox protocol.AgentMailbox
+	require.NoError(t, json.Unmarshal(encodedMailbox, &decodedMailbox))
+	assert.Equal(t, populatedMailbox, decodedMailbox)
+
+	minimalMailbox := protocol.AgentMailbox{
+		ID:         "mbox-2",
+		Address:    "operator@fabrica",
+		Handle:     "operator",
+		Host:       "fabrica",
+		Kind:       "operator",
+		Status:     "online",
+		CreatedAt:  "2026-12-21T15:00:00Z",
+		UpdatedAt:  "2026-12-21T15:00:00Z",
+		LastSeenAt: "2026-12-21T15:00:00Z",
+	}
+	encodedMinimal, err := json.Marshal(minimalMailbox)
+	require.NoError(t, err)
+	var minimalMap map[string]any
+	require.NoError(t, json.Unmarshal(encodedMinimal, &minimalMap))
+	assert.NotContains(t, minimalMap, "summary")
+	assert.NotContains(t, minimalMap, "repository")
+	assert.NotContains(t, minimalMap, "branch")
+	assert.NotContains(t, minimalMap, "channels")
+
+	legacyMailboxJSON := `{"id":"mbox-old","address":"legacy@local","handle":"legacy","host":"local","kind":"mcp-session","status":"online","unreadCount":0,"createdAt":"2026-12-21T15:00:00Z","updatedAt":"2026-12-21T15:00:00Z","lastSeenAt":"2026-12-21T15:00:00Z"}`
+	var fromLegacyMailbox protocol.AgentMailbox
+	require.NoError(t, json.Unmarshal([]byte(legacyMailboxJSON), &fromLegacyMailbox))
+	assert.Equal(t, "legacy@local", fromLegacyMailbox.Address)
+	assert.Empty(t, fromLegacyMailbox.Summary)
+	assert.Empty(t, fromLegacyMailbox.Repository)
+	assert.Empty(t, fromLegacyMailbox.Branch)
+	assert.Empty(t, fromLegacyMailbox.Channels)
+
+	populatedRegistration := protocol.ClientMailRegistration{
+		RequestedName: "claude1234",
+		Host:          "fabrica",
+		Harness:       "claude-code",
+		Workspace:     "/workspaces/Orchestra",
+		Repository:    "Orchestra",
+		Branch:        "issue-55",
+		PushCapable:   true,
+		ProcessID:     1234,
+	}
+	encodedRegistration, err := json.Marshal(populatedRegistration)
+	require.NoError(t, err)
+	var decodedRegistration protocol.ClientMailRegistration
+	require.NoError(t, json.Unmarshal(encodedRegistration, &decodedRegistration))
+	assert.Equal(t, populatedRegistration, decodedRegistration)
+
+	legacyRegistrationJSON := `{"requestedName":"legacy","host":"local","harness":"codex","workspace":"/tmp/work","pushCapable":true,"processId":42}`
+	var fromLegacyRegistration protocol.ClientMailRegistration
+	require.NoError(t, json.Unmarshal([]byte(legacyRegistrationJSON), &fromLegacyRegistration))
+	assert.Equal(t, "legacy", fromLegacyRegistration.RequestedName)
+	assert.Empty(t, fromLegacyRegistration.Repository)
+	assert.Empty(t, fromLegacyRegistration.Branch)
+
+	encodedLegacyRegistration, err := json.Marshal(fromLegacyRegistration)
+	require.NoError(t, err)
+	var legacyRegistrationMap map[string]any
+	require.NoError(t, json.Unmarshal(encodedLegacyRegistration, &legacyRegistrationMap))
+	assert.NotContains(t, legacyRegistrationMap, "repository")
+	assert.NotContains(t, legacyRegistrationMap, "branch")
 }

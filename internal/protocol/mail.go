@@ -8,12 +8,14 @@ import (
 )
 
 const (
-	MailHandleMaximumBytes  = 64
-	MailHostMaximumBytes    = 64
-	MailAddressMaximumBytes = MailHandleMaximumBytes + 1 + MailHostMaximumBytes
-	MailSubjectMaximumBytes = 512
-	DefaultMailReadLimit    = 50
-	MaximumMailReadLimit    = 200
+	MailHandleMaximumBytes       = 64
+	MailHostMaximumBytes         = 64
+	MailAddressMaximumBytes      = MailHandleMaximumBytes + 1 + MailHostMaximumBytes
+	MailSubjectMaximumBytes      = 512
+	MailboxSummaryMaximumBytes   = 280
+	MaximumMailboxStatusChannels = 16
+	DefaultMailReadLimit         = 50
+	MaximumMailReadLimit         = 200
 )
 
 var (
@@ -34,6 +36,10 @@ type AgentMailbox struct {
 	Status       string   `json:"status"`
 	Harness      string   `json:"harness,omitempty"`
 	Workspace    string   `json:"workspace,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+	Repository   string   `json:"repository,omitempty"`
+	Branch       string   `json:"branch,omitempty"`
+	Channels     []string `json:"channels,omitempty"`
 	PushCapable  bool     `json:"pushCapable,omitempty"`
 	ClientID     string   `json:"clientId,omitempty"`
 	SessionID    string   `json:"sessionId,omitempty"`
@@ -87,8 +93,16 @@ type ClientMailRegistration struct {
 	Host          string `json:"host,omitempty"`
 	Harness       string `json:"harness,omitempty"`
 	Workspace     string `json:"workspace,omitempty"`
+	Repository    string `json:"repository,omitempty"`
+	Branch        string `json:"branch,omitempty"`
 	PushCapable   bool   `json:"pushCapable,omitempty"`
 	ProcessID     int    `json:"processId,omitempty"`
+}
+
+// IsLobbyMemberMailbox reports whether mailbox participates as a lobby member.
+// Interactive MCP sessions and resident instances are lobby members; operator mailboxes are not.
+func IsLobbyMemberMailbox(mailbox AgentMailbox) bool {
+	return mailbox.Kind == "mcp-session" || mailbox.Kind == "instance"
 }
 
 type MailNotification struct {

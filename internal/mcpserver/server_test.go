@@ -390,3 +390,93 @@ func TestMCPServerApprovalPolicySchemasForDelegationTools(t *testing.T) {
 	assert.Equal(t, "spawn_instance", capturedMethod)
 	assert.Equal(t, "auto-read-only", capturedArguments["approvalPolicy"])
 }
+
+func TestMCPServerExposesSetStatusToolForWorkers(t *testing.T) {
+	operationContext := t.Context()
+	workspaceDirectory := t.TempDir()
+
+	var capturedMethod string
+	var capturedArguments map[string]any
+	server := New(
+		func(_ context.Context, _ string, method string, arguments json.RawMessage) (json.RawMessage, error) {
+			capturedMethod = method
+			capturedArguments = map[string]any{}
+			if len(arguments) > 0 {
+				require.NoError(t, json.Unmarshal(arguments, &capturedArguments))
+			}
+			return json.Marshal(map[string]any{
+				"mailbox": map[string]any{
+					"id":         "mbox-1",
+					"address":    "builder@node-1",
+					"handle":     "builder",
+					"host":       "node-1",
+					"kind":       "instance",
+					"status":     "busy",
+					"summary":    capturedArguments["summary"],
+					"channels":   []string{"main", "backend"},
+					"createdAt":  "2026-12-21T15:00:00Z",
+					"updatedAt":  "2026-12-21T15:00:00Z",
+					"lastSeenAt": "2026-12-21T15:00:00Z",
+				},
+			})
+		},
+		nil,
+	)
+	require.NoError(t, server.Start(operationContext))
+
+	configuration, err := server.Grant("run-resident", workspaceDirectory, false)
+	require.NoError(t, err)
+	defer server.Revoke(configuration.Token)
+
+	callMCP := func(method string, parameters any) (int, map[string]any) {
+		t.Helper()
+		body, marshalErr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  method,
+			"params":  parameters,
+		})
+		require.NoError(t, marshalErr)
+		request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodPost, configuration.URL, bytes.NewReader(body))
+		require.NoError(t, requestErr)
+		request.Header.Set("Authorization", "Bearer "+configuration.Token)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		response, doErr := http.DefaultClient.Do(request)
+		require.NoError(t, doErr)
+		defer response.Body.Close()
+		var decoded map[string]any
+		require.NoError(t, json.NewDecoder(response.Body).Decode(&decoded))
+		return response.StatusCode, decoded
+	}
+
+	statusCode, listResult := callMCP("tools/list", map[string]any{})
+	require.Equal(t, http.StatusOK, statusCode)
+	listedTools := listResult["result"].(map[string]any)["tools"].([]any)
+	var setStatusSchema map[string]any
+	for _, rawTool := range listedTools {
+		toolMap := rawTool.(map[string]any)
+		if toolMap["name"] == "set_status" {
+			setStatusSchema = toolMap["inputSchema"].(map[string]any)
+		}
+	}
+	require.NotNil(t, setStatusSchema)
+	properties := setStatusSchema["properties"].(map[string]any)
+	assert.Contains(t, properties, "summary")
+	assert.Contains(t, properties, "channels")
+	assert.Equal(t, []any{"summary"}, setStatusSchema["required"])
+
+	statusCode, callResult := callMCP("tools/call", map[string]any{
+		"name": "set_status",
+		"arguments": map[string]any{
+			"summary":  "Investigating lobby subscriptions",
+			"channels": []string{"backend"},
+		},
+	})
+	require.Equal(t, http.StatusOK, statusCode)
+	resultMap := callResult["result"].(map[string]any)
+	assert.NotEqual(t, true, resultMap["isError"])
+	assert.Equal(t, "set_status", capturedMethod)
+	assert.Equal(t, "Investigating lobby subscriptions", capturedArguments["summary"])
+}

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cafecito-games/Orchestra/internal/activitylog"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
@@ -21,6 +22,11 @@ type GetMailIdentityInput struct{}
 type SetMailIdentityInput struct {
 	Address string `json:"address,omitempty"`
 	Name    string `json:"name"`
+}
+
+type SetStatusInput struct {
+	Summary  string    `json:"summary"`
+	Channels *[]string `json:"channels,omitempty"`
 }
 
 type ListMailboxesInput struct {
@@ -144,10 +150,51 @@ func (service *Service) RegisterClientMailbox(
 	var mailbox protocol.AgentMailbox
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		nowText := service.nowUTC()
-		mailbox = service.upsertClientMailboxInState(state, clientID, sessionID, registration, nowText)
+		var droppedFields []string
+		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+		if len(droppedFields) > 0 {
+			fieldsCopy := slices.Clone(droppedFields)
+			mutation.OnCommit(func() {
+				for _, field := range fieldsCopy {
+					service.logMalformedRegistrationFieldOnce(clientID, sessionID, field)
+				}
+			})
+		}
 		return nil
 	})
 	return mailbox, err
+}
+
+func (service *Service) logMalformedRegistrationFieldOnce(clientID string, sessionID string, field string) {
+	if service == nil || service.logger == nil {
+		return
+	}
+	subject := strings.TrimSpace(clientID)
+	if subject == "" {
+		subject = strings.TrimSpace(sessionID)
+	}
+	key := subject + "\x00" + field
+	service.malformedRegistrationMutex.Lock()
+	if service.malformedRegistrationSeen == nil {
+		service.malformedRegistrationSeen = map[string]struct{}{}
+	}
+	if _, seen := service.malformedRegistrationSeen[key]; seen {
+		service.malformedRegistrationMutex.Unlock()
+		return
+	}
+	if len(service.malformedRegistrationSeen) >= 1024 {
+		clear(service.malformedRegistrationSeen)
+	}
+	service.malformedRegistrationSeen[key] = struct{}{}
+	service.malformedRegistrationMutex.Unlock()
+
+	service.logger.Warn(
+		"mail",
+		"dropped malformed registration field",
+		activitylog.String("client", clientID),
+		activitylog.String("session", sessionID),
+		activitylog.String("field", field),
+	)
 }
 
 func (service *Service) DisconnectClientMailbox(sessionID string) {
@@ -290,6 +337,106 @@ func (service *Service) SetMailIdentity(
 	return updated, err
 }
 
+func (service *Service) SetStatus(
+	caller CallerIdentity,
+	input SetStatusInput,
+) (protocol.AgentMailbox, error) {
+	if err := requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
+		return protocol.AgentMailbox{}, err
+	}
+	if caller.Kind != "orchestrator-client" && caller.Kind != "run" {
+		return protocol.AgentMailbox{}, forbiddenError("only orchestrator clients and resident instances can call set_status")
+	}
+	if caller.Kind == "run" {
+		isResident, residentErr := service.isResidentInstanceCaller(caller)
+		if residentErr != nil {
+			return protocol.AgentMailbox{}, residentErr
+		}
+		if !isResident {
+			return protocol.AgentMailbox{}, forbiddenError("plain task runs cannot call set_status; only orchestrator clients and resident instances have lobby mailboxes")
+		}
+	}
+
+	summary := strings.TrimSpace(input.Summary)
+	if summary == "" {
+		return protocol.AgentMailbox{}, invalidRequest("summary is required")
+	}
+	if strings.ContainsAny(summary, "\r\n") {
+		return protocol.AgentMailbox{}, invalidRequest("summary must be a single line")
+	}
+	if !protocol.IsBoundedString(summary, protocol.MailboxSummaryMaximumBytes) {
+		return protocol.AgentMailbox{}, invalidRequest(fmt.Sprintf("summary must be valid UTF-8 and at most %d bytes", protocol.MailboxSummaryMaximumBytes))
+	}
+	if protocol.LooksSecretLike(summary) {
+		return protocol.AgentMailbox{}, invalidRequest("summary must not contain secrets or credentials")
+	}
+
+	var requestedChannels []string
+	replaceChannels := input.Channels != nil
+	if replaceChannels {
+		rawChannels := *input.Channels
+		if len(rawChannels) > protocol.MaximumMailboxStatusChannels {
+			return protocol.AgentMailbox{}, invalidRequest(fmt.Sprintf("channels must contain at most %d entries", protocol.MaximumMailboxStatusChannels))
+		}
+		normalizedChannels, channelErr := protocol.NormalizeRoomChannels(rawChannels)
+		if channelErr != nil {
+			return protocol.AgentMailbox{}, invalidRequest(channelErr.Error())
+		}
+		requestedChannels = normalizedChannels
+	}
+
+	redactedSummary := strings.TrimSpace(service.redactor.Redact(summary))
+	redactedSummary = protocol.TruncateUTF8Head(redactedSummary, protocol.MailboxSummaryMaximumBytes)
+	if redactedSummary == "" {
+		return protocol.AgentMailbox{}, invalidRequest("summary is required")
+	}
+
+	var updated protocol.AgentMailbox
+	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		effectiveCaller := caller
+		if effectiveCaller.Kind == "run" {
+			if !isResidentInstanceCallerInState(state, effectiveCaller) {
+				return forbiddenError("plain task runs cannot call set_status; only orchestrator clients and resident instances have lobby mailboxes")
+			}
+			effectiveCaller.InstanceID = resolveCallerInstanceID(state, effectiveCaller)
+		}
+
+		nowText := service.nowUTC()
+		target, resolveErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if !protocol.IsLobbyMemberMailbox(target) {
+			return forbiddenError("only lobby member mailboxes can call set_status")
+		}
+
+		var instanceRoomChannels []string
+		if target.Kind == "instance" && target.InstanceID != "" {
+			if instance, exists := state.Instances[target.InstanceID]; exists {
+				instanceRoomChannels = instance.RoomChannels
+			}
+		}
+
+		target.Summary = redactedSummary
+		if replaceChannels {
+			if len(requestedChannels) > 0 {
+				state.MailboxAgentChannels[target.ID] = slices.Clone(requestedChannels)
+			} else {
+				delete(state.MailboxAgentChannels, target.ID)
+			}
+		}
+		target.Channels = buildLobbyChannels(target.Repository, instanceRoomChannels, state.MailboxAgentChannels[target.ID])
+		target.UpdatedAt = nowText
+		target.LastSeenAt = nowText
+		state.Mailboxes[target.ID] = target
+		updated = target
+		updated.Aliases = slices.Clone(target.Aliases)
+		updated.Channels = slices.Clone(target.Channels)
+		return nil
+	})
+	return updated, err
+}
+
 func (service *Service) ListMailboxes(input ListMailboxesInput) (ListMailboxesResult, error) {
 	hostFilter := strings.ToLower(strings.TrimSpace(input.Host))
 	workspaceFilter := strings.TrimSpace(input.Workspace)
@@ -310,6 +457,8 @@ func (service *Service) ListMailboxes(input ListMailboxesInput) (ListMailboxesRe
 				continue
 			}
 			mailboxCopy := mailbox
+			mailboxCopy.Aliases = slices.Clone(mailbox.Aliases)
+			mailboxCopy.Channels = slices.Clone(mailbox.Channels)
 			mailboxCopy.UnreadCount = countUnreadMailForMailbox(state, mailbox.ID)
 			mailboxes = append(mailboxes, mailboxCopy)
 		}
@@ -790,12 +939,26 @@ func (service *Service) upsertClientMailboxInState(
 	registration *protocol.ClientMailRegistration,
 	nowText string,
 ) protocol.AgentMailbox {
+	mailbox, _ := service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+	return mailbox
+}
+
+func (service *Service) upsertClientMailboxWithWarningsInState(
+	state *store.State,
+	clientID string,
+	sessionID string,
+	registration *protocol.ClientMailRegistration,
+	nowText string,
+) (protocol.AgentMailbox, []string) {
 	host := service.defaultMasterHost()
 	harnessSlug := ""
 	requestedName := ""
 	workspace := ""
+	repository := ""
+	branch := ""
 	pushCapable := false
 	processID := 0
+	var droppedFields []string
 
 	explicitHarnessSlug := ""
 	if registration != nil {
@@ -808,6 +971,16 @@ func (service *Service) upsertClientMailboxInState(
 		}
 		requestedName = strings.TrimSpace(registration.RequestedName)
 		workspace = strings.TrimSpace(registration.Workspace)
+		if sanitizedRepository, ok := sanitizeRegistrationField(registration.Repository, service.redactor); ok {
+			repository = sanitizedRepository
+		} else {
+			droppedFields = append(droppedFields, "repository")
+		}
+		if sanitizedBranch, ok := sanitizeRegistrationField(registration.Branch, service.redactor); ok {
+			branch = sanitizedBranch
+		} else {
+			droppedFields = append(droppedFields, "branch")
+		}
 		pushCapable = registration.PushCapable
 		processID = registration.ProcessID
 	}
@@ -876,6 +1049,15 @@ func (service *Service) upsertClientMailboxInState(
 		if workspace != "" {
 			mailbox.Workspace = workspace
 		}
+		if registration != nil {
+			mailbox.Repository = repository
+			mailbox.Branch = branch
+			if protocol.IsLobbyMemberMailbox(mailbox) {
+				mailbox.Channels = buildLobbyChannels(repository, state.MailboxAgentChannels[mailbox.ID])
+			}
+		} else if protocol.IsLobbyMemberMailbox(mailbox) {
+			mailbox.Channels = buildLobbyChannels(mailbox.Repository, state.MailboxAgentChannels[mailbox.ID])
+		}
 		if pushCapable {
 			mailbox.PushCapable = true
 		}
@@ -922,7 +1104,7 @@ func (service *Service) upsertClientMailboxInState(
 		mailbox.UpdatedAt = nowText
 		mailbox.LastSeenAt = nowText
 		state.Mailboxes[mailbox.ID] = mailbox
-		return mailbox
+		return mailbox, droppedFields
 	}
 
 	mailboxID := protocol.NewIdentifier("mbox")
@@ -953,6 +1135,8 @@ func (service *Service) upsertClientMailboxInState(
 		Status:       "online",
 		Harness:      harnessSlug,
 		Workspace:    workspace,
+		Repository:   repository,
+		Branch:       branch,
 		PushCapable:  pushCapable,
 		ClientID:     clientID,
 		SessionID:    sessionID,
@@ -961,8 +1145,11 @@ func (service *Service) upsertClientMailboxInState(
 		UpdatedAt:    nowText,
 		LastSeenAt:   nowText,
 	}
+	if protocol.IsLobbyMemberMailbox(mailbox) {
+		mailbox.Channels = buildLobbyChannels(repository)
+	}
 	state.Mailboxes[mailbox.ID] = mailbox
-	return mailbox
+	return mailbox, droppedFields
 }
 
 func (service *Service) ensureInstanceMailboxInState(
@@ -971,6 +1158,17 @@ func (service *Service) ensureInstanceMailboxInState(
 	allocation protocol.InstanceAllocation,
 	nowText string,
 ) protocol.AgentMailbox {
+	leaseRepository := ""
+	leaseBranch := ""
+	if lease, hasLease := latestWorkspaceLeaseForInstanceMailboxInState(state, instance, allocation); hasLease {
+		if sanitizedRepository, ok := sanitizeRegistrationField(repositoryNameFromWorkspaceLease(lease), service.redactor); ok {
+			leaseRepository = sanitizedRepository
+		}
+		if sanitizedBranch, ok := sanitizeRegistrationField(lease.Branch, service.redactor); ok {
+			leaseBranch = sanitizedBranch
+		}
+	}
+
 	for mailboxID, existing := range state.Mailboxes {
 		if existing.Kind == "instance" && existing.InstanceID == instance.ID {
 			existing.Status = mailboxStatusForInstance(instance.Status)
@@ -982,6 +1180,11 @@ func (service *Service) ensureInstanceMailboxInState(
 			}
 			if allocation.HarnessID != "" {
 				existing.Harness = protocol.NormalizeHarnessMailSlug(allocation.HarnessID)
+			}
+			existing.Repository = leaseRepository
+			existing.Branch = leaseBranch
+			if protocol.IsLobbyMemberMailbox(existing) {
+				existing.Channels = buildLobbyChannels(leaseRepository, instance.RoomChannels, state.MailboxAgentChannels[existing.ID])
 			}
 			existing.PushCapable = true
 			existing.UnreadCount = countUnreadMailForMailbox(state, existing.ID)
@@ -1029,6 +1232,8 @@ func (service *Service) ensureInstanceMailboxInState(
 		Status:       mailboxStatusForInstance(instance.Status),
 		Harness:      harnessSlug,
 		Workspace:    allocation.Workspace,
+		Repository:   leaseRepository,
+		Branch:       leaseBranch,
 		PushCapable:  true,
 		InstanceID:   instance.ID,
 		NodeID:       allocation.NodeID,
@@ -1038,8 +1243,134 @@ func (service *Service) ensureInstanceMailboxInState(
 		UpdatedAt:    nowText,
 		LastSeenAt:   nowText,
 	}
+	if protocol.IsLobbyMemberMailbox(mailbox) {
+		mailbox.Channels = buildLobbyChannels(leaseRepository, instance.RoomChannels)
+	}
 	state.Mailboxes[mailbox.ID] = mailbox
 	return mailbox
+}
+
+func sanitizeRegistrationField(raw string, redactor *protocol.Redactor) (string, bool) {
+	if raw == "" {
+		return "", true
+	}
+	if !utf8.ValidString(raw) || len(raw) > protocol.IdentifierMaximumBytes || strings.ContainsAny(raw, "\x00\r\n") {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	if redactor.ContainsSecret(trimmed) {
+		return "", false
+	}
+	return trimmed, true
+}
+
+func repositoryChannel(repository string) (string, bool) {
+	trimmed := strings.TrimSpace(repository)
+	if trimmed == "" {
+		return "", false
+	}
+	normalized, err := protocol.NormalizeRoomChannel(trimmed)
+	if err != nil {
+		return "", false
+	}
+	return normalized, true
+}
+
+func buildLobbyChannels(repository string, extraSets ...[]string) []string {
+	var extras []string
+	addChannel := func(raw string) {
+		normalized, err := protocol.NormalizeRoomChannel(raw)
+		if err != nil || normalized == protocol.DefaultRoomChannel {
+			return
+		}
+		if !slices.Contains(extras, normalized) {
+			extras = append(extras, normalized)
+		}
+	}
+	if repoChannel, ok := repositoryChannel(repository); ok && repoChannel != protocol.DefaultRoomChannel {
+		addChannel(repoChannel)
+	}
+	for _, set := range extraSets {
+		for _, raw := range set {
+			addChannel(raw)
+		}
+	}
+	slices.Sort(extras)
+	channels := make([]string, 0, 1+len(extras))
+	channels = append(channels, protocol.DefaultRoomChannel)
+	channels = append(channels, extras...)
+	return channels
+}
+
+func latestWorkspaceLeaseForInstanceMailboxInState(
+	state *store.State,
+	instance protocol.AgentInstance,
+	allocation protocol.InstanceAllocation,
+) (protocol.WorkspaceLease, bool) {
+	if instance.ID == "" {
+		return protocol.WorkspaceLease{}, false
+	}
+	var best protocol.WorkspaceLease
+	found := false
+	for _, lease := range state.WorkspaceLeases {
+		if protocol.IsTerminalWorkspaceLeaseStatus(lease.Status) {
+			continue
+		}
+		if instance.ThreadID != "" && lease.ThreadID != "" && lease.ThreadID != instance.ThreadID {
+			continue
+		}
+		if allocation.NodeID != "" && lease.NodeID != "" && lease.NodeID != allocation.NodeID {
+			continue
+		}
+		if !workspaceLeaseBelongsToInstanceInState(state, lease, instance.ID) {
+			continue
+		}
+		updatedComparison := compareTimestamps(lease.UpdatedAt, best.UpdatedAt)
+		createdComparison := compareTimestamps(lease.CreatedAt, best.CreatedAt)
+		if !found ||
+			updatedComparison > 0 ||
+			(updatedComparison == 0 && createdComparison > 0) ||
+			(updatedComparison == 0 && createdComparison == 0 && lease.ID > best.ID) {
+			best = lease
+			found = true
+		}
+	}
+	return best, found
+}
+
+func repositoryNameFromWorkspaceLease(lease protocol.WorkspaceLease) string {
+	if candidate := repositoryBaseName(lease.Repository); candidate != "" {
+		return candidate
+	}
+	if candidate := repositoryBaseName(lease.SourcePath); candidate != "" {
+		return candidate
+	}
+	return ""
+}
+
+func repositoryBaseName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	normalized = strings.TrimRight(normalized, "/")
+	if normalized == "" {
+		return ""
+	}
+	base := normalized
+	if lastSeparator := strings.LastIndexAny(normalized, "/:"); lastSeparator >= 0 {
+		base = normalized[lastSeparator+1:]
+	}
+	base = strings.TrimSuffix(base, ".git")
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." {
+		return ""
+	}
+	return base
 }
 
 func (service *Service) syncInstanceMailboxInState(
