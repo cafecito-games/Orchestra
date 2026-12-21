@@ -259,6 +259,9 @@ func NewService(options ServiceOptions) (*Service, error) {
 		mailSubscribers:   map[int64]chan protocol.MailMessage{},
 		cursorSigningKey:  cursorSigningKey,
 	}
+	if err := service.ensureLobbyThread(); err != nil {
+		return nil, err
+	}
 	service.mcpHandler, service.closeMCP = service.newMCPHTTPHandler()
 
 	if mode == ServiceModeOrchestrator && len(options.ProjectProfiles) > 0 {

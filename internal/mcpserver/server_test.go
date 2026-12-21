@@ -111,6 +111,7 @@ func TestMCPServerGrantDelegationAndPostArtifact(t *testing.T) {
 	}
 	require.NotNil(t, leafPostRoomSchema)
 	leafProperties := leafPostRoomSchema["properties"].(map[string]any)
+	assert.Contains(t, leafProperties, "threadId")
 	assert.Contains(t, leafProperties, "nudgeTaskIds")
 	assert.Contains(t, leafProperties, "channel")
 	assert.Contains(t, leafProperties, "mentions")

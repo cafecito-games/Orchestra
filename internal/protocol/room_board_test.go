@@ -8,6 +8,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLobbyThreadID(t *testing.T) {
+	assert.Equal(t, "lobby", LobbyThreadID)
+	assert.True(t, IsIdentifier(LobbyThreadID))
+
+	testCases := []struct {
+		name     string
+		threadID string
+		expected bool
+	}{
+		{name: "exact lobby id", threadID: LobbyThreadID, expected: true},
+		{name: "empty id", threadID: "", expected: false},
+		{name: "different case", threadID: "Lobby", expected: false},
+		{name: "leading whitespace", threadID: " lobby", expected: false},
+		{name: "trailing whitespace", threadID: "lobby ", expected: false},
+		{name: "prefixed lobby id", threadID: "thread-lobby", expected: false},
+		{name: "suffixed lobby id", threadID: "lobby-1", expected: false},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, IsLobbyThreadID(testCase.threadID))
+		})
+	}
+
+	for range 32 {
+		assert.False(t, IsLobbyThreadID(NewIdentifier("thread")))
+	}
+}
+
 func TestNormalizeRoomChannel(t *testing.T) {
 	testCases := []struct {
 		name      string

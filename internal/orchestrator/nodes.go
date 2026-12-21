@@ -261,6 +261,9 @@ func (service *Service) GetStatus() (protocol.StatusResponse, error) {
 
 	err = service.store.Read(func(state *store.State) error {
 		for _, thread := range state.Threads {
+			if protocol.IsLobbyThreadID(thread.ID) {
+				continue
+			}
 			if thread.Status == "open" {
 				response.OpenThreads++
 			}

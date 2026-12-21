@@ -159,8 +159,9 @@ var definitions = map[string]toolDefinition{
 	},
 	"read_room": {
 		title:       "Read thread room",
-		description: "Read ordered blackboard entries for the current thread and advance your task's lastReadRoomSequence cursor.",
+		description: "Read ordered blackboard entries for the current thread (or the reserved lobby thread for resident instances) and advance your task's lastReadRoomSequence cursor.",
 		input: object(schema{
+			"threadId":      text(),
 			"afterSequence": schema{"type": "integer", "minimum": 0},
 			"channel":       text(),
 			"kinds":         list(enum(protocol.RoomMessageKinds...)),
@@ -547,6 +548,7 @@ var definitions = map[string]toolDefinition{
 
 func postRoomMessageInputSchema(canDelegate bool) schema {
 	properties := schema{
+		"threadId":                text(),
 		"idempotencyKey":          text(),
 		"kind":                    enum(protocol.RoomMessageKinds...),
 		"channel":                 text(),
