@@ -1934,21 +1934,22 @@ func isLobbyMessageAuthoredByMailbox(
 	}
 }
 
-func countLobbyUnreadForMailbox(
+func summarizeLobbyUnreadForMailbox(
 	state *store.State,
 	mailbox protocol.AgentMailbox,
 	scope *protocol.AccessGrantScope,
-) (int, int) {
+) (int, int, int64) {
 	if state == nil || !protocol.IsLobbyMemberMailbox(mailbox) || !protocol.ScopeAllowsThread(scope, protocol.LobbyThreadID) {
-		return 0, 0
+		return 0, 0, 0
 	}
 	messages := state.RoomMessages[protocol.LobbyThreadID]
 	if len(messages) == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	candidateHandles := lobbyCandidateHandlesForMailbox(state, mailbox)
 	unreadCount := 0
 	unreadMentionCount := 0
+	var firstUnreadMentionSequence int64
 	for _, entry := range messages {
 		if entry.Sequence <= mailbox.LobbyReadSequence {
 			continue
@@ -1970,9 +1971,21 @@ func countLobbyUnreadForMailbox(
 			parsedMentions := parsedMentionsForRoomMessage(entry)
 			if matchesAnyHandle(candidateHandles, parsedMentions.Handles) {
 				unreadMentionCount++
+				if firstUnreadMentionSequence == 0 {
+					firstUnreadMentionSequence = entry.Sequence
+				}
 			}
 		}
 	}
+	return unreadCount, unreadMentionCount, firstUnreadMentionSequence
+}
+
+func countLobbyUnreadForMailbox(
+	state *store.State,
+	mailbox protocol.AgentMailbox,
+	scope *protocol.AccessGrantScope,
+) (int, int) {
+	unreadCount, unreadMentionCount, _ := summarizeLobbyUnreadForMailbox(state, mailbox, scope)
 	return unreadCount, unreadMentionCount
 }
 

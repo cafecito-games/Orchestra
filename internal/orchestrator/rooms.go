@@ -2,12 +2,14 @@ package orchestrator
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cafecito-games/Orchestra/internal/activitylog"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
@@ -597,6 +599,9 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		}
 		return PostRoomMessageResult{}, invalidRequest(mentionErr.Error())
 	}
+	if protocol.IsLobbyThreadID(threadID) && parsedMentions.All && caller.Kind != "operator" {
+		return PostRoomMessageResult{}, invalidRequest("@all mentions in the lobby are only permitted for operators")
+	}
 
 	wakeEnabled := input.Wake == nil || *input.Wake
 	var normalizedWake *bool
@@ -867,10 +872,42 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		var wakeTaskIDs []string
 		shouldTriggerSchedule := false
 		var doorbellSessionIDs []string
+		var lobbyDoorbellSessions []*orchestratorClientSession
 		notifyAttachedDoorbell := false
 		var releasedMentionTargets []releasedMentionTarget
 
-		if wakeEnabled && (parsedMentions.All || len(parsedMentions.Channels) > 0 || len(parsedMentions.Handles) > 0) {
+		if protocol.IsLobbyThreadID(threadID) {
+			if wakeEnabled && message.Kind != protocol.RoomMessageKindPresence {
+				allowResidentWakes := service.mode == ServiceModeOrchestrator
+				matchedResidentIDs, matchedSessions := service.resolveLobbyNotificationTargetsInState(
+					state,
+					caller,
+					callerInstanceID,
+					authorMailboxID,
+					message,
+					parsedMentions,
+					allowResidentWakes,
+					service.now(),
+				)
+				lobbyDoorbellSessions = matchedSessions
+				for _, instanceID := range matchedResidentIDs {
+					instance := state.Instances[instanceID]
+					targetThreadID := instance.ThreadID
+					queuedWakeTaskID, replaceSourceLease := findQueuedRoomWakeTaskForMessageInState(state, CallerIdentity{}, targetThreadID, instance, message)
+					if queuedWakeTaskID != "" {
+						appendMessageToQueuedRoomWakeTaskInState(state, CallerIdentity{}, queuedWakeTaskID, instance, message, "", replaceSourceLease, nowText)
+						wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
+						wakeTaskIDs = append(wakeTaskIDs, queuedWakeTaskID)
+						shouldTriggerSchedule = true
+					} else {
+						wakeTaskID := service.createRoomWakeTaskInState(state, caller, instance, message, nowText)
+						wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
+						wakeTaskIDs = append(wakeTaskIDs, wakeTaskID)
+						shouldTriggerSchedule = true
+					}
+				}
+			}
+		} else if wakeEnabled && (parsedMentions.All || len(parsedMentions.Channels) > 0 || len(parsedMentions.Handles) > 0) {
 			matchedInstanceIDs := resolveMentionedThreadInstancesInState(state, threadID, callerInstanceID, parsedMentions)
 			for _, instanceID := range matchedInstanceIDs {
 				instance := state.Instances[instanceID]
@@ -1010,15 +1047,19 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			Replayed:         false,
 		}
 
-		if shouldTriggerSchedule || len(doorbellSessionIDs) > 0 || notifyAttachedDoorbell {
+		if shouldTriggerSchedule || len(doorbellSessionIDs) > 0 || len(lobbyDoorbellSessions) > 0 || notifyAttachedDoorbell {
 			messageCopy := message
 			threadTitle := thread.Title
 			sessionTargets := slices.Clone(doorbellSessionIDs)
+			lobbyTargets := slices.Clone(lobbyDoorbellSessions)
 			notifyAttached := notifyAttachedDoorbell
 			triggerSchedule := shouldTriggerSchedule
 			mutation.OnCommit(func() {
 				if triggerSchedule {
 					service.TriggerSchedule()
+				}
+				if len(lobbyTargets) > 0 {
+					service.pushLobbyDoorbells(threadTitle, messageCopy, lobbyTargets)
 				}
 				if notifyAttached || len(sessionTargets) > 0 {
 					service.pushRoomMentionDoorbells(threadID, threadTitle, messageCopy, sessionTargets, notifyAttached)
@@ -1641,10 +1682,53 @@ func formatRoomAuthorLabel(author protocol.RoomAuthor) string {
 	}
 }
 
+func roomWakeSourceThreadID(task protocol.Task) string {
+	if trimmed := strings.TrimSpace(task.Origin.RoomThreadID); trimmed != "" {
+		return trimmed
+	}
+	return task.ThreadID
+}
+
+func lobbyMailboxForInstanceInState(state *store.State, instanceID string) (protocol.AgentMailbox, bool) {
+	if state == nil || instanceID == "" {
+		return protocol.AgentMailbox{}, false
+	}
+	var matched protocol.AgentMailbox
+	found := false
+	for _, mailbox := range state.Mailboxes {
+		if mailbox.Kind != "instance" || mailbox.InstanceID != instanceID {
+			continue
+		}
+		if !found || mailbox.ID < matched.ID {
+			matched = mailbox
+			found = true
+		}
+	}
+	return matched, found
+}
+
+func lobbyChannelsForInstanceInState(state *store.State, instance protocol.AgentInstance) []string {
+	if mailbox, found := lobbyMailboxForInstanceInState(state, instance.ID); found && len(mailbox.Channels) > 0 {
+		return mailbox.Channels
+	}
+	return instance.RoomChannels
+}
+
+func lobbyReadSequenceForInstanceInState(state *store.State, instanceID string) int64 {
+	if mailbox, found := lobbyMailboxForInstanceInState(state, instanceID); found {
+		return mailbox.LobbyReadSequence
+	}
+	return 0
+}
+
 func formatRoomWakeMessageBlock(message protocol.RoomMessage) string {
 	var builder strings.Builder
 	channel := protocol.EffectiveRoomChannel(message.Channel)
-	fmt.Fprintf(&builder, "--- Room #%d ---\n", message.Sequence)
+	if protocol.IsLobbyThreadID(message.ThreadID) {
+		fmt.Fprintf(&builder, "--- Lobby #%d ---\n", message.Sequence)
+	} else {
+		fmt.Fprintf(&builder, "--- Room #%d ---\n", message.Sequence)
+	}
 	fmt.Fprintf(&builder, "Channel: %s\n", channel)
 	fmt.Fprintf(&builder, "Kind: %s\n", message.Kind)
 	fmt.Fprintf(&builder, "Author: %s\n", formatRoomAuthorLabel(message.Author))
@@ -1700,11 +1784,17 @@ func lookupRoomMessagesBySequencesInState(
 func renderRoomWakeInstructionsInState(
 	state *store.State,
 	instance protocol.AgentInstance,
+	sourceThreadID string,
 	messages []protocol.RoomMessage,
 	completedTask *protocol.Task,
 	lastReadRoomSequence int64,
 	maxSequence int64,
 ) string {
+	if strings.TrimSpace(sourceThreadID) == "" {
+		sourceThreadID = instance.ThreadID
+	}
+	isLobby := protocol.IsLobbyThreadID(sourceThreadID)
+
 	var promptBuilder strings.Builder
 	if completedTask != nil {
 		fmt.Fprintf(
@@ -1715,16 +1805,34 @@ func renderRoomWakeInstructionsInState(
 		)
 	} else {
 		primaryHandle, _ := instanceHandlesInState(state, instance)
-		switch {
-		case len(messages) == 1 && primaryHandle != "":
-			fmt.Fprintf(&promptBuilder, "You were woken on room #%d (@%s) in thread %s.\n\n", messages[0].Sequence, primaryHandle, instance.ThreadID)
-		case len(messages) == 1:
-			fmt.Fprintf(&promptBuilder, "You were woken on room #%d in thread %s.\n\n", messages[0].Sequence, instance.ThreadID)
-		case primaryHandle != "":
-			fmt.Fprintf(&promptBuilder, "You were woken on %d room message(s) through #%d (@%s) in thread %s.\n\n", len(messages), maxSequence, primaryHandle, instance.ThreadID)
-		default:
-			fmt.Fprintf(&promptBuilder, "You were woken on %d room message(s) through #%d in thread %s.\n\n", len(messages), maxSequence, instance.ThreadID)
+		if isLobby {
+			switch {
+			case len(messages) == 1 && primaryHandle != "":
+				fmt.Fprintf(&promptBuilder, "You were woken on lobby #%d (@%s).\n\n", messages[0].Sequence, primaryHandle)
+			case len(messages) == 1:
+				fmt.Fprintf(&promptBuilder, "You were woken on lobby #%d.\n\n", messages[0].Sequence)
+			case primaryHandle != "":
+				fmt.Fprintf(&promptBuilder, "You were woken on %d lobby message(s) through #%d (@%s).\n\n", len(messages), maxSequence, primaryHandle)
+			default:
+				fmt.Fprintf(&promptBuilder, "You were woken on %d lobby message(s) through #%d.\n\n", len(messages), maxSequence)
+			}
+		} else {
+			switch {
+			case len(messages) == 1 && primaryHandle != "":
+				fmt.Fprintf(&promptBuilder, "You were woken on room #%d (@%s) in thread %s.\n\n", messages[0].Sequence, primaryHandle, instance.ThreadID)
+			case len(messages) == 1:
+				fmt.Fprintf(&promptBuilder, "You were woken on room #%d in thread %s.\n\n", messages[0].Sequence, instance.ThreadID)
+			case primaryHandle != "":
+				fmt.Fprintf(&promptBuilder, "You were woken on %d room message(s) through #%d (@%s) in thread %s.\n\n", len(messages), maxSequence, primaryHandle, instance.ThreadID)
+			default:
+				fmt.Fprintf(&promptBuilder, "You were woken on %d room message(s) through #%d in thread %s.\n\n", len(messages), maxSequence, instance.ThreadID)
+			}
 		}
+	}
+
+	subscribedChannels := instance.RoomChannels
+	if isLobby {
+		subscribedChannels = lobbyChannelsForInstanceInState(state, instance)
 	}
 
 	unsubscribedChannels := []string{}
@@ -1734,13 +1842,17 @@ func renderRoomWakeInstructionsInState(
 			channel := protocol.EffectiveRoomChannel(entry.Channel)
 			authorLabel := formatRoomAuthorLabel(entry.Author)
 			fmt.Fprintf(&promptBuilder, "- #%d (%s/%s from %s)\n", entry.Sequence, channel, entry.Kind, authorLabel)
-			if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) && !slices.Contains(unsubscribedChannels, channel) {
+			if !protocol.InstanceSubscribesToRoomChannel(subscribedChannels, channel) && !slices.Contains(unsubscribedChannels, channel) {
 				unsubscribedChannels = append(unsubscribedChannels, channel)
 			}
 		}
 		promptBuilder.WriteByte('\n')
 	} else if maxSequence > 0 {
-		fmt.Fprintf(&promptBuilder, "Unread room message(s) arrived through #%d.\n\n", maxSequence)
+		if isLobby {
+			fmt.Fprintf(&promptBuilder, "Unread lobby message(s) arrived through #%d.\n\n", maxSequence)
+		} else {
+			fmt.Fprintf(&promptBuilder, "Unread room message(s) arrived through #%d.\n\n", maxSequence)
+		}
 	}
 
 	readChannelHint := ""
@@ -1751,39 +1863,77 @@ func renderRoomWakeInstructionsInState(
 	}
 
 	actionInstruction := "post any response or peer handoff with `post_room_message`, and finalize this turn with `update_task`."
-	if completedTask != nil {
+	if isLobby {
+		actionInstruction = fmt.Sprintf("post any response with `post_room_message` (`threadId: %q`), and finalize this turn with `update_task`.", protocol.LobbyThreadID)
+	} else if completedTask != nil {
 		actionInstruction = "respond with `post_room_message` or reconcile ONLY if required by them, and finalize this follow-up turn with `update_task`."
 	}
 
-	switch {
-	case len(unsubscribedChannels) > 1:
-		quotedChannels := make([]string, 0, len(unsubscribedChannels))
-		for _, channel := range unsubscribedChannels {
-			quotedChannels = append(quotedChannels, fmt.Sprintf("%q", channel))
+	if isLobby {
+		switch {
+		case len(unsubscribedChannels) > 1:
+			quotedChannels := make([]string, 0, len(unsubscribedChannels))
+			for _, channel := range unsubscribedChannels {
+				quotedChannels = append(quotedChannels, fmt.Sprintf("%q", channel))
+			}
+			fmt.Fprintf(
+				&promptBuilder,
+				"Call `read_room` (`threadId: %q`, `afterSequence: %d`, `channel: %q`) to inspect these lobby messages across unsubscribed channels (%s), %s\n",
+				protocol.LobbyThreadID,
+				lastReadRoomSequence,
+				readChannelHint,
+				strings.Join(quotedChannels, ", "),
+				actionInstruction,
+			)
+		case readChannelHint != "":
+			fmt.Fprintf(
+				&promptBuilder,
+				"Call `read_room` (`threadId: %q`, `afterSequence: %d`, `channel: %q`) to inspect these lobby messages, %s\n",
+				protocol.LobbyThreadID,
+				lastReadRoomSequence,
+				readChannelHint,
+				actionInstruction,
+			)
+		default:
+			fmt.Fprintf(
+				&promptBuilder,
+				"Call `read_room` (`threadId: %q`, `afterSequence: %d`) to inspect these lobby messages, %s\n",
+				protocol.LobbyThreadID,
+				lastReadRoomSequence,
+				actionInstruction,
+			)
 		}
-		fmt.Fprintf(
-			&promptBuilder,
-			"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages across unsubscribed channels (%s), %s\n",
-			lastReadRoomSequence,
-			readChannelHint,
-			strings.Join(quotedChannels, ", "),
-			actionInstruction,
-		)
-	case readChannelHint != "":
-		fmt.Fprintf(
-			&promptBuilder,
-			"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages, %s\n",
-			lastReadRoomSequence,
-			readChannelHint,
-			actionInstruction,
-		)
-	default:
-		fmt.Fprintf(
-			&promptBuilder,
-			"Call `read_room` (`afterSequence: %d`) to inspect these room messages, %s\n",
-			lastReadRoomSequence,
-			actionInstruction,
-		)
+	} else {
+		switch {
+		case len(unsubscribedChannels) > 1:
+			quotedChannels := make([]string, 0, len(unsubscribedChannels))
+			for _, channel := range unsubscribedChannels {
+				quotedChannels = append(quotedChannels, fmt.Sprintf("%q", channel))
+			}
+			fmt.Fprintf(
+				&promptBuilder,
+				"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages across unsubscribed channels (%s), %s\n",
+				lastReadRoomSequence,
+				readChannelHint,
+				strings.Join(quotedChannels, ", "),
+				actionInstruction,
+			)
+		case readChannelHint != "":
+			fmt.Fprintf(
+				&promptBuilder,
+				"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect these room messages, %s\n",
+				lastReadRoomSequence,
+				readChannelHint,
+				actionInstruction,
+			)
+		default:
+			fmt.Fprintf(
+				&promptBuilder,
+				"Call `read_room` (`afterSequence: %d`) to inspect these room messages, %s\n",
+				lastReadRoomSequence,
+				actionInstruction,
+			)
+		}
 	}
 
 	for _, entry := range messages {
@@ -1801,19 +1951,41 @@ func (service *Service) createRoomWakeTaskInState(
 	message protocol.RoomMessage,
 	nowText string,
 ) string {
-	requirements, retainedLeaseID := resolveRoomWakeWorkspaceInState(state, caller, instance, message.SourceLeaseID)
+	sourceThreadID := strings.TrimSpace(message.ThreadID)
+	if sourceThreadID == "" {
+		sourceThreadID = instance.ThreadID
+	}
+	isLobby := protocol.IsLobbyThreadID(sourceThreadID)
+
+	workspaceCaller := caller
+	explicitSourceLeaseID := message.SourceLeaseID
+	if isLobby {
+		workspaceCaller = CallerIdentity{}
+		explicitSourceLeaseID = ""
+	}
+	requirements, retainedLeaseID := resolveRoomWakeWorkspaceInState(state, workspaceCaller, instance, explicitSourceLeaseID)
 
 	channel := protocol.EffectiveRoomChannel(message.Channel)
 	authorLabel := formatRoomAuthorLabel(message.Author)
 	title := fmt.Sprintf("Room #%d (%s/%s) from %s", message.Sequence, channel, message.Kind, authorLabel)
+	submissionID := fmt.Sprintf("room-seq-%d", message.Sequence)
+	originRoomThreadID := ""
+	readCursorSequence := instance.LastReadRoomSequence
+	if isLobby {
+		title = fmt.Sprintf("Lobby #%d (%s/%s) from %s", message.Sequence, channel, message.Kind, authorLabel)
+		submissionID = fmt.Sprintf("lobby-seq-%d", message.Sequence)
+		originRoomThreadID = protocol.LobbyThreadID
+		readCursorSequence = lobbyReadSequenceForInstanceInState(state, instance.ID)
+	}
 	title = protocol.TruncateUTF8Head(title, 240)
 
 	instructions := renderRoomWakeInstructionsInState(
 		state,
 		instance,
+		sourceThreadID,
 		[]protocol.RoomMessage{message},
 		nil,
-		instance.LastReadRoomSequence,
+		readCursorSequence,
 		message.Sequence,
 	)
 
@@ -1823,7 +1995,8 @@ func (service *Service) createRoomWakeTaskInState(
 		ThreadID: instance.ThreadID,
 		Origin: protocol.TaskOrigin{
 			Kind:          "room-wake",
-			SubmissionID:  fmt.Sprintf("room-seq-%d", message.Sequence),
+			SubmissionID:  submissionID,
+			RoomThreadID:  originRoomThreadID,
 			RoomSequences: []int64{message.Sequence},
 			ClientID:      caller.ClientID,
 			RunID:         caller.RunID,
@@ -1869,6 +2042,7 @@ func findQueuedRoomWakeTaskContainingSequenceInState(
 	var matchingTaskIDs []string
 	for taskID, task := range state.Tasks {
 		if task.ThreadID == threadID &&
+			roomWakeSourceThreadID(task) == threadID &&
 			task.Status == "ready" &&
 			task.PlacementInstanceID == instanceID &&
 			task.Origin.Kind == "room-wake" &&
@@ -1932,9 +2106,16 @@ func findQueuedRoomWakeTaskForMessageInState(
 	instance protocol.AgentInstance,
 	message protocol.RoomMessage,
 ) (string, bool) {
+	sourceThreadID := strings.TrimSpace(message.ThreadID)
+	if sourceThreadID == "" {
+		sourceThreadID = threadID
+	}
+	isLobby := protocol.IsLobbyThreadID(sourceThreadID)
+
 	var queuedTasks []protocol.Task
 	for _, task := range state.Tasks {
 		if task.ThreadID == threadID &&
+			roomWakeSourceThreadID(task) == sourceThreadID &&
 			task.Status == "ready" &&
 			task.PlacementInstanceID == instance.ID &&
 			task.Origin.Kind == "room-wake" &&
@@ -1952,7 +2133,10 @@ func findQueuedRoomWakeTaskForMessageInState(
 		return cmp.Compare(left.ID, right.ID)
 	})
 
-	incomingSourceLeaseID := resolveIncomingWakeSourceLeaseIDInState(state, caller, instance, message.SourceLeaseID)
+	incomingSourceLeaseID := ""
+	if !isLobby {
+		incomingSourceLeaseID = resolveIncomingWakeSourceLeaseIDInState(state, caller, instance, message.SourceLeaseID)
+	}
 
 	if message.SupersedesSequence != nil && *message.SupersedesSequence > 0 {
 		for _, task := range queuedTasks {
@@ -1968,7 +2152,7 @@ func findQueuedRoomWakeTaskForMessageInState(
 			if !needsLeaseChange {
 				return task.ID, incomingSourceLeaseID != ""
 			}
-			if allQueuedWakeSequencesSupersededInState(state, threadID, embeddedSequences, *message.SupersedesSequence) {
+			if allQueuedWakeSequencesSupersededInState(state, sourceThreadID, embeddedSequences, *message.SupersedesSequence) {
 				return task.ID, true
 			}
 		}
@@ -2000,6 +2184,8 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	if !exists {
 		return
 	}
+	sourceThreadID := roomWakeSourceThreadID(task)
+	isLobby := protocol.IsLobbyThreadID(sourceThreadID)
 	isStructuredWake := len(task.Origin.RoomSequences) > 0 && strings.Contains(task.Instructions, "Triggering room messages:\n")
 	channel := protocol.EffectiveRoomChannel(message.Channel)
 	authorLabel := formatRoomAuthorLabel(message.Author)
@@ -2008,44 +2194,76 @@ func appendMessageToQueuedRoomWakeTaskInState(
 	if len(embeddedSequences) > 0 && embeddedSequences[len(embeddedSequences)-1] > maxSequence {
 		maxSequence = embeddedSequences[len(embeddedSequences)-1]
 	}
-	task.Title = protocol.TruncateUTF8Head(
-		fmt.Sprintf("Room messages through #%d (latest %s/%s from %s)", maxSequence, channel, message.Kind, authorLabel),
-		240,
-	)
-	task.Origin.SubmissionID = fmt.Sprintf("room-seq-%d", maxSequence)
+	if isLobby {
+		task.Title = protocol.TruncateUTF8Head(
+			fmt.Sprintf("Lobby messages through #%d (latest %s/%s from %s)", maxSequence, channel, message.Kind, authorLabel),
+			240,
+		)
+		task.Origin.SubmissionID = fmt.Sprintf("lobby-seq-%d", maxSequence)
+		task.Origin.RoomThreadID = protocol.LobbyThreadID
+	} else {
+		task.Title = protocol.TruncateUTF8Head(
+			fmt.Sprintf("Room messages through #%d (latest %s/%s from %s)", maxSequence, channel, message.Kind, authorLabel),
+			240,
+		)
+		task.Origin.SubmissionID = fmt.Sprintf("room-seq-%d", maxSequence)
+	}
 	task.Origin.RoomSequences = embeddedSequences
 
 	var completedOriginTask *protocol.Task
-	if task.Origin.TaskID != "" {
+	if !isLobby && task.Origin.TaskID != "" {
 		if originTask, originExists := state.Tasks[task.Origin.TaskID]; originExists && originTask.Status == "completed" {
 			originCopy := originTask
 			completedOriginTask = &originCopy
 		}
 	}
-	resolvedMessages := lookupRoomMessagesBySequencesInState(state, task.ThreadID, embeddedSequences)
+	readCursorSequence := task.LastReadRoomSequence
+	subscribedChannels := instance.RoomChannels
+	if isLobby {
+		readCursorSequence = lobbyReadSequenceForInstanceInState(state, instance.ID)
+		subscribedChannels = lobbyChannelsForInstanceInState(state, instance)
+	}
+	resolvedMessages := lookupRoomMessagesBySequencesInState(state, sourceThreadID, embeddedSequences)
 	if isStructuredWake && len(resolvedMessages) == len(embeddedSequences) {
 		task.Instructions = renderRoomWakeInstructionsInState(
 			state,
 			instance,
+			sourceThreadID,
 			resolvedMessages,
 			completedOriginTask,
-			task.LastReadRoomSequence,
+			readCursorSequence,
 			maxSequence,
 		)
 	} else {
 		var headerBuilder strings.Builder
-		fmt.Fprintf(&headerBuilder, "Additional coalesced room message: #%d (%s/%s from %s)\n", message.Sequence, channel, message.Kind, authorLabel)
-		if !protocol.InstanceSubscribesToRoomChannel(instance.RoomChannels, channel) {
+		if isLobby {
+			fmt.Fprintf(&headerBuilder, "Additional coalesced lobby message: #%d (%s/%s from %s)\n", message.Sequence, channel, message.Kind, authorLabel)
+		} else {
+			fmt.Fprintf(&headerBuilder, "Additional coalesced room message: #%d (%s/%s from %s)\n", message.Sequence, channel, message.Kind, authorLabel)
+		}
+		if !protocol.InstanceSubscribesToRoomChannel(subscribedChannels, channel) {
 			channelHintMarker := fmt.Sprintf("`channel: %q`", channel)
 			if !strings.Contains(task.Instructions, channelHintMarker) {
-				fmt.Fprintf(
-					&headerBuilder,
-					"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
-					task.LastReadRoomSequence,
-					channel,
-					message.Sequence,
-					channel,
-				)
+				if isLobby {
+					fmt.Fprintf(
+						&headerBuilder,
+						"Call `read_room` (`threadId: %q`, `afterSequence: %d`, `channel: %q`) to inspect unread lobby #%d on unsubscribed channel %q.\n",
+						protocol.LobbyThreadID,
+						readCursorSequence,
+						channel,
+						message.Sequence,
+						channel,
+					)
+				} else {
+					fmt.Fprintf(
+						&headerBuilder,
+						"Call `read_room` (`afterSequence: %d`, `channel: %q`) to inspect unread room #%d on unsubscribed channel %q.\n",
+						readCursorSequence,
+						channel,
+						message.Sequence,
+						channel,
+					)
+				}
 			}
 		}
 		headerBuilder.WriteByte('\n')
@@ -2053,21 +2271,23 @@ func appendMessageToQueuedRoomWakeTaskInState(
 		task.Instructions = protocol.TruncateUTF8Head(combined, protocol.PromptMaximumBytes)
 	}
 
-	if replaceSourceLease && task.RetainedLeaseID == "" {
-		if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, effectiveSourceLeaseID); ok {
-			task.Requirements.Workspace = resolvedWorkspace
-		} else if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
-			task.Requirements.Workspace = preservedWorkspace
-		}
-	} else if task.RetainedLeaseID == "" && (task.Requirements.Workspace == nil || task.Requirements.Workspace.SourceLeaseID == "") {
-		resolvedRequirements, resolvedRetainedLeaseID := resolveRoomWakeWorkspaceInState(state, caller, instance, effectiveSourceLeaseID)
-		if resolvedRetainedLeaseID != "" {
-			task.Requirements = resolvedRequirements
-			task.RetainedLeaseID = resolvedRetainedLeaseID
-		} else if resolvedRequirements.Workspace != nil && resolvedRequirements.Workspace.SourceLeaseID != "" {
-			task.Requirements = resolvedRequirements
-		} else if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
-			task.Requirements.Workspace = preservedWorkspace
+	if !isLobby {
+		if replaceSourceLease && task.RetainedLeaseID == "" {
+			if resolvedWorkspace, ok := resolveReadOnlySourceLeaseForWakeInState(state, caller, instance, nil, effectiveSourceLeaseID); ok {
+				task.Requirements.Workspace = resolvedWorkspace
+			} else if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
+				task.Requirements.Workspace = preservedWorkspace
+			}
+		} else if task.RetainedLeaseID == "" && (task.Requirements.Workspace == nil || task.Requirements.Workspace.SourceLeaseID == "") {
+			resolvedRequirements, resolvedRetainedLeaseID := resolveRoomWakeWorkspaceInState(state, caller, instance, effectiveSourceLeaseID)
+			if resolvedRetainedLeaseID != "" {
+				task.Requirements = resolvedRequirements
+				task.RetainedLeaseID = resolvedRetainedLeaseID
+			} else if resolvedRequirements.Workspace != nil && resolvedRequirements.Workspace.SourceLeaseID != "" {
+				task.Requirements = resolvedRequirements
+			} else if preservedWorkspace, ok := preserveUnavailableReadOnlySourceLeaseForWakeInState(state, instance, effectiveSourceLeaseID); ok {
+				task.Requirements.Workspace = preservedWorkspace
+			}
 		}
 	}
 	task.UpdatedAt = nowText
@@ -2091,7 +2311,11 @@ func roomWakeEmbeddedSequences(task protocol.Task) []int64 {
 }
 
 func parseRoomWakeSubmissionSequence(submissionID string) (int64, bool) {
-	trimmed, hasPrefix := strings.CutPrefix(strings.TrimSpace(submissionID), "room-seq-")
+	trimmedInput := strings.TrimSpace(submissionID)
+	trimmed, hasPrefix := strings.CutPrefix(trimmedInput, "room-seq-")
+	if !hasPrefix {
+		trimmed, hasPrefix = strings.CutPrefix(trimmedInput, "lobby-seq-")
+	}
 	if !hasPrefix || trimmed == "" {
 		return 0, false
 	}
@@ -2194,6 +2418,7 @@ func (service *Service) createUnreadRoomFollowUpWakeTaskInState(
 	instructions := renderRoomWakeInstructionsInState(
 		state,
 		instance,
+		completedTask.ThreadID,
 		messages,
 		&completedCopy,
 		completedTask.LastReadRoomSequence,
@@ -2430,6 +2655,14 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 			repliedSequences[*entry.ReplyToSequence] = true
 		}
 	}
+	lobbyRepliedSequences := map[int64]bool{}
+	if !protocol.IsLobbyThreadID(threadID) {
+		for _, entry := range state.RoomMessages[protocol.LobbyThreadID] {
+			if entry.Author.RunID == completedRunID && entry.ReplyToSequence != nil && *entry.ReplyToSequence > 0 {
+				lobbyRepliedSequences[*entry.ReplyToSequence] = true
+			}
+		}
+	}
 	deliveredSequences := map[int64]bool{}
 	completedRunLeaseID := ""
 	completedRunSourceLeaseID := ""
@@ -2446,7 +2679,7 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 			}
 		}
 	}
-	if len(repliedSequences) == 0 && len(deliveredSequences) == 0 {
+	if len(repliedSequences) == 0 && len(deliveredSequences) == 0 && len(lobbyRepliedSequences) == 0 {
 		return
 	}
 	for taskID, task := range state.Tasks {
@@ -2459,6 +2692,31 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 		}
 		embeddedSequences := roomWakeEmbeddedSequences(task)
 		if len(embeddedSequences) == 0 {
+			continue
+		}
+
+		sourceThreadID := roomWakeSourceThreadID(task)
+		if protocol.IsLobbyThreadID(sourceThreadID) {
+			if len(lobbyRepliedSequences) == 0 {
+				continue
+			}
+			allLobbyReplied := true
+			for _, sequence := range embeddedSequences {
+				if !lobbyRepliedSequences[sequence] {
+					allLobbyReplied = false
+					break
+				}
+			}
+			if allLobbyReplied {
+				task.Status = "cancelled"
+				task.Summary = fmt.Sprintf("lobby #%d already replied to during prior run", embeddedSequences[len(embeddedSequences)-1])
+				task.UpdatedAt = nowText
+				task.FinishedAt = nowText
+				state.Tasks[taskID] = task
+			}
+			continue
+		}
+		if sourceThreadID != threadID {
 			continue
 		}
 
@@ -2494,6 +2752,153 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 			task.FinishedAt = nowText
 			state.Tasks[taskID] = task
 		}
+	}
+}
+
+func (service *Service) resolveLobbyNotificationTargetsInState(
+	state *store.State,
+	caller CallerIdentity,
+	callerInstanceID string,
+	authorMailboxID string,
+	message protocol.RoomMessage,
+	parsedMentions protocol.ParsedRoomMentions,
+	allowResidentWakes bool,
+	now time.Time,
+) ([]string, []*orchestratorClientSession) {
+	if state == nil || message.Kind == protocol.RoomMessageKindPresence {
+		return nil, nil
+	}
+	callerSessionID := ""
+	callerClientID := ""
+	if caller.Kind == "orchestrator-client" {
+		callerSessionID = caller.SessionID
+		callerClientID = caller.ClientID
+	}
+	allowAll := parsedMentions.All && caller.Kind == "operator"
+	isQuestion := message.Kind == "question"
+
+	var residentInstanceIDs []string
+	var sessions []*orchestratorClientSession
+	seenSessions := map[*orchestratorClientSession]bool{}
+
+	for _, mailbox := range state.Mailboxes {
+		if !protocol.IsLobbyMemberMailbox(mailbox) {
+			continue
+		}
+		if authorMailboxID != "" && mailbox.ID == authorMailboxID {
+			continue
+		}
+		candidateHandles := lobbyCandidateHandlesForMailbox(state, mailbox)
+		if isLobbyMessageAuthoredByMailbox(state, message, mailbox, candidateHandles) {
+			continue
+		}
+		if mailbox.Kind == "mcp-session" && caller.Kind == "orchestrator-client" {
+			if (callerSessionID != "" && mailbox.SessionID == callerSessionID) ||
+				(callerSessionID == "" && callerClientID != "" && mailbox.ClientID == callerClientID) {
+				continue
+			}
+		}
+		if mailbox.Kind == "instance" && callerInstanceID != "" && mailbox.InstanceID == callerInstanceID {
+			continue
+		}
+
+		matched := allowAll
+		if !matched && len(parsedMentions.Handles) > 0 && len(candidateHandles) > 0 {
+			matched = matchesAnyHandle(candidateHandles, parsedMentions.Handles)
+		}
+		if !matched && isQuestion {
+			matched = protocol.InstanceSubscribesToRoomChannel(mailbox.Channels, message.Channel)
+		}
+		if !matched {
+			continue
+		}
+
+		switch mailbox.Kind {
+		case "mcp-session":
+			if mailbox.Status != "online" || mailbox.SessionID == "" {
+				continue
+			}
+			authorizedSession, allowed := service.lookupAuthorizedLobbySessionInState(state, mailbox.SessionID, message.Channel, now)
+			if !allowed || seenSessions[authorizedSession] {
+				continue
+			}
+			seenSessions[authorizedSession] = true
+			sessions = append(sessions, authorizedSession)
+		case "instance":
+			if !allowResidentWakes || mailbox.InstanceID == "" || mailbox.Status == "released" {
+				continue
+			}
+			instance, exists := state.Instances[mailbox.InstanceID]
+			if !exists || instance.AutoManaged {
+				continue
+			}
+			if protocol.IsTerminalInstanceStatus(instance.Status) || instance.Status == "draining" {
+				continue
+			}
+			if instance.ThreadID == "" || protocol.IsLobbyThreadID(instance.ThreadID) {
+				continue
+			}
+			if _, threadExists := state.Threads[instance.ThreadID]; !threadExists {
+				continue
+			}
+			if !slices.Contains(residentInstanceIDs, instance.ID) {
+				residentInstanceIDs = append(residentInstanceIDs, instance.ID)
+			}
+		}
+	}
+
+	slices.Sort(residentInstanceIDs)
+	slices.SortFunc(sessions, func(left, right *orchestratorClientSession) int {
+		return cmp.Compare(left.sessionID, right.sessionID)
+	})
+	return residentInstanceIDs, sessions
+}
+
+func (service *Service) pushLobbyDoorbells(
+	threadTitle string,
+	message protocol.RoomMessage,
+	targetSessions []*orchestratorClientSession,
+) {
+	summary := fmt.Sprintf(
+		"Lobby #%d (%s/%s) from %s: %s",
+		message.Sequence,
+		protocol.EffectiveRoomChannel(message.Channel),
+		message.Kind,
+		formatRoomAuthorLabel(message.Author),
+		protocol.TruncateUTF8Head(message.Body, 160),
+	)
+
+	for _, session := range targetSessions {
+		if !service.isCurrentOrchestratorSession(session) {
+			continue
+		}
+		var streamHead int64
+		authorized := false
+		readErr := service.store.Read(func(state *store.State) error {
+			if !sessionCanReadLobbyChannelInState(state, session, message.Channel, service.now()) {
+				return nil
+			}
+			streamHead = state.EventStreams[protocol.LobbyThreadID].Head
+			authorized = true
+			return nil
+		})
+		if readErr != nil || !authorized || !service.isCurrentOrchestratorSession(session) {
+			continue
+		}
+		occurredAt := service.nowUTC()
+		notification := &protocol.DoorbellNotification{
+			ThreadID:        protocol.LobbyThreadID,
+			ThreadTitle:     threadTitle,
+			ThroughSequence: streamHead,
+			Summary:         summary,
+			Urgent:          true,
+			OccurredAt:      occurredAt,
+		}
+		_ = session.send(context.Background(), protocol.OrchestratorServerMessage{
+			Type:     "doorbell",
+			Doorbell: notification,
+			At:       occurredAt,
+		})
 	}
 }
 
@@ -2631,7 +3036,10 @@ func applyRoomNudgeInState(
 			if taskID == excludeTaskID {
 				continue
 			}
-			if task.Origin.Kind == "room-wake" && task.AttemptCount == 0 && task.Origin.SubmissionID == currentWakeSubmissionID {
+			if task.Origin.Kind == "room-wake" &&
+				task.AttemptCount == 0 &&
+				roomWakeSourceThreadID(task) == threadID &&
+				task.Origin.SubmissionID == currentWakeSubmissionID {
 				continue
 			}
 			if task.ThreadID == threadID && !protocol.IsTerminalTaskStatus(task.Status) {

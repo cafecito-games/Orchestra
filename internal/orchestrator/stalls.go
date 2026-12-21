@@ -653,6 +653,7 @@ func findTerminalWakeAttemptForMention(
 			continue
 		}
 		isExplicitRoomWake := task.Origin.Kind == "room-wake" &&
+			roomWakeSourceThreadID(task) == threadID &&
 			(task.Origin.SubmissionID == expectedSubmissionID || (message.CreatedAt != "" && task.CreatedAt >= message.CreatedAt))
 		isNudgedForMessage := task.RequiredRoomSequence >= message.Sequence
 		if isExplicitRoomWake || isNudgedForMessage {

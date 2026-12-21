@@ -154,6 +154,36 @@ func (service *Service) applyHeaderScopeNarrowing(request *http.Request, auth Au
 	return auth, nil
 }
 
+func isAccessGrantActiveInState(state *store.State, grantID string, now time.Time) bool {
+	if state == nil || grantID == "" {
+		return false
+	}
+	current, exists := state.AccessGrants[grantID]
+	if !exists {
+		return false
+	}
+	visited := map[string]bool{}
+	for {
+		if current.RevokedAt != "" {
+			return false
+		}
+		if current.ExpiresAt != "" {
+			if expiresAt, valid := protocol.ParseTimestamp(current.ExpiresAt); valid && !now.Before(expiresAt) {
+				return false
+			}
+		}
+		if current.ParentGrantID == "" || visited[current.ID] {
+			return true
+		}
+		visited[current.ID] = true
+		parent, parentExists := state.AccessGrants[current.ParentGrantID]
+		if !parentExists {
+			return false
+		}
+		current = parent
+	}
+}
+
 func (service *Service) lookupAccessGrantByToken(rawToken string) (protocol.AccessGrantRecord, bool) {
 	if !strings.HasPrefix(rawToken, "orch_grant_") {
 		return protocol.AccessGrantRecord{}, false
@@ -165,27 +195,8 @@ func (service *Service) lookupAccessGrantByToken(rawToken string) (protocol.Acce
 	_ = service.store.Read(func(state *store.State) error {
 		for _, record := range state.AccessGrants {
 			if subtle.ConstantTimeCompare([]byte(record.TokenDigest), []byte(providedDigest)) == 1 {
-				// Walk parent grant chain so revoking or expiring an ancestor invalidates all derived sub-grants.
-				visited := map[string]bool{}
-				current := record
-				for {
-					if current.RevokedAt != "" {
-						return nil
-					}
-					if current.ExpiresAt != "" {
-						if expiresAt, valid := protocol.ParseTimestamp(current.ExpiresAt); valid && !now.Before(expiresAt) {
-							return nil
-						}
-					}
-					if current.ParentGrantID == "" || visited[current.ID] {
-						break
-					}
-					visited[current.ID] = true
-					parent, exists := state.AccessGrants[current.ParentGrantID]
-					if !exists {
-						return nil
-					}
-					current = parent
+				if !isAccessGrantActiveInState(state, record.ID, now) {
+					return nil
 				}
 				matched = record
 				found = true
