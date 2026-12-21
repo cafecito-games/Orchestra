@@ -40,7 +40,7 @@ func Run(
 	standardError = cmp.Or[io.Writer](standardError, os.Stderr)
 
 	if len(arguments) == 0 {
-		printTopLevelUsage(standardError)
+		printTopLevelUsage(standardError, lookupEnvironment)
 		return 2
 	}
 
@@ -49,7 +49,7 @@ func Run(
 
 	switch subcommand {
 	case "-h", "--help", "help":
-		printTopLevelUsage(standardOutput)
+		printTopLevelUsage(standardOutput, lookupEnvironment)
 		return 0
 	case "-v", "--version", "version":
 		return runVersion(remaining, standardOutput, standardError)
@@ -80,7 +80,7 @@ func Run(
 	case "room":
 		return runRoom(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "lobby":
-		return runLobby(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
+		return runLobby(operationContext, remaining, standardInput, standardOutput, standardError, lookupEnvironment)
 	case "mail":
 		return runMail(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "approvals":
@@ -101,13 +101,13 @@ func Run(
 		return runDoctor(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	default:
 		fmt.Fprintf(standardError, "orchestra: unknown subcommand %q\n\n", subcommand)
-		printTopLevelUsage(standardError)
+		printTopLevelUsage(standardError, lookupEnvironment)
 		return 2
 	}
 }
 
-func printTopLevelUsage(output io.Writer) {
-	fmt.Fprintf(output, `Usage: orchestra <command> [flags]
+func printTopLevelUsage(output io.Writer, lookup func(string) (string, bool)) {
+	newTerminalDisplay(output, lookup).writeUsage(output, `Usage: orchestra <command> [flags]
 
 Runtime Modes:
   master      Start the Orchestra control-plane server (HTTP, WebSocket, SQLite, Streamable HTTP MCP)
@@ -125,7 +125,7 @@ Operator Commands:
   token       Issue, list, or revoke narrowed scoped access grant tokens (token create|list|revoke)
   schedules   List or cancel durable scheduled room and mail deliveries
   room        Read, post, nudge, or locate a thread's shared blackboard room
-  lobby       Read, follow, list members of, or post to the shared lobby chat room
+  lobby       Read the shared chat, tail live with filters, list members, or post
   mail        List <handle>@<host> agent mailboxes, send or read agent mail, and rename handles
   approvals   List worker permission requests
   approve     Approve a pending worker permission request

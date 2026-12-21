@@ -93,6 +93,8 @@ Subcommands:
   wait   <thread-id> [--after <seq>] [--cursor <cursor>] [--channel <name|*>] [--kind <k>...] [--mentions <target>] [--timeout <duration>] [--limit <n>]
   tail   <thread-id> [--after <seq>] [--cursor <cursor>] [--channel <name|*>] [--kind <k>...] [--mentions <target>]
   path   <thread-id>
+
+Use --plain with read, wait or tail for tabular terminal output.
 `)
 }
 
@@ -285,6 +287,7 @@ func runRoomRead(
 ) int {
 	flagSet := flag.NewFlagSet("orchestra room read", flag.ContinueOnError)
 	flagSet.SetOutput(standardError)
+	plain := flagSet.Bool("plain", false, "Use the original tabular text format")
 	connection := registerOperatorFlags(flagSet, lookupEnvironment)
 	channel := flagSet.String("channel", "", "Filter by room sub-channel name or '*' for all channels")
 	afterSequence := flagSet.Int64("after", 0, "Read room entries strictly after this sequence number")
@@ -331,36 +334,38 @@ func runRoomRead(
 		return writePrettyJSON(standardOutput, standardError, result)
 	}
 	displayChannel := defaultIfEmpty(result.Channel, protocol.AllRoomChannels)
-	fmt.Fprintf(
-		standardOutput,
-		"Room %s  channel=%s  head=#%d  through=#%d  returned=%d  hasMore=%t\n",
-		result.Room.DirectoryName,
-		displayChannel,
-		result.HeadSequence,
-		result.ThroughSequence,
-		len(result.Messages),
-		result.HasMore,
-	)
-	if len(result.Messages) == 0 {
-		fmt.Fprintln(standardOutput, "(no matching room entries)")
-	} else {
-		writer := tabwriter.NewWriter(standardOutput, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(writer, "SEQ\tCHANNEL\tKIND\tAUTHOR\tMENTIONS\tTOPIC\tBODY\tCREATED")
-		for _, entry := range result.Messages {
-			fmt.Fprintf(
-				writer,
-				"%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				entry.Sequence,
-				protocol.EffectiveRoomChannel(entry.Channel),
-				entry.Kind,
-				formatRoomAuthor(entry.Author),
-				formatRoomMentions(entry.Mentions),
-				defaultIfEmpty(compactLine(entry.Topic, 28), "-"),
-				formatRoomMessageBody(entry, 64),
-				entry.CreatedAt,
-			)
+	display := newTerminalDisplay(standardOutput, lookupEnvironment)
+	pretty := display.width > 0 && !*plain
+	if pretty {
+		fmt.Fprintln(standardOutput, display.heading("Room", result.Room.DirectoryName))
+		detail := fmt.Sprintf("Channel %s  ·  head #%d  ·  through #%d  ·  %d shown",
+			displayChannel, result.HeadSequence, result.ThroughSequence, len(result.Messages))
+		if result.HasMore {
+			detail += "  ·  more available"
 		}
-		_ = writer.Flush()
+		fmt.Fprintln(standardOutput, display.wrap("  ", detail))
+	} else {
+		fmt.Fprintf(
+			standardOutput,
+			"Room %s  channel=%s  head=#%d  through=#%d  returned=%d  hasMore=%t\n",
+			result.Room.DirectoryName,
+			displayChannel,
+			result.HeadSequence,
+			result.ThroughSequence,
+			len(result.Messages),
+			result.HasMore,
+		)
+	}
+	switch {
+	case len(result.Messages) == 0:
+		fmt.Fprintln(standardOutput, "(no matching room entries)")
+	case pretty:
+		if err := display.writeRoomActivity(standardOutput, result.Messages, nil); err != nil {
+			fmt.Fprintf(standardError, "orchestra room read: %v\n", err)
+			return 1
+		}
+	default:
+		writeRoomTables(standardOutput, result.Messages, nil)
 	}
 	fmt.Fprintf(standardOutput, "Next: %s\n", formatRoomReadNextCommand(threadID, trimmedChannel, result.ThroughSequence))
 	return 0
@@ -375,6 +380,7 @@ func runRoomWait(
 ) int {
 	flagSet := flag.NewFlagSet("orchestra room wait", flag.ContinueOnError)
 	flagSet.SetOutput(standardError)
+	plain := flagSet.Bool("plain", false, "Use the original tabular text format")
 	connection := registerOperatorFlags(flagSet, lookupEnvironment)
 	afterSequence := flagSet.Int64("after", 0, "Wait for room entries strictly after this sequence number (defaults to current room head)")
 	eventCursor := flagSet.String("cursor", "", "Optional event cursor from a previous wait")
@@ -467,7 +473,18 @@ func runRoomWait(
 			if *connection.asJSON {
 				return writePrettyJSON(standardOutput, standardError, result)
 			}
-			writeRoomWaitText(standardOutput, threadID, trimmedChannel, result)
+			if display := newTerminalDisplay(standardOutput, lookupEnvironment); display.width > 0 && !*plain {
+				if err := display.writeRoomActivity(standardOutput, result.Messages, result.Events); err != nil {
+					fmt.Fprintf(standardError, "orchestra room wait: %v\n", err)
+					return 1
+				}
+			} else {
+				writeRoomTables(standardOutput, result.Messages, result.Events)
+			}
+			if result.CursorExpired && len(result.Messages) == 0 && len(result.Events) == 0 {
+				fmt.Fprintln(standardOutput, "Event cursor expired; advanced to current stream floor.")
+			}
+			fmt.Fprintf(standardOutput, "Next: %s\n", formatRoomWaitNextCommand(threadID, trimmedChannel, result.ThroughSequence, result.EventCursor))
 			return 0
 		}
 
@@ -513,6 +530,7 @@ func runRoomTail(
 ) int {
 	flagSet := flag.NewFlagSet("orchestra room tail", flag.ContinueOnError)
 	flagSet.SetOutput(standardError)
+	plain := flagSet.Bool("plain", false, "Use the original tabular text format")
 	connection := registerOperatorFlags(flagSet, lookupEnvironment)
 	afterSequence := flagSet.Int64("after", 0, "Stream room entries strictly after this sequence number (defaults to current room head)")
 	eventCursor := flagSet.String("cursor", "", "Optional event cursor to resume from")
@@ -549,6 +567,11 @@ func runRoomTail(
 	trimmedChannel := strings.TrimSpace(*channel)
 	trimmedMentions := strings.TrimSpace(*mentions)
 	printedHeader := false
+	display := newTerminalDisplay(standardOutput, lookupEnvironment)
+	pretty := display.width > 0 && !*plain && !*connection.asJSON
+	if pretty {
+		fmt.Fprintln(standardOutput, display.heading("Room", threadID+"  ·  following"))
+	}
 
 	err := streamRoomActivity(operationContext, connection, roomStreamOptions{
 		ThreadID:      threadID,
@@ -560,6 +583,9 @@ func runRoomTail(
 		Labels:        labelFilters.values,
 		Mentions:      trimmedMentions,
 	}, func(result orchestrator.WaitRoomResult) error {
+		if pretty {
+			return display.writeRoomActivity(standardOutput, result.Messages, result.Events)
+		}
 		for _, message := range result.Messages {
 			if *connection.asJSON {
 				messageCopy := message
@@ -823,11 +849,11 @@ func fetchRoomWaitSlice(
 	return result, err
 }
 
-func writeRoomWaitText(output io.Writer, threadID string, requestedChannel string, result orchestrator.WaitRoomResult) {
-	if len(result.Messages) > 0 {
+func writeRoomTables(output io.Writer, messages []protocol.RoomMessage, events []protocol.TaskEventEntry) {
+	if len(messages) > 0 {
 		writer := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(writer, "SEQ\tCHANNEL\tKIND\tAUTHOR\tMENTIONS\tTOPIC\tBODY\tCREATED")
-		for _, entry := range result.Messages {
+		for _, entry := range messages {
 			fmt.Fprintf(
 				writer,
 				"%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -843,10 +869,10 @@ func writeRoomWaitText(output io.Writer, threadID string, requestedChannel strin
 		}
 		_ = writer.Flush()
 	}
-	if len(result.Events) > 0 {
+	if len(events) > 0 {
 		writer := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(writer, "EVENT_SEQ\tTYPE\tSUMMARY\tCREATED")
-		for _, event := range result.Events {
+		for _, event := range events {
 			fmt.Fprintf(
 				writer,
 				"%d\t%s\t%s\t%s\n",
@@ -858,10 +884,6 @@ func writeRoomWaitText(output io.Writer, threadID string, requestedChannel strin
 		}
 		_ = writer.Flush()
 	}
-	if result.CursorExpired && len(result.Messages) == 0 && len(result.Events) == 0 {
-		fmt.Fprintln(output, "Event cursor expired; advanced to current stream floor.")
-	}
-	fmt.Fprintf(output, "Next: %s\n", formatRoomWaitNextCommand(threadID, requestedChannel, result.ThroughSequence, result.EventCursor))
 }
 
 func formatRoomReadNextCommand(threadID string, channel string, throughSequence int64) string {
