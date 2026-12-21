@@ -409,7 +409,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "get_mail_identity",
-			Description: "Inspect this agent session's Orchestra mail address (<handle>@<host>), aliases, status, and unread message count.",
+			Description: "Inspect this agent session's Orchestra mail address (<handle>@<host>), aliases, status, unread mail count, lobby read cursor, and lobby unread counts.",
 			InputSchema: objectSchema(nil, nil),
 		},
 		{
@@ -1574,7 +1574,7 @@ func (service *Service) ExecuteOrchestratorTool(
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		responseValue, err = service.ListMailboxes(input)
+		responseValue, err = service.ListMailboxesForCaller(caller, input)
 	case "send_mail":
 		if err = requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
 			return nil, err

@@ -223,11 +223,24 @@ func (service *Service) GetMailIdentity(caller CallerIdentity) (protocol.AgentMa
 	var mailbox protocol.AgentMailbox
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		nowText := service.nowUTC()
-		resolved, resolveErr := service.ensureCallerMailboxInState(state, caller, "", nowText)
+		effectiveCaller := caller
+		if effectiveCaller.Kind == "run" && effectiveCaller.InstanceID == "" {
+			effectiveCaller.InstanceID = resolveCallerInstanceID(state, effectiveCaller)
+		}
+		resolved, resolveErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText)
 		if resolveErr != nil {
 			return resolveErr
 		}
 		mailbox = resolved
+		mailbox.Aliases = slices.Clone(resolved.Aliases)
+		mailbox.Channels = slices.Clone(resolved.Channels)
+		mailbox.LobbyUnreadCount = nil
+		mailbox.LobbyUnreadMentionCount = nil
+		if isLobbyMemberCallerInState(state, effectiveCaller, resolved) && protocol.ScopeAllowsThread(caller.Scope, protocol.LobbyThreadID) {
+			unreadCount, unreadMentionCount := countLobbyUnreadForMailbox(state, resolved, caller.Scope)
+			mailbox.LobbyUnreadCount = &unreadCount
+			mailbox.LobbyUnreadMentionCount = &unreadMentionCount
+		}
 		return nil
 	})
 	return mailbox, err
@@ -442,11 +455,30 @@ func (service *Service) SetStatus(
 }
 
 func (service *Service) ListMailboxes(input ListMailboxesInput) (ListMailboxesResult, error) {
+	return service.ListMailboxesForCaller(CallerIdentity{Kind: "operator"}, input)
+}
+
+func (service *Service) ListMailboxesForCaller(caller CallerIdentity, input ListMailboxesInput) (ListMailboxesResult, error) {
 	hostFilter := strings.ToLower(strings.TrimSpace(input.Host))
 	workspaceFilter := strings.TrimSpace(input.Workspace)
 
+	allowLobbyCounts := protocol.ScopeAllowsThread(caller.Scope, protocol.LobbyThreadID)
+	shouldResolveLobbyCaller := false
+	if allowLobbyCounts {
+		switch caller.Kind {
+		case "orchestrator-client":
+			shouldResolveLobbyCaller = caller.SessionID != "" || caller.ClientID != ""
+		case "run":
+			isResident, residentErr := service.isResidentInstanceCaller(caller)
+			if residentErr != nil {
+				return ListMailboxesResult{}, residentErr
+			}
+			shouldResolveLobbyCaller = isResident
+		}
+	}
+
 	var mailboxes []protocol.AgentMailbox
-	err := service.store.Read(func(state *store.State) error {
+	collectMailboxes := func(state *store.State, callerMailboxID string) {
 		for _, mailbox := range state.Mailboxes {
 			if !input.IncludeReleased && mailbox.Status == "released" {
 				continue
@@ -464,10 +496,51 @@ func (service *Service) ListMailboxes(input ListMailboxesInput) (ListMailboxesRe
 			mailboxCopy.Aliases = slices.Clone(mailbox.Aliases)
 			mailboxCopy.Channels = slices.Clone(mailbox.Channels)
 			mailboxCopy.UnreadCount = countUnreadMailForMailbox(state, mailbox.ID)
+			mailboxCopy.LobbyUnreadCount = nil
+			mailboxCopy.LobbyUnreadMentionCount = nil
+			if allowLobbyCounts && callerMailboxID != "" && mailbox.ID == callerMailboxID && protocol.IsLobbyMemberMailbox(mailbox) {
+				unreadCount, unreadMentionCount := countLobbyUnreadForMailbox(state, mailbox, caller.Scope)
+				mailboxCopy.LobbyUnreadCount = &unreadCount
+				mailboxCopy.LobbyUnreadMentionCount = &unreadMentionCount
+			}
 			mailboxes = append(mailboxes, mailboxCopy)
 		}
-		return nil
-	})
+	}
+
+	var err error
+	if shouldResolveLobbyCaller {
+		_, err = service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			effectiveCaller := caller
+			callerMailboxID := ""
+			if effectiveCaller.Kind == "run" {
+				if isResidentInstanceCallerInState(state, effectiveCaller) {
+					effectiveCaller.InstanceID = resolveCallerInstanceID(state, effectiveCaller)
+					resolved, resolveErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", service.nowUTC())
+					if resolveErr != nil {
+						return resolveErr
+					}
+					if protocol.IsLobbyMemberMailbox(resolved) {
+						callerMailboxID = resolved.ID
+					}
+				}
+			} else {
+				resolved, resolveErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", service.nowUTC())
+				if resolveErr != nil {
+					return resolveErr
+				}
+				if protocol.IsLobbyMemberMailbox(resolved) {
+					callerMailboxID = resolved.ID
+				}
+			}
+			collectMailboxes(state, callerMailboxID)
+			return nil
+		})
+	} else {
+		err = service.store.Read(func(state *store.State) error {
+			collectMailboxes(state, "")
+			return nil
+		})
+	}
 	if err != nil {
 		return ListMailboxesResult{}, err
 	}
@@ -1769,6 +1842,138 @@ func countUnreadMailForMailbox(state *store.State, mailboxID string) int {
 		}
 	}
 	return count
+}
+
+func isLobbyMemberCallerInState(state *store.State, caller CallerIdentity, mailbox protocol.AgentMailbox) bool {
+	if !protocol.IsLobbyMemberMailbox(mailbox) {
+		return false
+	}
+	switch caller.Kind {
+	case "orchestrator-client":
+		return true
+	case "run":
+		return isResidentInstanceCallerInState(state, caller)
+	default:
+		return false
+	}
+}
+
+func lobbyCandidateHandlesForMailbox(state *store.State, mailbox protocol.AgentMailbox) []string {
+	handles := mailboxHandles(mailbox)
+	if mailbox.Kind == "instance" && mailbox.InstanceID != "" {
+		if instance, exists := state.Instances[mailbox.InstanceID]; exists && instance.Handle != "" {
+			if normalized, ok := protocol.NormalizeMailHandle(instance.Handle); ok && !slices.Contains(handles, normalized) {
+				handles = append(handles, normalized)
+			}
+		}
+	}
+	return handles
+}
+
+func isLobbyMessageAuthoredByMailbox(
+	state *store.State,
+	entry protocol.RoomMessage,
+	mailbox protocol.AgentMailbox,
+	candidateHandles []string,
+) bool {
+	if state != nil && entry.ID != "" {
+		if authorMailboxID, hasAuthorMailbox := state.LobbyMessageAuthorMailboxes[entry.ID]; hasAuthorMailbox {
+			return authorMailboxID == mailbox.ID
+		}
+	}
+	switch mailbox.Kind {
+	case "instance":
+		if entry.Author.Kind != "task" {
+			return false
+		}
+		if entry.Author.InstanceID != "" && mailbox.InstanceID != "" {
+			return entry.Author.InstanceID == mailbox.InstanceID
+		}
+		if normalizedAuthorHandle, ok := protocol.NormalizeMailHandle(entry.Author.Handle); ok {
+			return slices.Contains(candidateHandles, normalizedAuthorHandle)
+		}
+		return false
+
+	case "mcp-session":
+		if entry.Author.Kind != "orchestrator" {
+			return false
+		}
+		if entry.Author.ClientID != "" {
+			if mailbox.ClientID != "" && entry.Author.ClientID == mailbox.ClientID {
+				if entry.Author.Handle == "" {
+					return true
+				}
+				sharedClientID := false
+				for otherID, other := range state.Mailboxes {
+					if otherID != mailbox.ID && other.Kind == "mcp-session" && other.ClientID == mailbox.ClientID {
+						sharedClientID = true
+						break
+					}
+				}
+				if !sharedClientID {
+					return true
+				}
+				if normalizedAuthorHandle, ok := protocol.NormalizeMailHandle(entry.Author.Handle); ok {
+					return slices.Contains(candidateHandles, normalizedAuthorHandle)
+				}
+				return false
+			}
+			for otherID, other := range state.Mailboxes {
+				if otherID != mailbox.ID && other.Kind == "mcp-session" && other.ClientID == entry.Author.ClientID {
+					return false
+				}
+			}
+		}
+		if normalizedAuthorHandle, ok := protocol.NormalizeMailHandle(entry.Author.Handle); ok {
+			return slices.Contains(candidateHandles, normalizedAuthorHandle)
+		}
+		return false
+
+	default:
+		return false
+	}
+}
+
+func countLobbyUnreadForMailbox(
+	state *store.State,
+	mailbox protocol.AgentMailbox,
+	scope *protocol.AccessGrantScope,
+) (int, int) {
+	if state == nil || !protocol.IsLobbyMemberMailbox(mailbox) || !protocol.ScopeAllowsThread(scope, protocol.LobbyThreadID) {
+		return 0, 0
+	}
+	messages := state.RoomMessages[protocol.LobbyThreadID]
+	if len(messages) == 0 {
+		return 0, 0
+	}
+	candidateHandles := lobbyCandidateHandlesForMailbox(state, mailbox)
+	unreadCount := 0
+	unreadMentionCount := 0
+	for _, entry := range messages {
+		if entry.Sequence <= mailbox.LobbyReadSequence {
+			continue
+		}
+		if strings.EqualFold(entry.Kind, protocol.RoomMessageKindPresence) {
+			continue
+		}
+		if !protocol.InstanceSubscribesToRoomChannel(mailbox.Channels, entry.Channel) {
+			continue
+		}
+		if !protocol.ScopeAllowsRoomChannel(scope, entry.Channel) {
+			continue
+		}
+		if isLobbyMessageAuthoredByMailbox(state, entry, mailbox, candidateHandles) {
+			continue
+		}
+		unreadCount++
+		if len(candidateHandles) > 0 {
+			parsedMentions := parsedMentionsForRoomMessage(entry)
+			if matchesAnyHandle(candidateHandles, parsedMentions.Handles) {
+				unreadMentionCount++
+			}
+		}
+	}
+	return unreadCount, unreadMentionCount
 }
 
 func nextMailSequenceForMailbox(state *store.State, mailboxID string) int64 {

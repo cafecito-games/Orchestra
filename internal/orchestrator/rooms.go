@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,12 +15,30 @@ import (
 )
 
 type ReadRoomInput struct {
-	ThreadID      string   `json:"threadId,omitempty"`
-	Channel       string   `json:"channel,omitempty"`
-	AfterSequence int64    `json:"afterSequence,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
-	Labels        []string `json:"labels,omitempty"`
-	Limit         int      `json:"limit,omitempty"`
+	ThreadID               string   `json:"threadId,omitempty"`
+	Channel                string   `json:"channel,omitempty"`
+	AfterSequence          int64    `json:"afterSequence,omitempty"`
+	AfterSequenceSpecified bool     `json:"-"`
+	Kinds                  []string `json:"kinds,omitempty"`
+	Labels                 []string `json:"labels,omitempty"`
+	Limit                  int      `json:"limit,omitempty"`
+}
+
+func (input *ReadRoomInput) UnmarshalJSON(data []byte) error {
+	type readRoomInputAlias ReadRoomInput
+	var decoded struct {
+		readRoomInputAlias
+		AfterSequence *int64 `json:"afterSequence"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*input = ReadRoomInput(decoded.readRoomInputAlias)
+	if decoded.AfterSequence != nil {
+		input.AfterSequence = *decoded.AfterSequence
+		input.AfterSequenceSpecified = true
+	}
+	return nil
 }
 
 type ReadRoomResult struct {
@@ -143,6 +162,10 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		limit = protocol.MaximumRoomReadLimit
 	}
 
+	if protocol.IsLobbyThreadID(threadID) && (caller.Kind == "orchestrator-client" || caller.Kind == "run") {
+		return service.readLobbyRoomForMember(caller, input, readChannel, labelFilters, limit)
+	}
+
 	var result ReadRoomResult
 	shouldAdvanceTask := false
 	shouldAdvanceInstance := false
@@ -188,7 +211,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 			if entry.Sequence <= input.AfterSequence {
 				continue
 			}
-			if !roomEntryMatchesReadChannel(entry, readChannel, caller.Kind, callerSubscriptions) {
+			if !roomEntryMatchesReadChannel(entry, readChannel, caller.Kind == "run", callerSubscriptions) {
 				throughSequence = entry.Sequence
 				continue
 			}
@@ -346,6 +369,134 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 
 	if caller.Kind != "run" {
 		if path, exists, pathErr := service.store.RoomJSONLPath(threadID); pathErr == nil && exists {
+			result.Path = path
+		}
+	}
+
+	return result, nil
+}
+
+func (service *Service) readLobbyRoomForMember(
+	caller CallerIdentity,
+	input ReadRoomInput,
+	readChannel string,
+	labelFilters []protocol.LabelFilter,
+	limit int,
+) (ReadRoomResult, error) {
+	afterSequenceOmitted := !input.AfterSequenceSpecified && input.AfterSequence == 0
+	var result ReadRoomResult
+
+	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		effectiveCaller := caller
+		if effectiveCaller.Kind == "run" {
+			if !isResidentInstanceCallerInState(state, effectiveCaller) {
+				return forbiddenError("worker run cannot read another thread's room")
+			}
+			effectiveCaller.InstanceID = resolveCallerInstanceID(state, effectiveCaller)
+		}
+
+		thread, exists := state.Threads[protocol.LobbyThreadID]
+		if !exists {
+			return notFound(fmt.Sprintf("thread %s does not exist", protocol.LobbyThreadID))
+		}
+		nowText := service.nowUTC()
+		mailbox, mailboxErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText)
+		if mailboxErr != nil {
+			return mailboxErr
+		}
+		if !protocol.IsLobbyMemberMailbox(mailbox) {
+			return forbiddenError("only lobby member mailboxes have a lobby read cursor")
+		}
+
+		head, hasHead := state.RoomHeads[protocol.LobbyThreadID]
+		if !hasHead {
+			head = protocol.ThreadRoomHead{
+				ThreadID:      protocol.LobbyThreadID,
+				DirectoryName: protocol.RoomDirectoryName(protocol.LobbyThreadID, thread.CreatedAt),
+				HeadSequence:  0,
+				CreatedAt:     thread.CreatedAt,
+				UpdatedAt:     thread.UpdatedAt,
+			}
+		}
+
+		effectiveAfterSequence := input.AfterSequence
+		if afterSequenceOmitted {
+			effectiveAfterSequence = mailbox.LobbyReadSequence
+		}
+
+		allMessages := state.RoomMessages[protocol.LobbyThreadID]
+		filtered := make([]protocol.RoomMessage, 0, min(limit, len(allMessages)))
+		throughSequence := min(effectiveAfterSequence, head.HeadSequence)
+		hasMore := false
+		skippedSubscribedByScope := false
+		includePresence := slices.Contains(input.Kinds, protocol.RoomMessageKindPresence)
+
+		for _, entry := range allMessages {
+			if entry.Sequence <= effectiveAfterSequence {
+				continue
+			}
+			if !roomEntryMatchesReadChannel(entry, readChannel, true, mailbox.Channels) {
+				throughSequence = entry.Sequence
+				continue
+			}
+			if !protocol.ScopeAllowsRoomChannel(caller.Scope, entry.Channel) {
+				skippedSubscribedByScope = true
+				throughSequence = entry.Sequence
+				continue
+			}
+			if entry.Kind == protocol.RoomMessageKindPresence && !includePresence {
+				throughSequence = entry.Sequence
+				continue
+			}
+			if len(input.Kinds) > 0 && !slices.Contains(input.Kinds, entry.Kind) {
+				throughSequence = entry.Sequence
+				continue
+			}
+			if !protocol.MatchesLabelFilters(entry.Labels, labelFilters) {
+				throughSequence = entry.Sequence
+				continue
+			}
+			if len(filtered) >= limit {
+				hasMore = true
+				break
+			}
+			throughSequence = entry.Sequence
+			filtered = append(filtered, entry)
+		}
+		if !hasMore && head.HeadSequence > throughSequence && effectiveAfterSequence <= head.HeadSequence {
+			throughSequence = head.HeadSequence
+		}
+
+		canAdvance := readChannel == "" &&
+			len(input.Kinds) == 0 &&
+			len(labelFilters) == 0 &&
+			!skippedSubscribedByScope &&
+			effectiveAfterSequence <= mailbox.LobbyReadSequence
+
+		if canAdvance && throughSequence > mailbox.LobbyReadSequence {
+			mailbox.LobbyReadSequence = throughSequence
+			mailbox.UpdatedAt = nowText
+			state.Mailboxes[mailbox.ID] = mailbox
+		}
+
+		result = ReadRoomResult{
+			ThreadID:         protocol.LobbyThreadID,
+			Channel:          readChannel,
+			Room:             head,
+			Messages:         filtered,
+			HeadSequence:     head.HeadSequence,
+			LastReadSequence: mailbox.LobbyReadSequence,
+			ThroughSequence:  throughSequence,
+			HasMore:          hasMore,
+		}
+		return nil
+	})
+	if err != nil {
+		return ReadRoomResult{}, err
+	}
+
+	if caller.Kind != "run" {
+		if path, exists, pathErr := service.store.RoomJSONLPath(protocol.LobbyThreadID); pathErr == nil && exists {
 			result.Path = path
 		}
 	}
@@ -613,6 +764,30 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		}
 
 		nowText := service.nowUTC()
+
+		authorMailboxID := ""
+		if protocol.IsLobbyThreadID(threadID) {
+			switch caller.Kind {
+			case "orchestrator-client":
+				if caller.SessionID != "" || caller.ClientID != "" {
+					if authorMailbox, resolveErr := service.ensureCallerMailboxInState(state, caller, "", nowText); resolveErr == nil && protocol.IsLobbyMemberMailbox(authorMailbox) {
+						authorMailboxID = authorMailbox.ID
+					}
+				}
+			case "run":
+				if isResidentInstanceCallerInState(state, caller) {
+					effectiveCaller := caller
+					effectiveCaller.InstanceID = resolveCallerInstanceID(state, caller)
+					if authorMailbox, resolveErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText); resolveErr == nil && protocol.IsLobbyMemberMailbox(authorMailbox) {
+						authorMailboxID = authorMailbox.ID
+					}
+				}
+			}
+			if refreshedHead, hasRefreshedHead := state.RoomHeads[threadID]; hasRefreshedHead {
+				head = refreshedHead
+			}
+		}
+
 		nextSequence := head.HeadSequence + 1
 
 		var replyCopy *int64
@@ -650,6 +825,9 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		head.UpdatedAt = nowText
 		state.RoomHeads[threadID] = head
 		state.RoomMessages[threadID] = append(state.RoomMessages[threadID], message)
+		if authorMailboxID != "" {
+			state.LobbyMessageAuthorMailboxes[message.ID] = authorMailboxID
+		}
 
 		callerInstanceID := resolveCallerInstanceID(state, caller)
 		if caller.Kind == "run" {
@@ -1085,13 +1263,13 @@ func (service *Service) isResidentInstanceCaller(caller CallerIdentity) (bool, e
 func roomEntryMatchesReadChannel(
 	entry protocol.RoomMessage,
 	readChannel string,
-	callerKind string,
+	filterBySubscriptions bool,
 	callerSubscriptions []string,
 ) bool {
 	if readChannel == protocol.AllRoomChannels {
 		return true
 	}
-	if readChannel == "" && callerKind != "run" {
+	if readChannel == "" && !filterBySubscriptions {
 		return true
 	}
 	entryChannel := protocol.EffectiveRoomChannel(entry.Channel)

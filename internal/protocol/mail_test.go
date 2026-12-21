@@ -116,20 +116,25 @@ func TestSetStatusToolCatalogMembership(t *testing.T) {
 }
 
 func TestMailboxAndRegistrationJSONRoundTripAndBackwardCompatibility(t *testing.T) {
+	unreadCount := 4
+	unreadMentionCount := 2
 	populatedMailbox := protocol.AgentMailbox{
-		ID:         "mbox-1",
-		Address:    "claude1234@fabrica",
-		Handle:     "claude1234",
-		Host:       "fabrica",
-		Kind:       "mcp-session",
-		Status:     "online",
-		Summary:    "Implementing issue #55",
-		Repository: "Orchestra",
-		Branch:     "issue-55",
-		Channels:   []string{"main", "orchestra", "qa"},
-		CreatedAt:  "2026-12-21T15:00:00Z",
-		UpdatedAt:  "2026-12-21T15:00:00Z",
-		LastSeenAt: "2026-12-21T15:00:00Z",
+		ID:                      "mbox-1",
+		Address:                 "claude1234@fabrica",
+		Handle:                  "claude1234",
+		Host:                    "fabrica",
+		Kind:                    "mcp-session",
+		Status:                  "online",
+		Summary:                 "Implementing issue #55",
+		Repository:              "Orchestra",
+		Branch:                  "issue-55",
+		Channels:                []string{"main", "orchestra", "qa"},
+		LobbyReadSequence:       9,
+		LobbyUnreadCount:        &unreadCount,
+		LobbyUnreadMentionCount: &unreadMentionCount,
+		CreatedAt:               "2026-12-21T15:00:00Z",
+		UpdatedAt:               "2026-12-21T15:00:00Z",
+		LastSeenAt:              "2026-12-21T15:00:00Z",
 	}
 	encodedMailbox, err := json.Marshal(populatedMailbox)
 	require.NoError(t, err)
@@ -137,6 +142,31 @@ func TestMailboxAndRegistrationJSONRoundTripAndBackwardCompatibility(t *testing.
 	var decodedMailbox protocol.AgentMailbox
 	require.NoError(t, json.Unmarshal(encodedMailbox, &decodedMailbox))
 	assert.Equal(t, populatedMailbox, decodedMailbox)
+
+	zeroCount := 0
+	zeroCountsMailbox := protocol.AgentMailbox{
+		ID:                      "mbox-zero",
+		Address:                 "codex@fabrica",
+		Handle:                  "codex",
+		Host:                    "fabrica",
+		Kind:                    "mcp-session",
+		Status:                  "online",
+		LobbyReadSequence:       3,
+		LobbyUnreadCount:        &zeroCount,
+		LobbyUnreadMentionCount: &zeroCount,
+		CreatedAt:               "2026-12-21T15:00:00Z",
+		UpdatedAt:               "2026-12-21T15:00:00Z",
+		LastSeenAt:              "2026-12-21T15:00:00Z",
+	}
+	encodedZeroCounts, err := json.Marshal(zeroCountsMailbox)
+	require.NoError(t, err)
+	var zeroCountsMap map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encodedZeroCounts, &zeroCountsMap))
+	assert.Equal(t, "3", string(zeroCountsMap["lobbyReadSequence"]))
+	assert.Contains(t, zeroCountsMap, "lobbyUnreadCount")
+	assert.Equal(t, "0", string(zeroCountsMap["lobbyUnreadCount"]))
+	assert.Contains(t, zeroCountsMap, "lobbyUnreadMentionCount")
+	assert.Equal(t, "0", string(zeroCountsMap["lobbyUnreadMentionCount"]))
 
 	minimalMailbox := protocol.AgentMailbox{
 		ID:         "mbox-2",
@@ -157,6 +187,9 @@ func TestMailboxAndRegistrationJSONRoundTripAndBackwardCompatibility(t *testing.
 	assert.NotContains(t, minimalMap, "repository")
 	assert.NotContains(t, minimalMap, "branch")
 	assert.NotContains(t, minimalMap, "channels")
+	assert.NotContains(t, minimalMap, "lobbyReadSequence")
+	assert.NotContains(t, minimalMap, "lobbyUnreadCount")
+	assert.NotContains(t, minimalMap, "lobbyUnreadMentionCount")
 
 	legacyMailboxJSON := `{"id":"mbox-old","address":"legacy@local","handle":"legacy","host":"local","kind":"mcp-session","status":"online","unreadCount":0,"createdAt":"2026-12-21T15:00:00Z","updatedAt":"2026-12-21T15:00:00Z","lastSeenAt":"2026-12-21T15:00:00Z"}`
 	var fromLegacyMailbox protocol.AgentMailbox
@@ -166,6 +199,9 @@ func TestMailboxAndRegistrationJSONRoundTripAndBackwardCompatibility(t *testing.
 	assert.Empty(t, fromLegacyMailbox.Repository)
 	assert.Empty(t, fromLegacyMailbox.Branch)
 	assert.Empty(t, fromLegacyMailbox.Channels)
+	assert.Equal(t, int64(0), fromLegacyMailbox.LobbyReadSequence)
+	assert.Nil(t, fromLegacyMailbox.LobbyUnreadCount)
+	assert.Nil(t, fromLegacyMailbox.LobbyUnreadMentionCount)
 
 	populatedRegistration := protocol.ClientMailRegistration{
 		RequestedName: "claude1234",

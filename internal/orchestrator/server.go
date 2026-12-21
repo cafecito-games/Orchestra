@@ -1094,6 +1094,7 @@ func (service *Service) handleAPIThreadSubroutes(writer http.ResponseWriter, req
 			return
 		}
 		var afterSequence int64
+		afterSequenceSpecified := false
 		if rawAfter := strings.TrimSpace(request.URL.Query().Get("after")); rawAfter != "" {
 			parsedAfter, parseErr := strconv.ParseInt(rawAfter, 10, 64)
 			if parseErr != nil {
@@ -1101,6 +1102,7 @@ func (service *Service) handleAPIThreadSubroutes(writer http.ResponseWriter, req
 				return
 			}
 			afterSequence = parsedAfter
+			afterSequenceSpecified = true
 		}
 		var limit int
 		if rawLimit := strings.TrimSpace(request.URL.Query().Get("limit")); rawLimit != "" {
@@ -1121,12 +1123,13 @@ func (service *Service) handleAPIThreadSubroutes(writer http.ResponseWriter, req
 			}
 		}
 		result, err := service.ReadRoom(operatorCaller, ReadRoomInput{
-			ThreadID:      threadID,
-			Channel:       strings.TrimSpace(request.URL.Query().Get("channel")),
-			AfterSequence: afterSequence,
-			Kinds:         kinds,
-			Labels:        request.URL.Query()["label"],
-			Limit:         limit,
+			ThreadID:               threadID,
+			Channel:                strings.TrimSpace(request.URL.Query().Get("channel")),
+			AfterSequence:          afterSequence,
+			AfterSequenceSpecified: afterSequenceSpecified,
+			Kinds:                  kinds,
+			Labels:                 request.URL.Query()["label"],
+			Limit:                  limit,
 		})
 		if err != nil {
 			writeOperationError(writer, err)
@@ -2692,7 +2695,7 @@ func (service *Service) WaitRoom(
 				if entry.Sequence <= roomBaselineSequence {
 					continue
 				}
-				if !roomEntryMatchesReadChannel(entry, readChannel, caller.Kind, nil) {
+				if !roomEntryMatchesReadChannel(entry, readChannel, caller.Kind == "run", nil) {
 					throughSequence = entry.Sequence
 					continue
 				}

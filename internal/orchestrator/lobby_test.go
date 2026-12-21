@@ -238,7 +238,7 @@ func TestLobbyTwoUnattachedSessionsPostAndRead(t *testing.T) {
 	require.NoError(t, json.Unmarshal(betaReadRaw, &betaRead))
 	require.Len(t, betaRead.Messages, 1)
 	assert.Equal(t, "Anyone working on auth?", betaRead.Messages[0].Body)
-	assert.Equal(t, int64(0), betaRead.LastReadSequence)
+	assert.Equal(t, int64(1), betaRead.LastReadSequence)
 
 	_, err = service.ExecuteOrchestratorTool(t.Context(), betaCaller, "post_room_message", json.RawMessage(`{
 		"threadId": "lobby",
@@ -254,7 +254,7 @@ func TestLobbyTwoUnattachedSessionsPostAndRead(t *testing.T) {
 	require.NoError(t, json.Unmarshal(alphaReadRaw, &alphaRead))
 	require.Len(t, alphaRead.Messages, 2)
 	assert.Equal(t, "Yes, on branch feat-auth.", alphaRead.Messages[1].Body)
-	assert.Equal(t, int64(0), alphaRead.LastReadSequence)
+	assert.Equal(t, int64(2), alphaRead.LastReadSequence)
 
 	listedRaw, err := service.ExecuteOrchestratorTool(t.Context(), alphaCaller, "list_threads", json.RawMessage(`{}`))
 	require.NoError(t, err)
