@@ -761,6 +761,26 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		nowText := service.nowUTC()
 		nextSequence := head.HeadSequence + 1
 
+		authorMailboxID := ""
+		if protocol.IsLobbyThreadID(threadID) {
+			switch caller.Kind {
+			case "orchestrator-client":
+				if caller.SessionID != "" || caller.ClientID != "" {
+					if authorMailbox, resolveErr := service.ensureCallerMailboxInState(state, caller, "", nowText); resolveErr == nil && protocol.IsLobbyMemberMailbox(authorMailbox) {
+						authorMailboxID = authorMailbox.ID
+					}
+				}
+			case "run":
+				if isResidentInstanceCallerInState(state, caller) {
+					effectiveCaller := caller
+					effectiveCaller.InstanceID = resolveCallerInstanceID(state, caller)
+					if authorMailbox, resolveErr := service.ensureCallerMailboxInState(state, effectiveCaller, "", nowText); resolveErr == nil && protocol.IsLobbyMemberMailbox(authorMailbox) {
+						authorMailboxID = authorMailbox.ID
+					}
+				}
+			}
+		}
+
 		var replyCopy *int64
 		if input.ReplyToSequence != nil {
 			value := *input.ReplyToSequence
@@ -796,6 +816,9 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		head.UpdatedAt = nowText
 		state.RoomHeads[threadID] = head
 		state.RoomMessages[threadID] = append(state.RoomMessages[threadID], message)
+		if authorMailboxID != "" {
+			state.LobbyMessageAuthorMailboxes[message.ID] = authorMailboxID
+		}
 
 		callerInstanceID := resolveCallerInstanceID(state, caller)
 		if caller.Kind == "run" {

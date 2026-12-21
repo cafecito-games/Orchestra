@@ -910,3 +910,131 @@ func TestLobbyCursor_DoesNotTouchTaskInstanceOrAttachmentCursors(t *testing.T) {
 		return nil
 	}))
 }
+
+func TestLobbyCursor_AccessGrantScopeRestrictionsOnUnreadCounts(t *testing.T) {
+	service, _, _ := openTestLobbyCursorService(t, ServiceModeOrchestrator)
+
+	alphaMailbox, err := service.RegisterClientMailbox("client-scoped", "sess-scoped", &protocol.ClientMailRegistration{
+		RequestedName: "scoped-agent",
+		Host:          "fabrica",
+		Repository:    "Orchestra",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"main", "orchestra"}, alphaMailbox.Channels)
+
+	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "cli"}
+	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       protocol.LobbyThreadID,
+		IdempotencyKey: "scope-1",
+		Channel:        "main",
+		Kind:           "question",
+		Body:           "@scoped-agent check main",
+	})
+	require.NoError(t, err)
+	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+		ThreadID:       protocol.LobbyThreadID,
+		IdempotencyKey: "scope-2",
+		Channel:        "orchestra",
+		Kind:           "question",
+		Body:           "@scoped-agent check orchestra",
+	})
+	require.NoError(t, err)
+
+	// 1. Caller restricted to another thread cannot discover lobby unread counts via get_mail_identity or list_mailboxes.
+	otherThreadScope := &protocol.AccessGrantScope{
+		Operations: []string{protocol.AccessOpRead},
+		ThreadIDs:  []string{"thread-work-only"},
+	}
+	restrictedThreadCaller := CallerIdentity{
+		Kind:      "orchestrator-client",
+		ClientID:  "client-scoped",
+		SessionID: "sess-scoped",
+		Scope:     otherThreadScope,
+	}
+
+	restrictedIdentity, err := service.GetMailIdentity(restrictedThreadCaller)
+	require.NoError(t, err)
+	assert.Nil(t, restrictedIdentity.LobbyUnreadCount)
+	assert.Nil(t, restrictedIdentity.LobbyUnreadMentionCount)
+
+	restrictedList, err := service.ListMailboxesForCaller(restrictedThreadCaller, ListMailboxesInput{})
+	require.NoError(t, err)
+	require.Len(t, restrictedList.Mailboxes, 1)
+	assert.Nil(t, restrictedList.Mailboxes[0].LobbyUnreadCount)
+	assert.Nil(t, restrictedList.Mailboxes[0].LobbyUnreadMentionCount)
+
+	// 2. Caller allowed on lobby but restricted to channel "main" sees counts only for "main", not "orchestra".
+	mainOnlyScope := &protocol.AccessGrantScope{
+		Operations:   []string{protocol.AccessOpRead},
+		ThreadIDs:    []string{protocol.LobbyThreadID},
+		RoomChannels: []string{"main"},
+	}
+	mainOnlyCaller := CallerIdentity{
+		Kind:      "orchestrator-client",
+		ClientID:  "client-scoped",
+		SessionID: "sess-scoped",
+		Scope:     mainOnlyScope,
+	}
+
+	mainOnlyIdentity, err := service.GetMailIdentity(mainOnlyCaller)
+	require.NoError(t, err)
+	require.NotNil(t, mainOnlyIdentity.LobbyUnreadCount)
+	require.NotNil(t, mainOnlyIdentity.LobbyUnreadMentionCount)
+	assert.Equal(t, 1, *mainOnlyIdentity.LobbyUnreadCount)
+	assert.Equal(t, 1, *mainOnlyIdentity.LobbyUnreadMentionCount)
+
+	mainOnlyList, err := service.ListMailboxesForCaller(mainOnlyCaller, ListMailboxesInput{})
+	require.NoError(t, err)
+	require.Len(t, mainOnlyList.Mailboxes, 1)
+	require.NotNil(t, mainOnlyList.Mailboxes[0].LobbyUnreadCount)
+	require.NotNil(t, mainOnlyList.Mailboxes[0].LobbyUnreadMentionCount)
+	assert.Equal(t, 1, *mainOnlyList.Mailboxes[0].LobbyUnreadCount)
+	assert.Equal(t, 1, *mainOnlyList.Mailboxes[0].LobbyUnreadMentionCount)
+}
+
+func TestLobbyCursor_SharedClientIDAndHandleAcrossHostsTracksAuthorshipPerMailbox(t *testing.T) {
+	service, _, _ := openTestLobbyCursorService(t, ServiceModeRelay)
+
+	fabricaMailbox, err := service.RegisterClientMailbox("shared-client", "sess-fabrica", &protocol.ClientMailRegistration{
+		RequestedName: "reviewer",
+		Host:          "fabrica",
+		Repository:    "Orchestra",
+	})
+	require.NoError(t, err)
+	bunkerMailbox, err := service.RegisterClientMailbox("shared-client", "sess-bunker", &protocol.ClientMailRegistration{
+		RequestedName: "reviewer",
+		Host:          "bunker",
+		Repository:    "Orchestra",
+	})
+	require.NoError(t, err)
+	require.NotEqual(t, fabricaMailbox.ID, bunkerMailbox.ID)
+	require.Equal(t, "reviewer", fabricaMailbox.Handle)
+	require.Equal(t, "reviewer", bunkerMailbox.Handle)
+
+	fabricaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "shared-client", SessionID: "sess-fabrica"}
+	bunkerCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "shared-client", SessionID: "sess-bunker"}
+
+	// Bunker posts mentioning @reviewer -> bunker excludes its own post, while fabrica counts it as unread and mentioned.
+	_, err = service.PostRoomMessage(bunkerCaller, PostRoomMessageInput{
+		ThreadID:       protocol.LobbyThreadID,
+		IdempotencyKey: "shared-1",
+		Channel:        "main",
+		Kind:           "question",
+		Body:           "@reviewer please confirm from fabrica",
+	})
+	require.NoError(t, err)
+
+	bunkerIdentity, err := service.GetMailIdentity(bunkerCaller)
+	require.NoError(t, err)
+	require.NotNil(t, bunkerIdentity.LobbyUnreadCount)
+	require.NotNil(t, bunkerIdentity.LobbyUnreadMentionCount)
+	assert.Equal(t, 0, *bunkerIdentity.LobbyUnreadCount)
+	assert.Equal(t, 0, *bunkerIdentity.LobbyUnreadMentionCount)
+
+	fabricaIdentity, err := service.GetMailIdentity(fabricaCaller)
+	require.NoError(t, err)
+	require.NotNil(t, fabricaIdentity.LobbyUnreadCount)
+	require.NotNil(t, fabricaIdentity.LobbyUnreadMentionCount)
+	assert.Equal(t, 1, *fabricaIdentity.LobbyUnreadCount)
+	assert.Equal(t, 1, *fabricaIdentity.LobbyUnreadMentionCount)
+}
