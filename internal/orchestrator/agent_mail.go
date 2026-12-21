@@ -361,6 +361,9 @@ func (service *Service) SetStatus(
 	if summary == "" {
 		return protocol.AgentMailbox{}, invalidRequest("summary is required")
 	}
+	if strings.ContainsAny(summary, "\r\n") {
+		return protocol.AgentMailbox{}, invalidRequest("summary must be a single line")
+	}
 	if !protocol.IsBoundedString(summary, protocol.MailboxSummaryMaximumBytes) {
 		return protocol.AgentMailbox{}, invalidRequest(fmt.Sprintf("summary must be valid UTF-8 and at most %d bytes", protocol.MailboxSummaryMaximumBytes))
 	}
@@ -965,12 +968,12 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 		}
 		requestedName = strings.TrimSpace(registration.RequestedName)
 		workspace = strings.TrimSpace(registration.Workspace)
-		if sanitizedRepository, ok := sanitizeRegistrationField(registration.Repository); ok {
+		if sanitizedRepository, ok := sanitizeRegistrationField(registration.Repository, service.redactor); ok {
 			repository = sanitizedRepository
 		} else {
 			droppedFields = append(droppedFields, "repository")
 		}
-		if sanitizedBranch, ok := sanitizeRegistrationField(registration.Branch); ok {
+		if sanitizedBranch, ok := sanitizeRegistrationField(registration.Branch, service.redactor); ok {
 			branch = sanitizedBranch
 		} else {
 			droppedFields = append(droppedFields, "branch")
@@ -1044,12 +1047,10 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 			mailbox.Workspace = workspace
 		}
 		if registration != nil {
-			previousRepository := mailbox.Repository
 			mailbox.Repository = repository
 			mailbox.Branch = branch
 			if protocol.IsLobbyMemberMailbox(mailbox) {
-				preserved := preservedAgentChannels(mailbox.Channels, previousRepository, repository)
-				mailbox.Channels = buildLobbyChannels(repository, preserved)
+				mailbox.Channels = buildLobbyChannels(repository, mailbox.Channels)
 			}
 		} else if protocol.IsLobbyMemberMailbox(mailbox) {
 			mailbox.Channels = buildLobbyChannels(mailbox.Repository, mailbox.Channels)
@@ -1157,10 +1158,10 @@ func (service *Service) ensureInstanceMailboxInState(
 	leaseRepository := ""
 	leaseBranch := ""
 	if lease, hasLease := latestWorkspaceLeaseForInstanceMailboxInState(state, instance, allocation); hasLease {
-		if sanitizedRepository, ok := sanitizeRegistrationField(repositoryNameFromWorkspaceLease(lease)); ok {
+		if sanitizedRepository, ok := sanitizeRegistrationField(repositoryNameFromWorkspaceLease(lease), service.redactor); ok {
 			leaseRepository = sanitizedRepository
 		}
-		if sanitizedBranch, ok := sanitizeRegistrationField(lease.Branch); ok {
+		if sanitizedBranch, ok := sanitizeRegistrationField(lease.Branch, service.redactor); ok {
 			leaseBranch = sanitizedBranch
 		}
 	}
@@ -1177,12 +1178,10 @@ func (service *Service) ensureInstanceMailboxInState(
 			if allocation.HarnessID != "" {
 				existing.Harness = protocol.NormalizeHarnessMailSlug(allocation.HarnessID)
 			}
-			previousRepository := existing.Repository
 			existing.Repository = leaseRepository
 			existing.Branch = leaseBranch
 			if protocol.IsLobbyMemberMailbox(existing) {
-				preserved := preservedAgentChannels(existing.Channels, previousRepository, leaseRepository)
-				existing.Channels = buildLobbyChannels(leaseRepository, instance.RoomChannels, preserved)
+				existing.Channels = buildLobbyChannels(leaseRepository, instance.RoomChannels, existing.Channels)
 			}
 			existing.PushCapable = true
 			existing.UnreadCount = countUnreadMailForMailbox(state, existing.ID)
@@ -1248,16 +1247,19 @@ func (service *Service) ensureInstanceMailboxInState(
 	return mailbox
 }
 
-func sanitizeRegistrationField(raw string) (string, bool) {
+func sanitizeRegistrationField(raw string, redactor *protocol.Redactor) (string, bool) {
 	if raw == "" {
 		return "", true
 	}
-	if !utf8.ValidString(raw) || len(raw) > protocol.IdentifierMaximumBytes || strings.ContainsRune(raw, 0) {
+	if !utf8.ValidString(raw) || len(raw) > protocol.IdentifierMaximumBytes || strings.ContainsAny(raw, "\x00\r\n") {
 		return "", false
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", true
+	}
+	if redactor.ContainsSecret(trimmed) {
+		return "", false
 	}
 	return trimmed, true
 }
@@ -1298,30 +1300,6 @@ func buildLobbyChannels(repository string, extraSets ...[]string) []string {
 	channels = append(channels, protocol.DefaultRoomChannel)
 	channels = append(channels, extras...)
 	return channels
-}
-
-func preservedAgentChannels(existingChannels []string, previousRepository string, newRepository string) []string {
-	if len(existingChannels) == 0 {
-		return nil
-	}
-	previousRepoChannel, hasPreviousRepoChannel := repositoryChannel(previousRepository)
-	newRepoChannel, hasNewRepoChannel := repositoryChannel(newRepository)
-	dropPreviousRepo := hasPreviousRepoChannel &&
-		previousRepoChannel != protocol.DefaultRoomChannel &&
-		(!hasNewRepoChannel || previousRepoChannel != newRepoChannel)
-
-	preserved := make([]string, 0, len(existingChannels))
-	for _, rawChannel := range existingChannels {
-		normalized, err := protocol.NormalizeRoomChannel(rawChannel)
-		if err != nil || normalized == protocol.DefaultRoomChannel {
-			continue
-		}
-		if dropPreviousRepo && normalized == previousRepoChannel {
-			continue
-		}
-		preserved = append(preserved, normalized)
-	}
-	return preserved
 }
 
 func latestWorkspaceLeaseForInstanceMailboxInState(

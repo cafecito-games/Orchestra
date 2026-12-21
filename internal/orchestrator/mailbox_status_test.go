@@ -105,7 +105,17 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, "feature-y", reconnectedBuilder.Branch)
 	assert.Equal(t, []string{"main", "backend", "orchestra", "qa_1"}, reconnectedBuilder.Channels)
 
-	// Reconnect in a different repository: swaps automatic repository channel while keeping agent-added channels.
+	// Reconnect across repositories: preserves explicit subscriptions even when one overlaps a visited repository.
+	explicitBilling := []string{"backend", "billing", "QA_1"}
+	_, err = service.SetStatus(
+		CallerIdentity{Kind: "orchestrator-client", ClientID: "client-repo", SessionID: "sess-repo-2"},
+		SetStatusInput{
+			Summary:  "Working on mailbox roster metadata",
+			Channels: &explicitBilling,
+		},
+	)
+	require.NoError(t, err)
+
 	service.DisconnectClientMailbox("sess-repo-2")
 	switchedRepoBuilder, err := service.RegisterClientMailbox("client-repo", "sess-repo-3", &protocol.ClientMailRegistration{
 		RequestedName: "builder",
@@ -121,7 +131,23 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 	assert.Equal(t, "Working on mailbox roster metadata", switchedRepoBuilder.Summary)
 	assert.Equal(t, "Billing", switchedRepoBuilder.Repository)
 	assert.Equal(t, "main", switchedRepoBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "qa_1"}, switchedRepoBuilder.Channels)
+	assert.Equal(t, []string{"main", "backend", "billing", "orchestra", "qa_1"}, switchedRepoBuilder.Channels)
+
+	service.DisconnectClientMailbox("sess-repo-3")
+	movedAgainBuilder, err := service.RegisterClientMailbox("client-repo", "sess-repo-4", &protocol.ClientMailRegistration{
+		RequestedName: "builder",
+		Host:          "fabrica",
+		Harness:       "claude-code",
+		Workspace:     "/workspaces/Core",
+		Repository:    "Core",
+		Branch:        "release",
+		PushCapable:   true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, withRepo.ID, movedAgainBuilder.ID)
+	assert.Equal(t, "Core", movedAgainBuilder.Repository)
+	assert.Equal(t, "release", movedAgainBuilder.Branch)
+	assert.Equal(t, []string{"main", "backend", "billing", "core", "orchestra", "qa_1"}, movedAgainBuilder.Channels)
 
 	// Verify ListMailboxes and /api/mail/agents return all new fields.
 	listed, err := service.ListMailboxes(ListMailboxesInput{})
@@ -133,9 +159,9 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "Working on mailbox roster metadata", listedBuilder.Summary)
-	assert.Equal(t, "Billing", listedBuilder.Repository)
-	assert.Equal(t, "main", listedBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "qa_1"}, listedBuilder.Channels)
+	assert.Equal(t, "Core", listedBuilder.Repository)
+	assert.Equal(t, "release", listedBuilder.Branch)
+	assert.Equal(t, []string{"main", "backend", "billing", "core", "orchestra", "qa_1"}, listedBuilder.Channels)
 
 	server := httptest.NewServer(service.Handler())
 	defer server.Close()
@@ -156,9 +182,9 @@ func TestClientMailboxRegistrationMetadataChannelsAndReconnect(t *testing.T) {
 		}
 	}
 	assert.Equal(t, "Working on mailbox roster metadata", apiBuilder.Summary)
-	assert.Equal(t, "Billing", apiBuilder.Repository)
-	assert.Equal(t, "main", apiBuilder.Branch)
-	assert.Equal(t, []string{"main", "backend", "billing", "qa_1"}, apiBuilder.Channels)
+	assert.Equal(t, "Core", apiBuilder.Repository)
+	assert.Equal(t, "release", apiBuilder.Branch)
+	assert.Equal(t, []string{"main", "backend", "billing", "core", "orchestra", "qa_1"}, apiBuilder.Channels)
 }
 
 func TestClientMailboxRegistrationMalformedFieldsDroppedAndLoggedOnce(t *testing.T) {
@@ -209,6 +235,30 @@ func TestClientMailboxRegistrationMalformedFieldsDroppedAndLoggedOnce(t *testing
 			expectedRepository: "",
 			expectedBranch:     "",
 			expectedLogFields:  []string{"repository", "branch"},
+		},
+		{
+			name:               "credential-shaped branch is dropped and never published",
+			repository:         "Orchestra",
+			branch:             "feature/sk-ant-api03-1234567890abcdef",
+			expectedRepository: "Orchestra",
+			expectedBranch:     "",
+			expectedLogFields:  []string{"branch"},
+		},
+		{
+			name:               "configured hub secret in repository is dropped and never published",
+			repository:         "repo-malformed-reg-token",
+			branch:             "main",
+			expectedRepository: "",
+			expectedBranch:     "main",
+			expectedLogFields:  []string{"repository"},
+		},
+		{
+			name:               "newline in branch is dropped",
+			repository:         "Orchestra",
+			branch:             "feature\ninjected",
+			expectedRepository: "Orchestra",
+			expectedBranch:     "",
+			expectedLogFields:  []string{"branch"},
 		},
 	}
 
@@ -433,6 +483,8 @@ func TestSetStatusValidationAndFailClosedContract(t *testing.T) {
 	}{
 		{name: "empty summary", input: SetStatusInput{Summary: ""}},
 		{name: "whitespace summary", input: SetStatusInput{Summary: "   \t\n  "}},
+		{name: "multiline summary with LF", input: SetStatusInput{Summary: "Reviewing changes\nWaiting for approval"}},
+		{name: "multiline summary with CR", input: SetStatusInput{Summary: "Reviewing changes\rWaiting for approval"}},
 		{name: "summary over 280 ASCII bytes", input: SetStatusInput{Summary: strings.Repeat("a", protocol.MailboxSummaryMaximumBytes+1)}},
 		{name: "summary over 280 UTF-8 bytes", input: SetStatusInput{Summary: strings.Repeat("é", (protocol.MailboxSummaryMaximumBytes/2)+1)}},
 		{name: "summary invalid UTF-8", input: SetStatusInput{Summary: "bad-\xff-utf8"}},
