@@ -151,7 +151,10 @@ func (service *Service) RegisterClientMailbox(
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		nowText := service.nowUTC()
 		var droppedFields []string
-		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, mutation, clientID, sessionID, registration, nowText)
+		if mailbox.Status == "online" {
+			service.postLobbyJoinInState(state, mutation, &mailbox, nowText)
+		}
 		if len(droppedFields) > 0 {
 			fieldsCopy := slices.Clone(droppedFields)
 			mutation.OnCommit(func() {
@@ -206,6 +209,7 @@ func (service *Service) DisconnectClientMailbox(sessionID string) {
 		for mailboxID, mailbox := range state.Mailboxes {
 			if mailbox.Kind == "mcp-session" && mailbox.SessionID == sessionID && mailbox.Status == "online" {
 				mailbox.Status = "offline"
+				mailbox.LobbyOfflineAt = nowText
 				mailbox.UpdatedAt = nowText
 				mailbox.LastSeenAt = nowText
 				state.Mailboxes[mailboxID] = mailbox
@@ -939,12 +943,13 @@ func (service *Service) upsertClientMailboxInState(
 	registration *protocol.ClientMailRegistration,
 	nowText string,
 ) protocol.AgentMailbox {
-	mailbox, _ := service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+	mailbox, _ := service.upsertClientMailboxWithWarningsInState(state, nil, clientID, sessionID, registration, nowText)
 	return mailbox
 }
 
 func (service *Service) upsertClientMailboxWithWarningsInState(
 	state *store.State,
+	mutation *store.Mutation,
 	clientID string,
 	sessionID string,
 	registration *protocol.ClientMailRegistration,
@@ -1026,7 +1031,11 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 
 	if existingID != "" {
 		mailbox := state.Mailboxes[existingID]
+		if now, ok := protocol.ParseTimestamp(nowText); ok && isMailboxPastLobbyGracePeriod(mailbox, now, service.lobbyPresenceGracePeriod) {
+			service.postLobbyLeaveInState(state, mutation, &mailbox, nowText)
+		}
 		mailbox.Status = "online"
+		mailbox.LobbyOfflineAt = ""
 		mailbox.ClientID = clientID
 		mailbox.SessionID = sessionID
 		if registration != nil && strings.TrimSpace(registration.Host) != "" && !mailbox.CustomHandle {
@@ -1158,6 +1167,16 @@ func (service *Service) ensureInstanceMailboxInState(
 	allocation protocol.InstanceAllocation,
 	nowText string,
 ) protocol.AgentMailbox {
+	return service.ensureInstanceMailboxWithMutationInState(state, nil, instance, allocation, nowText)
+}
+
+func (service *Service) ensureInstanceMailboxWithMutationInState(
+	state *store.State,
+	mutation *store.Mutation,
+	instance protocol.AgentInstance,
+	allocation protocol.InstanceAllocation,
+	nowText string,
+) protocol.AgentMailbox {
 	leaseRepository := ""
 	leaseBranch := ""
 	if lease, hasLease := latestWorkspaceLeaseForInstanceMailboxInState(state, instance, allocation); hasLease {
@@ -1191,6 +1210,9 @@ func (service *Service) ensureInstanceMailboxInState(
 			existing.UpdatedAt = nowText
 			existing.LastSeenAt = nowText
 			state.Mailboxes[mailboxID] = existing
+			if existing.Status == "released" && existing.LobbyJoinedAt != "" {
+				service.postLobbyLeaveInState(state, mutation, &existing, nowText)
+			}
 			return existing
 		}
 	}
@@ -1378,12 +1400,21 @@ func (service *Service) syncInstanceMailboxInState(
 	instanceID string,
 	nowText string,
 ) {
+	service.syncInstanceMailboxWithMutationInState(state, nil, instanceID, nowText)
+}
+
+func (service *Service) syncInstanceMailboxWithMutationInState(
+	state *store.State,
+	mutation *store.Mutation,
+	instanceID string,
+	nowText string,
+) {
 	instance, exists := state.Instances[instanceID]
 	if !exists {
 		return
 	}
 	allocation, _ := state.LatestAllocationForInstance(instanceID)
-	service.ensureInstanceMailboxInState(state, instance, allocation, nowText)
+	service.ensureInstanceMailboxWithMutationInState(state, mutation, instance, allocation, nowText)
 }
 
 func (service *Service) enqueuePendingInstanceMailWakeInState(

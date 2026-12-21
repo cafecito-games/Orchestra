@@ -46,6 +46,9 @@ const (
 	MinimumTaskClaimTTLSeconds = 1
 	DefaultTaskClaimTTLSeconds = 60
 	MaximumTaskClaimTTLSeconds = 300
+
+	RoomMessageKindPresence = "presence"
+	RoomAuthorKindSystem    = "system"
 )
 
 var (
@@ -71,8 +74,9 @@ var (
 	InstanceCreatorKinds        = []string{"operator", "run", "orchestrator-client"}
 	InstanceLifecycleOperations = []string{"create", "release", "renew", "reconfigure"}
 	TaskMessageKinds            = []string{"progress", "question", "guidance", "blocker", "result"}
-	RoomMessageKinds            = []string{"finding", "contract", "decision", "gotcha", "guidance", "question", "answer"}
-	RoomAuthorKinds             = []string{"task", "orchestrator", "operator"}
+	PostableRoomMessageKinds    = []string{"finding", "contract", "decision", "gotcha", "guidance", "question", "answer"}
+	RoomMessageKinds            = []string{"finding", "contract", "decision", "gotcha", "guidance", "question", "answer", RoomMessageKindPresence}
+	RoomAuthorKinds             = []string{"task", "orchestrator", "operator", RoomAuthorKindSystem}
 	ArtifactKinds               = []string{"patch", "report", "test-results", "log", "image", "other"}
 )
 

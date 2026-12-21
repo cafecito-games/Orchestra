@@ -130,8 +130,11 @@ func (service *Service) ScheduleMessage(caller CallerIdentity, input ScheduleMes
 		if roomKind == "" {
 			roomKind = "guidance"
 		}
-		if !slices.Contains(protocol.RoomMessageKinds, roomKind) {
-			return ScheduleMessageResult{}, invalidRequest("kind must be one of " + strings.Join(protocol.RoomMessageKinds, ", "))
+		if roomKind == protocol.RoomMessageKindPresence {
+			return ScheduleMessageResult{}, invalidRequest("presence room messages can only be posted by the hub")
+		}
+		if !slices.Contains(protocol.PostableRoomMessageKinds, roomKind) {
+			return ScheduleMessageResult{}, invalidRequest("kind must be one of " + strings.Join(protocol.PostableRoomMessageKinds, ", "))
 		}
 		topic := strings.TrimSpace(input.Topic)
 		if !protocol.IsBoundedString(topic, protocol.RoomTopicMaximumBytes) {

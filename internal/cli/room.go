@@ -107,7 +107,7 @@ func runRoomPost(
 	flagSet.SetOutput(standardError)
 	connection := registerOperatorFlags(flagSet, lookupEnvironment)
 	channel := flagSet.String("channel", "", "Optional room sub-channel name (default \"main\")")
-	kind := flagSet.String("kind", "guidance", "Room message kind ("+strings.Join(protocol.RoomMessageKinds, ", ")+")")
+	kind := flagSet.String("kind", "guidance", "Room message kind ("+strings.Join(protocol.PostableRoomMessageKinds, ", ")+")")
 	topic := flagSet.String("topic", "", "Optional short topic summary")
 	var mentions cliStringSliceFlag
 	flagSet.Var(&mentions, "mention", "Optional @handle, @#channel, or @all mention target (repeatable)")
