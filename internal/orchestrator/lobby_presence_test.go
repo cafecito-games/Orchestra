@@ -160,6 +160,69 @@ func TestLobbyPresence_MCPJoinFlapLeaveAndRejoin(t *testing.T) {
 	assert.Contains(t, entries[2].Body, "main")
 }
 
+func TestLobbyPresence_ReconnectAfterGraceExpirationBeforeSweep(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	clock := newControllableClock(time.Date(2026, 12, 21, 12, 30, 0, 0, time.UTC))
+	gracePeriod := 60 * time.Second
+
+	service, err := NewService(ServiceOptions{
+		Mode:                       ServiceModeOrchestrator,
+		Store:                      openedStore,
+		Token:                      "reconnect-after-expiry-secret",
+		Now:                        clock.Now,
+		LobbyPresenceGracePeriod:   gracePeriod,
+		LobbyPresenceCheckInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	defer service.Close()
+
+	initial, err := service.RegisterClientMailbox("client-delayed", "sess-delayed-1", &protocol.ClientMailRegistration{
+		RequestedName: "delayed",
+		Host:          "macbook",
+		Repository:    "Orchestra",
+		Branch:        "main",
+	})
+	require.NoError(t, err)
+	require.Len(t, readOperatorLobbyPresenceMessages(t, service), 1)
+
+	clock.Advance(5 * time.Second)
+	service.DisconnectClientMailbox("sess-delayed-1")
+
+	// Advance past the 60s grace period without running the periodic sweep, then reconnect.
+	clock.Advance(61 * time.Second)
+	reconnected, err := service.RegisterClientMailbox("client-delayed", "sess-delayed-2", &protocol.ClientMailRegistration{
+		RequestedName: "delayed",
+		Host:          "macbook",
+		Repository:    "Orchestra",
+		Branch:        "feat-after-expiry",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, initial.ID, reconnected.ID)
+	assert.Equal(t, "online", reconnected.Status)
+	assert.Equal(t, clock.Now().Format(time.RFC3339Nano), reconnected.LobbyJoinedAt)
+	assert.Empty(t, reconnected.LobbyOfflineAt)
+
+	// Reconnection must flush the overdue leave and emit a fresh join in order.
+	entries := readOperatorLobbyPresenceMessages(t, service)
+	require.Len(t, entries, 3)
+	assert.Equal(t, "join", entries[0].Labels["event"])
+	assert.Equal(t, "leave", entries[1].Labels["event"])
+	assert.Equal(t, initial.ID, entries[1].Labels["mailbox"])
+	assert.Contains(t, entries[1].Body, "delayed@macbook left")
+	assert.Equal(t, "join", entries[2].Labels["event"])
+	assert.Equal(t, initial.ID, entries[2].Labels["mailbox"])
+	assert.Contains(t, entries[2].Body, "delayed@macbook")
+	assert.Contains(t, entries[2].Body, "feat-after-expiry")
+
+	// A subsequent sweep must not emit another leave for the now-online mailbox.
+	clock.Advance(5 * time.Second)
+	assert.Equal(t, 0, service.processExpiredLobbyPresence())
+	assert.Len(t, readOperatorLobbyPresenceMessages(t, service), 3)
+}
+
 func TestLobbyPresence_TimerLoopDrivesLeavesInBothModes(t *testing.T) {
 	modes := []struct {
 		name string

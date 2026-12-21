@@ -151,7 +151,7 @@ func (service *Service) RegisterClientMailbox(
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		nowText := service.nowUTC()
 		var droppedFields []string
-		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, mutation, clientID, sessionID, registration, nowText)
 		if mailbox.Status == "online" {
 			service.postLobbyJoinInState(state, mutation, &mailbox, nowText)
 		}
@@ -943,12 +943,13 @@ func (service *Service) upsertClientMailboxInState(
 	registration *protocol.ClientMailRegistration,
 	nowText string,
 ) protocol.AgentMailbox {
-	mailbox, _ := service.upsertClientMailboxWithWarningsInState(state, clientID, sessionID, registration, nowText)
+	mailbox, _ := service.upsertClientMailboxWithWarningsInState(state, nil, clientID, sessionID, registration, nowText)
 	return mailbox
 }
 
 func (service *Service) upsertClientMailboxWithWarningsInState(
 	state *store.State,
+	mutation *store.Mutation,
 	clientID string,
 	sessionID string,
 	registration *protocol.ClientMailRegistration,
@@ -1030,6 +1031,9 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 
 	if existingID != "" {
 		mailbox := state.Mailboxes[existingID]
+		if now, ok := protocol.ParseTimestamp(nowText); ok && isMailboxPastLobbyGracePeriod(mailbox, now, service.lobbyPresenceGracePeriod) {
+			service.postLobbyLeaveInState(state, mutation, &mailbox, nowText)
+		}
 		mailbox.Status = "online"
 		mailbox.LobbyOfflineAt = ""
 		mailbox.ClientID = clientID
