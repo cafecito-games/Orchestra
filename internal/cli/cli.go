@@ -79,6 +79,8 @@ func Run(
 		return runSchedules(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "room":
 		return runRoom(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
+	case "lobby":
+		return runLobby(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "mail":
 		return runMail(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "approvals":
@@ -123,6 +125,7 @@ Operator Commands:
   token       Issue, list, or revoke narrowed scoped access grant tokens (token create|list|revoke)
   schedules   List or cancel durable scheduled room and mail deliveries
   room        Read, post, nudge, or locate a thread's shared blackboard room
+  lobby       Read, follow, list members of, or post to the shared lobby chat room
   mail        List <handle>@<host> agent mailboxes, send or read agent mail, and rename handles
   approvals   List worker permission requests
   approve     Approve a pending worker permission request

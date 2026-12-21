@@ -145,10 +145,6 @@ func runRoomPost(
 
 	threadID := flagSet.Arg(0)
 	body := flagSet.Arg(1)
-	effectiveKey := strings.TrimSpace(*idempotencyKey)
-	if effectiveKey == "" {
-		effectiveKey = protocol.NewIdentifier("cli")
-	}
 
 	var parsedLabels map[string]string
 	if len(rawLabels.values) > 0 {
@@ -164,7 +160,7 @@ func runRoomPost(
 	}
 
 	requestBody := orchestrator.PostRoomMessageInput{
-		IdempotencyKey: effectiveKey,
+		IdempotencyKey: strings.TrimSpace(*idempotencyKey),
 		Channel:        strings.TrimSpace(*channel),
 		Kind:           *kind,
 		Topic:          *topic,
@@ -196,15 +192,8 @@ func runRoomPost(
 		requestBody.SupersedesSequence = &sequence
 	}
 
-	var result orchestrator.PostRoomMessageResult
-	if err := connection.requestJSON(
-		operationContext,
-		http.MethodPost,
-		"/api/threads/"+url.PathEscape(threadID)+"/room/messages",
-		nil,
-		requestBody,
-		&result,
-	); err != nil {
+	result, err := postRoomMessage(operationContext, connection, threadID, requestBody)
+	if err != nil {
 		fmt.Fprintf(standardError, "orchestra room post: %v\n", err)
 		return 1
 	}
@@ -326,32 +315,14 @@ func runRoomRead(
 	threadID := flagSet.Arg(0)
 	trimmedChannel := strings.TrimSpace(*channel)
 
-	query := url.Values{}
-	if trimmedChannel != "" {
-		query.Set("channel", trimmedChannel)
-	}
-	if *afterSequence > 0 {
-		query.Set("after", strconv.FormatInt(*afterSequence, 10))
-	}
-	if *limit > 0 {
-		query.Set("limit", strconv.Itoa(*limit))
-	}
-	for _, kind := range kinds.values {
-		query.Add("kind", kind)
-	}
-	for _, labelExpr := range labelFilters.values {
-		query.Add("label", labelExpr)
-	}
-
-	var result orchestrator.ReadRoomResult
-	if err := connection.requestJSON(
-		operationContext,
-		http.MethodGet,
-		"/api/threads/"+url.PathEscape(threadID)+"/room",
-		query,
-		nil,
-		&result,
-	); err != nil {
+	result, err := fetchRoomMessages(operationContext, connection, threadID, roomReadRequestOptions{
+		Channel:       trimmedChannel,
+		AfterSequence: *afterSequence,
+		Limit:         *limit,
+		Kinds:         kinds.values,
+		Labels:        labelFilters.values,
+	})
+	if err != nil {
 		fmt.Fprintf(standardError, "orchestra room read: %v\n", err)
 		return 1
 	}
@@ -376,14 +347,6 @@ func runRoomRead(
 		writer := tabwriter.NewWriter(standardOutput, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(writer, "SEQ\tCHANNEL\tKIND\tAUTHOR\tMENTIONS\tTOPIC\tBODY\tCREATED")
 		for _, entry := range result.Messages {
-			bodyDisplay := compactLine(entry.Body, 64)
-			if len(entry.Blocks) > 0 {
-				var summaries []string
-				for _, block := range entry.Blocks {
-					summaries = append(summaries, protocol.FormatStructuredBlockSummary(block))
-				}
-				bodyDisplay = strings.TrimSpace(bodyDisplay + " " + strings.Join(summaries, " "))
-			}
 			fmt.Fprintf(
 				writer,
 				"%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -393,7 +356,7 @@ func runRoomRead(
 				formatRoomAuthor(entry.Author),
 				formatRoomMentions(entry.Mentions),
 				defaultIfEmpty(compactLine(entry.Topic, 28), "-"),
-				bodyDisplay,
+				formatRoomMessageBody(entry, 64),
 				entry.CreatedAt,
 			)
 		}
@@ -583,42 +546,18 @@ func runRoomTail(
 	threadID := flagSet.Arg(0)
 	trimmedChannel := strings.TrimSpace(*channel)
 	trimmedMentions := strings.TrimSpace(*mentions)
-	hasAfter := afterExplicit
-	currentAfter := *afterSequence
-	currentCursor := strings.TrimSpace(*eventCursor)
 	printedHeader := false
 
-	for {
-		if operationContext.Err() != nil {
-			return 0
-		}
-		result, err := fetchRoomWaitSlice(
-			operationContext,
-			connection,
-			threadID,
-			hasAfter,
-			currentAfter,
-			currentCursor,
-			trimmedChannel,
-			kinds.values,
-			labelFilters.values,
-			trimmedMentions,
-			0,
-			protocol.MaximumWaitMilliseconds,
-		)
-		if err != nil {
-			if operationContext.Err() != nil {
-				return 0
-			}
-			fmt.Fprintf(standardError, "orchestra room tail: %v\n", err)
-			return 1
-		}
-		hasAfter = true
-		currentAfter = result.ThroughSequence
-		if result.EventCursor != "" {
-			currentCursor = result.EventCursor
-		}
-
+	err := streamRoomActivity(operationContext, connection, roomStreamOptions{
+		ThreadID:      threadID,
+		HasAfter:      afterExplicit,
+		AfterSequence: *afterSequence,
+		EventCursor:   strings.TrimSpace(*eventCursor),
+		Channel:       trimmedChannel,
+		Kinds:         kinds.values,
+		Labels:        labelFilters.values,
+		Mentions:      trimmedMentions,
+	}, func(result orchestrator.WaitRoomResult) error {
 		for _, message := range result.Messages {
 			if *connection.asJSON {
 				messageCopy := message
@@ -629,8 +568,7 @@ func runRoomTail(
 					EventCursor:     result.EventCursor,
 					Message:         &messageCopy,
 				}); encodeErr != nil {
-					fmt.Fprintf(standardError, "orchestra room tail: %v\n", encodeErr)
-					return 1
+					return encodeErr
 				}
 				continue
 			}
@@ -662,8 +600,7 @@ func runRoomTail(
 					EventCursor:     result.EventCursor,
 					Event:           &eventCopy,
 				}); encodeErr != nil {
-					fmt.Fprintf(standardError, "orchestra room tail: %v\n", encodeErr)
-					return 1
+					return encodeErr
 				}
 				continue
 			}
@@ -680,7 +617,150 @@ func runRoomTail(
 				event.OccurredAt,
 			)
 		}
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(standardError, "orchestra room tail: %v\n", err)
+		return 1
 	}
+	return 0
+}
+
+type roomReadRequestOptions struct {
+	Channel       string
+	AfterSequence int64
+	Limit         int
+	Kinds         []string
+	Labels        []string
+}
+
+func fetchRoomMessages(
+	operationContext context.Context,
+	connection operatorConnectionFlags,
+	threadID string,
+	options roomReadRequestOptions,
+) (orchestrator.ReadRoomResult, error) {
+	query := url.Values{}
+	if options.Channel != "" {
+		query.Set("channel", options.Channel)
+	}
+	if options.AfterSequence > 0 {
+		query.Set("after", strconv.FormatInt(options.AfterSequence, 10))
+	}
+	if options.Limit > 0 {
+		query.Set("limit", strconv.Itoa(options.Limit))
+	}
+	for _, kind := range options.Kinds {
+		query.Add("kind", kind)
+	}
+	for _, labelExpression := range options.Labels {
+		query.Add("label", labelExpression)
+	}
+
+	var result orchestrator.ReadRoomResult
+	err := connection.requestJSON(
+		operationContext,
+		http.MethodGet,
+		"/api/threads/"+url.PathEscape(threadID)+"/room",
+		query,
+		nil,
+		&result,
+	)
+	return result, err
+}
+
+func postRoomMessage(
+	operationContext context.Context,
+	connection operatorConnectionFlags,
+	threadID string,
+	input orchestrator.PostRoomMessageInput,
+) (orchestrator.PostRoomMessageResult, error) {
+	if strings.TrimSpace(input.IdempotencyKey) == "" {
+		input.IdempotencyKey = protocol.NewIdentifier("cli")
+	}
+	var result orchestrator.PostRoomMessageResult
+	err := connection.requestJSON(
+		operationContext,
+		http.MethodPost,
+		"/api/threads/"+url.PathEscape(threadID)+"/room/messages",
+		nil,
+		input,
+		&result,
+	)
+	return result, err
+}
+
+type roomStreamOptions struct {
+	ThreadID      string
+	HasAfter      bool
+	AfterSequence int64
+	EventCursor   string
+	Channel       string
+	Kinds         []string
+	Labels        []string
+	Mentions      string
+}
+
+func streamRoomActivity(
+	operationContext context.Context,
+	connection operatorConnectionFlags,
+	options roomStreamOptions,
+	onResult func(orchestrator.WaitRoomResult) error,
+) error {
+	hasAfter := options.HasAfter
+	currentAfter := options.AfterSequence
+	currentCursor := options.EventCursor
+
+	for {
+		if operationContext.Err() != nil {
+			return nil
+		}
+		result, err := fetchRoomWaitSlice(
+			operationContext,
+			connection,
+			options.ThreadID,
+			hasAfter,
+			currentAfter,
+			currentCursor,
+			options.Channel,
+			options.Kinds,
+			options.Labels,
+			options.Mentions,
+			0,
+			protocol.MaximumWaitMilliseconds,
+		)
+		if err != nil {
+			if operationContext.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		hasAfter = true
+		currentAfter = result.ThroughSequence
+		if result.EventCursor != "" {
+			currentCursor = result.EventCursor
+		}
+		if handleErr := onResult(result); handleErr != nil {
+			return handleErr
+		}
+	}
+}
+
+func formatRoomMessageBody(entry protocol.RoomMessage, maximumLength int) string {
+	bodyDisplay := entry.Body
+	if maximumLength > 0 {
+		bodyDisplay = compactLine(bodyDisplay, maximumLength)
+	} else {
+		bodyDisplay = strings.TrimSpace(bodyDisplay)
+	}
+	if len(entry.Blocks) > 0 {
+		summaries := make([]string, 0, len(entry.Blocks))
+		for _, block := range entry.Blocks {
+			summaries = append(summaries, protocol.FormatStructuredBlockSummary(block))
+		}
+		bodyDisplay = strings.TrimSpace(bodyDisplay + " " + strings.Join(summaries, " "))
+	}
+	return bodyDisplay
 }
 
 func fetchRoomWaitSlice(
@@ -744,14 +824,6 @@ func writeRoomWaitText(output io.Writer, threadID string, requestedChannel strin
 		writer := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(writer, "SEQ\tCHANNEL\tKIND\tAUTHOR\tMENTIONS\tTOPIC\tBODY\tCREATED")
 		for _, entry := range result.Messages {
-			bodyDisplay := compactLine(entry.Body, 64)
-			if len(entry.Blocks) > 0 {
-				var summaries []string
-				for _, block := range entry.Blocks {
-					summaries = append(summaries, protocol.FormatStructuredBlockSummary(block))
-				}
-				bodyDisplay = strings.TrimSpace(bodyDisplay + " " + strings.Join(summaries, " "))
-			}
 			fmt.Fprintf(
 				writer,
 				"%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -761,7 +833,7 @@ func writeRoomWaitText(output io.Writer, threadID string, requestedChannel strin
 				formatRoomAuthor(entry.Author),
 				formatRoomMentions(entry.Mentions),
 				defaultIfEmpty(compactLine(entry.Topic, 28), "-"),
-				bodyDisplay,
+				formatRoomMessageBody(entry, 64),
 				entry.CreatedAt,
 			)
 		}
