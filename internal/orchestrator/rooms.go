@@ -2868,28 +2868,24 @@ func (service *Service) pushLobbyDoorbells(
 		protocol.TruncateUTF8Head(message.Body, 160),
 	)
 
-	now := service.now()
-	var streamHead int64
-	authorizedSessions := make([]*orchestratorClientSession, 0, len(targetSessions))
-	_ = service.store.Read(func(state *store.State) error {
-		streamHead = state.EventStreams[protocol.LobbyThreadID].Head
-		for _, session := range targetSessions {
-			if !service.isCurrentOrchestratorSession(session) {
-				continue
-			}
-			if !sessionCanReadLobbyChannelInState(state, session, message.Channel, now) {
-				continue
-			}
-			authorizedSessions = append(authorizedSessions, session)
-		}
-		return nil
-	})
-
-	occurredAt := service.nowUTC()
-	for _, session := range authorizedSessions {
+	for _, session := range targetSessions {
 		if !service.isCurrentOrchestratorSession(session) {
 			continue
 		}
+		var streamHead int64
+		authorized := false
+		readErr := service.store.Read(func(state *store.State) error {
+			if !sessionCanReadLobbyChannelInState(state, session, message.Channel, service.now()) {
+				return nil
+			}
+			streamHead = state.EventStreams[protocol.LobbyThreadID].Head
+			authorized = true
+			return nil
+		})
+		if readErr != nil || !authorized || !service.isCurrentOrchestratorSession(session) {
+			continue
+		}
+		occurredAt := service.nowUTC()
 		notification := &protocol.DoorbellNotification{
 			ThreadID:        protocol.LobbyThreadID,
 			ThreadTitle:     threadTitle,

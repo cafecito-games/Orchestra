@@ -1239,4 +1239,55 @@ func TestLobbyNotifications_SessionReplacementAndPostCommitRevocationDoNotLeak(t
 
 	service.pushLobbyDoorbells("Lobby", orchestraMessage, []*orchestratorClientSession{capturedRevocableSession})
 	assert.Empty(t, revocableSession.drainDoorbells(100*time.Millisecond), "session whose grant was revoked before delivery must not receive doorbell")
+
+	// 4. Revoking the second recipient's grant while the first recipient's write is blocked suppresses the second delivery.
+	secondGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+		Label: "mid-delivery-revoke",
+		Scope: protocol.AccessGrantScope{
+			Operations:   []string{protocol.AccessOpRead},
+			ThreadIDs:    []string{protocol.LobbyThreadID},
+			RoomChannels: []string{"orchestra"},
+		},
+	})
+	require.NoError(t, err)
+
+	firstSession := connectTestLobbySession(t, server, "lobby-notify-secret", "client-seq-1", "sess-seq-1", &protocol.ClientMailRegistration{
+		RequestedName: "seq-first",
+		Host:          "fabrica",
+		Repository:    "orchestra",
+		PushCapable:   true,
+	})
+	secondSession := connectTestLobbySession(t, server, secondGrant.Token, "client-seq-2", "sess-seq-2", &protocol.ClientMailRegistration{
+		RequestedName: "seq-second",
+		Host:          "fabrica",
+		Repository:    "orchestra",
+		PushCapable:   true,
+	})
+
+	service.clientsMutex.RLock()
+	capturedFirst := service.clients["sess-seq-1"]
+	capturedSecond := service.clients["sess-seq-2"]
+	service.clientsMutex.RUnlock()
+	require.NotNil(t, capturedFirst)
+	require.NotNil(t, capturedSecond)
+
+	// Block the first recipient's send on its write mutex, start sequential delivery,
+	// revoke the second recipient's grant while the first send is stalled, then unblock.
+	capturedFirst.writeMutex.Lock()
+	deliveryDone := make(chan struct{})
+	go func() {
+		defer close(deliveryDone)
+		service.pushLobbyDoorbells("Lobby", orchestraMessage, []*orchestratorClientSession{capturedFirst, capturedSecond})
+	}()
+
+	// Wait briefly for pushLobbyDoorbells to reach capturedFirst.send, then revoke secondGrant before unblocking.
+	time.Sleep(30 * time.Millisecond)
+	_, err = service.RevokeAccessGrant(operatorCaller, secondGrant.Grant.ID)
+	require.NoError(t, err)
+	capturedFirst.writeMutex.Unlock()
+
+	<-deliveryDone
+	firstDoorbell := firstSession.waitForDoorbell(t, 2*time.Second)
+	assert.Contains(t, firstDoorbell.Summary, "Sensitive orchestra message")
+	assert.Empty(t, secondSession.drainDoorbells(100*time.Millisecond), "second recipient revoked during earlier stalled send must not receive doorbell")
 }
