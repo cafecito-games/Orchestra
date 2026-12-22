@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	ConversationIDPattern        = "^conv-[0-9a-f]{16}$"
 	MailHandleMaximumBytes       = 64
 	MailHostMaximumBytes         = 64
 	MailAddressMaximumBytes      = MailHandleMaximumBytes + 1 + MailHostMaximumBytes
@@ -59,6 +60,7 @@ type AgentMailbox struct {
 }
 
 type MailMessage struct {
+	ConversationID  string            `json:"conversationId,omitempty"`
 	ID              string            `json:"id"`
 	Sequence        int64             `json:"sequence"`
 	SourceKey       string            `json:"sourceKey"`

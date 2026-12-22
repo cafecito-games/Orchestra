@@ -1109,6 +1109,9 @@ func (bridge *Bridge) emitMailNotification(notification protocol.MailNotificatio
 		"to":          notification.MailboxAddress,
 		"occurred_at": notification.OccurredAt,
 	}
+	if notification.Message.ConversationID != "" {
+		meta["conversation_id"] = notification.Message.ConversationID
+	}
 	if notification.Message.Subject != "" {
 		meta["subject"] = notification.Message.Subject
 	}
