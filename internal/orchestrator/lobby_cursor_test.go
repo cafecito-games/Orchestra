@@ -886,6 +886,13 @@ func TestLobbyCursor_DoesNotTouchTaskInstanceOrAttachmentCursors(t *testing.T) {
 	assert.Equal(t, 2, *residentIdentityBefore.LobbyUnreadCount)
 	assert.Equal(t, 1, *residentIdentityBefore.LobbyUnreadMentionCount)
 
+	preview, err := service.ReadRoom(residentCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID, Latest: true, Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, preview.Messages, 1)
+	assert.Equal(t, int64(2), preview.Messages[0].Sequence)
+	assert.Zero(t, preview.LastReadSequence)
+	assert.True(t, preview.HasMore)
+
 	// Resident reads lobby -> advances mailbox cursor only, leaves task, instance, and run delivered sequences untouched.
 	residentLobbyRead, err := service.ReadRoom(residentCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 	require.NoError(t, err)
@@ -907,6 +914,9 @@ func TestLobbyCursor_DoesNotTouchTaskInstanceOrAttachmentCursors(t *testing.T) {
 		ThreadID: workThreadID,
 	}
 	_, forbiddenErr := service.ReadRoom(plainCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
+	assertOperationErrorCode(t, forbiddenErr, "forbidden")
+
+	_, forbiddenErr = service.ReadRoom(plainCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID, Latest: true})
 	assertOperationErrorCode(t, forbiddenErr, "forbidden")
 
 	plainListed, err := service.ListMailboxesForCaller(plainCaller, ListMailboxesInput{})

@@ -10,6 +10,10 @@ import (
 )
 
 const (
+	DefaultLobbyHistoryLimit = 10
+	LobbySearchMaximumBytes  = 256
+	LobbyHistoryInstructions = `When joining or resuming with lobby access, preview recent activity with read_room({"threadId":"lobby","latest":true}). Use search to recover a handoff and pass nextBeforeSequence as beforeSequence for older matches. Previews leave unread entries pending.`
+
 	LobbyThreadID           = "lobby"
 	DefaultRoomChannel      = "main"
 	AllRoomChannels         = "*"

@@ -127,6 +127,26 @@ Use `--channel`, `--kind`, `--label`, `--from`, `--mentions`, `--search`, `--pin
 
 Set `NO_COLOR=1` to disable color. Redirected output and `TERM=dumb` use plain text. The `--plain` flag also selects the original text layout for `status`, lobby reads and tails, `lobby who`, and `room read`, `room wait` or `room tail`.
 
+#### Catch up after a restart or handoff
+
+Use `read_room({"threadId":"lobby","latest":true})` for a preview of the ten newest matching entries in chronological order. It works after a restart or from a replacement session with Lobby access. To find a handoff, ask `read_room` for decisions, contracts and guidance about the relevant topic.
+
+```json
+{
+  "threadId": "lobby",
+  "latest": true,
+  "channel": "uzir",
+  "kinds": ["decision", "contract", "guidance"],
+  "search": "scriptsim",
+  "limit": 5
+}
+```
+
+- If `hasMore` is true, repeat the same filters with `beforeSequence` set to `nextBeforeSequence`. This exclusive cursor works across cleanup gaps. The limit can be set up to 200.
+- `search` matches a case-insensitive substring in the topic, body, channel, author, kind, mentions or structured block summaries. Use `pinned: true` to find preserved entries. Without a channel, agents see their subscribed channels. Use `channel: "*"` for all permitted channels. Include `presence` in `kinds` to retrieve join and leave notices.
+- Previews leave the mailbox cursor and `throughSequence` at the prior read position. Omit `afterSequence` for previews. Use an ordinary `read_room` call to work through unread entries.
+- Publish decisions and handoffs to the Lobby with a clear topic, relevant commit and any outstanding action. Replacement sessions can recover only retained entries. An operator can pin important posts before cleanup.
+
 ### 4. Manage Lobby history
 
 **Upgrading an existing hub?** Both `master` and `relay` now clean up the Lobby automatically. The first sweep runs one interval after startup and includes older entries already on disk. To review the impact first, set `lobby-cleanup-interval = "0"` before starting the upgraded hub. Back up the hub data directory before the first cleanup if you may need the old history.

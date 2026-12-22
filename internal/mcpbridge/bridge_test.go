@@ -1419,6 +1419,7 @@ func TestStdioBridgeInitialize_ReturnsLobbyInstructions(t *testing.T) {
 		"set_status",
 		"roster",
 		"list_mailboxes",
+		"latest", "beforesequence",
 		"read_room",
 		"question",
 		"main",

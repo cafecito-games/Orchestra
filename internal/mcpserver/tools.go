@@ -11,6 +11,7 @@ const instructions = "Use get_task_context for the durable thread, your task, it
 	"Refine or complete the thread with update_thread and post durable files with post_artifact. " +
 	"Peer agents across machines also participate in Orchestra Agent Mail (<handle>@<host>): inspect your address with get_mail_identity, rename your handle with set_mail_identity, discover peers with list_mailboxes, send or reply with send_mail, and inspect or await messages with read_mail and wait_for_mail. " +
 	"Resident instances also share the operator-visible lobby (threadId \"lobby\") across the hub: call set_status when starting or changing focus, check the roster with list_mailboxes, read with read_room on threadId \"lobby\", post a question in the relevant repository channel or @mention the owner (use \"main\" across repositories), and never post secrets. " +
+	protocol.LobbyHistoryInstructions + " " +
 	"Every mutation takes a stable idempotency key: retry with the same key and arguments after a retryable error."
 
 type schema = map[string]any
@@ -160,10 +161,14 @@ var definitions = map[string]toolDefinition{
 	},
 	"read_room": {
 		title:       "Read thread room",
-		description: "Read ordered blackboard entries for the current thread (or the reserved lobby thread for resident instances) and advance your task's lastReadRoomSequence cursor.",
+		description: "Read ordered blackboard entries for the current thread (or the reserved lobby thread for resident instances) and advance your task's lastReadRoomSequence cursor. " + protocol.LobbyHistoryInstructions,
 		input: object(schema{
 			"conversationId": map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Look up a lobby conversation across retained history without advancing the cursor. Use channel * for all permitted channels."},
 			"threadId":       text(),
+			"latest":         schema{"type": "boolean", "description": "Lobby only. Return the newest matches in chronological order (default 10). Omit afterSequence."},
+			"beforeSequence": schema{"type": "integer", "minimum": 1, "description": "Exclusive upper bound with latest."},
+			"search":         schema{"type": "string", "maxLength": protocol.LobbySearchMaximumBytes, "description": "Case-insensitive text or metadata substring with latest."},
+			"pinned":         schema{"type": "boolean", "description": "With latest, include only pinned entries."},
 			"afterSequence":  schema{"type": "integer", "minimum": 0},
 			"channel":        text(),
 			"kinds":          list(enum(protocol.RoomMessageKinds...)),
@@ -173,7 +178,7 @@ var definitions = map[string]toolDefinition{
 		output: resultSchema(schema{
 			"threadId": text(), "room": anyObject(), "channel": text(), "messages": objects(),
 			"headSequence": integer(), "lastReadSequence": integer(), "requiredSequence": integer(),
-			"unreadNudge": boolean(), "throughSequence": integer(), "hasMore": boolean(),
+			"unreadNudge": boolean(), "throughSequence": integer(), "hasMore": boolean(), "nextBeforeSequence": integer(),
 		}, "threadId", "room", "messages", "headSequence", "lastReadSequence", "unreadNudge", "hasMore"),
 		readOnly: true,
 	},

@@ -145,10 +145,14 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "read_room",
-			Description: "Read ordered entries from a thread's shared blackboard room, optionally filtered after a sequence, by channel, by message kinds, or by label expressions (key, key=value, key=a|b).",
+			Description: "Read ordered entries from a thread's shared blackboard room, optionally filtered after a sequence, by channel, by message kinds, or by label expressions (key, key=value, key=a|b). " + protocol.LobbyHistoryInstructions,
 			InputSchema: objectSchema(map[string]any{
 				"conversationId": map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Look up a lobby conversation across retained history without advancing the cursor. Use channel * for all permitted channels."},
 				"threadId":       map[string]any{"type": "string"},
+				"latest":         map[string]any{"type": "boolean", "description": "Lobby only. Return the newest matches in chronological order (default 10). Omit afterSequence."},
+				"beforeSequence": map[string]any{"type": "integer", "minimum": 1, "description": "Exclusive upper bound with latest."},
+				"search":         map[string]any{"type": "string", "maxLength": protocol.LobbySearchMaximumBytes, "description": "Case-insensitive text or metadata substring with latest."},
+				"pinned":         map[string]any{"type": "boolean", "description": "With latest, include only pinned entries."},
 				"afterSequence":  map[string]any{"type": "integer", "minimum": 0},
 				"channel":        map[string]any{"type": "string"},
 				"kinds":          map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": protocol.RoomMessageKinds}},
@@ -750,6 +754,7 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	protocolServer := mcp.NewServer(
 		&mcp.Implementation{Name: "orchestra", Version: protocol.EffectiveBuildVersion()},
 		&mcp.ServerOptions{
+			Instructions: protocol.LobbyHistoryInstructions,
 			Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 		},
 	)
