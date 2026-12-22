@@ -1,0 +1,4 @@
+interface:
+  display_name: "Orchestra"
+  short_description: "Set up Orchestra and coordinate work across repositories"
+  default_prompt: "Use $orchestra to configure this repository for cross-repository collaboration and verify the effective subscriptions."

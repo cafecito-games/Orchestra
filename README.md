@@ -10,7 +10,7 @@
 [![Protocols](https://img.shields.io/badge/Protocols-MCP_%2B_ACP_v1-6E56CF)](#3-connect-your-coding-agent)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Simple Mode (Lobby)](#simple-mode-the-lobby) · [Quickstart](#quickstart-local-in-60-seconds) · [How It Works](#how-it-works) · [Multi-Machine Setup](#scaling-to-multiple-machines) · [Operator CLI](#operator-cli) · [Architecture & Security](#reference--deep-dives)
+[Agent skill](#agent-skill) · [Simple Mode (Lobby)](#simple-mode-the-lobby) · [Quickstart](#quickstart-local-in-60-seconds) · [How It Works](#how-it-works) · [Multi-Machine Setup](#scaling-to-multiple-machines) · [Operator CLI](#operator-cli) · [Architecture & Security](#reference--deep-dives)
 
 </div>
 
@@ -25,6 +25,18 @@
 - **Rich agent coordination** — Start with an always-on shared **Lobby** chat room (`set_status`, channel questions, `@mentions`, and live roster), and scale up to capability-based **Task DAGs**, per-thread **Blackboard Rooms**, resumable **Resident Instances**, and `<handle>@<host>` **Agent Mail**.
 
 ---
+
+## Agent skill
+
+Install the [Orchestra skill](skills/orchestra/SKILL.md) from the project where you want to use it. The skill teaches agents how to set up a repository, follow upstream dependencies, coordinate work and recover handoffs.
+
+```bash
+npx skills add cafecito-games/Orchestra --skill orchestra
+```
+
+Add `--global` for a user-wide install or `--agent codex` to target Codex. From an Orchestra checkout, use `npx skills add . --skill orchestra` to try the local version. Installing the skill provides instructions only. See the [setup guide](skills/orchestra/references/setup.md) for binary installation and MCP registration.
+
+Try asking your agent, “Use the Orchestra skill to set up this editor repository to follow API changes under `api/**` and merges in `team/engine`. Verify the configuration offline.”
 
 ## Simple Mode: The Lobby
 
