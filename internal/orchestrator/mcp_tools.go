@@ -217,6 +217,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 				},
 			}, []string{"threadId", "idempotencyKey", "tasks"}),
 		},
+		resourceClaimsTool(),
 		{
 			Name:        "claim_task",
 			Description: "Atomically claim a specific claimable task by taskId or the oldest ready claimable task matching capability/label filters, issuing a bounded TTL lease and fencing epoch/token.",
@@ -1403,6 +1404,12 @@ func (service *Service) ExecuteOrchestratorTool(
 			return nil, decodeErr
 		}
 		responseValue, err = service.SubmitTasks(caller, input)
+	case "resource_claims":
+		input, decodeErr := decodeToolArguments[ResourceClaimsInput](rawArguments)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		responseValue, err = service.ResourceClaims(caller, input)
 	case "claim_task":
 		input, decodeErr := decodeToolArguments[ClaimTaskInput](rawArguments)
 		if decodeErr != nil {

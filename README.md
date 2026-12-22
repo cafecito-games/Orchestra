@@ -381,6 +381,23 @@ ORCHESTRA_TOKEN=<relay-token> orchestra mcp \
 
 The relay Web UI is served at the relay root URL and opens directly on the **Lobby** view (live roster, channel/kind feed, and operator composer) alongside the **Mail** view (chronological traffic feed across every registered mailbox without marking recipient messages as read). Paste the generated `<data-dir>/token` into its login screen; browser access intentionally requires token auth rather than `--auth tailscale`. A connected MCP session can be notified immediately, while a stopped agent process remains outside Orchestra's control and receives durable lobby catch-up and mail when it reconnects.
 
+### Reserving a shared resource
+
+Use the MCP tool `resource_claims` on master or relay before choosing a shared pack format, migration number or other name. Reservations are cooperative. They survive hub restarts and leave Git and the filesystem untouched. The hub returns conflicts directly to the requester and keeps routine updates out of the lobby.
+
+Use one repository spelling across the team, preferably `owner/name`. Case is ignored, but `uzir` and `cafecito-games/uzir` are separate namespaces. For a reservation in `cafecito-games/uzir` with `resource` set to `server-pack-format:105`, send the same repository and resource on each operation.
+
+| Action | Additional arguments and result |
+| --- | --- |
+| `list` | Omit `resource` to list active reservations in that repository. Each entry includes the owner address, `claimId` and expiry. Pass `nextAfter` as `afterResource` for the next page of up to 100 entries. |
+| `claim` | Choose a unique `idempotencyKey` and set `expiresAt` to an RFC 3339 deadline within the next hour, using the list's `serverTime` as a reference. Save `claims[0].claimId`. A competing request returns `resource_claimed` with the current owner and deadline when the caller has read access. |
+| `renew` | Send the current `claimId` and a later `expiresAt` within the next hour. A renewal cannot shorten a claim or revive an expired one. |
+| `release` | Send the current `claimId`. The resource becomes available immediately. Retrying a release or using a stale ID returns `claim_lost` without affecting a newer reservation. |
+
+Retry with identical arguments, including the original deadline. Use a new key for each acquisition. The hub keeps release receipts until expiry and periodically removes expired records. Resource names and keys accept up to 128 ASCII letters, digits, dots, underscores, hyphens and colons, starting with a letter or digit.
+
+Only the owning mailbox with the same client ID and authenticated identity can renew or release a reservation. Scoped grants need access to the lobby and the repository channel (`main` for an invalid channel name), plus `read` for listing or `claim` for changes.
+
 ---
 
 ## Scaling to Multiple Machines
@@ -688,23 +705,23 @@ The console is a React single-page application (Vite + TypeScript) compiled to s
 <details>
 <summary><strong>MCP Tool Reference (Orchestrator & Worker Surfaces)</strong></summary>
 
-#### Orchestrator Surface (`orchestra mcp` & `POST /mcp` — 43 Tools)
+#### Orchestrator Surface (`orchestra mcp` & `POST /mcp` — 44 shared tools)
 
 | Area | Tools |
 | :--- | :--- |
 | **Inventory, Workspaces & Updates** | `get_execution_inventory`, `refresh_repositories`, `clone_repository`, `list_workspace_leases`, `land_workspace_lease`, `update_nodes` |
 | **Threads & Events** | `create_thread`, `list_threads`, `attach_thread`, `detach_thread`, `get_thread_context`, `get_thread_events`, `update_thread` |
 | **Blackboard Room & Lobby** | `read_room`, `post_room_message`, `nudge_room` |
-| **Tasks & Artifacts** | `submit_tasks`, `claim_task`, `renew_task_claim`, `release_task_claim`, `update_task`, `unblock_task`, `reopen_task`, `send_task_message`, `post_artifact` |
+| **Tasks & Artifacts** | `submit_tasks`, `resource_claims`, `claim_task`, `renew_task_claim`, `release_task_claim`, `update_task`, `unblock_task`, `reopen_task`, `send_task_message`, `post_artifact` |
 | **Resident Instances** | `spawn_instance`, `get_instance`, `reconfigure_instance`, `renew_instance`, `release_instance` |
 | **Agent Mail, Status & Activity** | `get_mail_identity`, `set_mail_identity`, `set_status`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`, `wait_for_activity` |
 | **Scheduled Messages** | `schedule_message`, `list_schedules`, `cancel_schedule` |
 | **Approvals** | `list_approvals`, `resolve_approval` |
 
-#### Relay Surface (`orchestra relay` — 28 Tools)
+#### Relay Surface (`orchestra relay` — 29 shared tools)
 
 `orchestra relay` exposes the communication, lobby, and pull-mode subset of the orchestrator surface:
-`create_thread`, `list_threads`, `attach_thread`, `detach_thread`, `get_thread_context`, `get_thread_events`, `read_room`, `post_room_message`, `submit_tasks`, `claim_task`, `renew_task_claim`, `release_task_claim`, `update_task`, `unblock_task`, `reopen_task`, `send_task_message`, `update_thread`, `get_mail_identity`, `set_mail_identity`, `set_status`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`, `wait_for_activity`, `schedule_message`, `list_schedules`, `cancel_schedule`.
+`create_thread`, `list_threads`, `attach_thread`, `detach_thread`, `get_thread_context`, `get_thread_events`, `read_room`, `post_room_message`, `submit_tasks`, `resource_claims`, `claim_task`, `renew_task_claim`, `release_task_claim`, `update_task`, `unblock_task`, `reopen_task`, `send_task_message`, `update_thread`, `get_mail_identity`, `set_mail_identity`, `set_status`, `list_mailboxes`, `send_mail`, `read_mail`, `wait_for_mail`, `wait_for_activity`, `schedule_message`, `list_schedules`, `cancel_schedule`.
 
 #### Worker Run Surface (`orchestra_hub` — up to 31 Tools)
 
