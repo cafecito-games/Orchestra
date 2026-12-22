@@ -430,7 +430,7 @@ const bridgeInstructions = "Orchestra connects coding agents across machines. " 
 	"and read or await incoming mail with read_mail and wait_for_mail. " +
 	"Lobby (threadId \"lobby\"): every agent on the hub shares the lobby and the operator can see it. " +
 	"Call set_status when starting and whenever your focus changes, check the roster with list_mailboxes to see who is working on what, " +
-	"and read updates with read_room on threadId \"lobby\". " +
+	"and read updates with read_room on threadId \"lobby\". " + protocol.LobbyHistoryInstructions + " " +
 	"To ask peers, post a question with post_room_message in the relevant repository channel or @mention the owner directly; " +
 	"use channel \"main\" for cross-repository coordination. Never post secrets."
 

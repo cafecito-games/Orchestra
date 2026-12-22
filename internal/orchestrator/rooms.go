@@ -25,6 +25,11 @@ type ReadRoomInput struct {
 	Kinds                  []string `json:"kinds,omitempty"`
 	Labels                 []string `json:"labels,omitempty"`
 	Limit                  int      `json:"limit,omitempty"`
+
+	Latest         bool   `json:"latest,omitempty"`
+	BeforeSequence *int64 `json:"beforeSequence,omitempty"`
+	Search         string `json:"search,omitempty"`
+	Pinned         bool   `json:"pinned,omitempty"`
 }
 
 func (input *ReadRoomInput) UnmarshalJSON(data []byte) error {
@@ -56,6 +61,8 @@ type ReadRoomResult struct {
 	UnreadNudge      bool                    `json:"unreadNudge"`
 	ThroughSequence  int64                   `json:"throughSequence"`
 	HasMore          bool                    `json:"hasMore"`
+
+	NextBeforeSequence int64 `json:"nextBeforeSequence,omitempty"`
 }
 
 type PostRoomMessageInput struct {
@@ -150,6 +157,9 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 			return ReadRoomResult{}, err
 		}
 	}
+	if err := input.validateHistory(threadID); err != nil {
+		return ReadRoomResult{}, err
+	}
 	if input.AfterSequence < 0 {
 		return ReadRoomResult{}, invalidRequest("afterSequence must be greater than or equal to 0")
 	}
@@ -168,6 +178,9 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 	limit := input.Limit
 	if limit == 0 {
 		limit = protocol.DefaultRoomReadLimit
+		if input.Latest {
+			limit = protocol.DefaultLobbyHistoryLimit
+		}
 	}
 	if limit > protocol.MaximumRoomReadLimit {
 		limit = protocol.MaximumRoomReadLimit
@@ -213,6 +226,10 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		}
 
 		allMessages := state.RoomMessages[threadID]
+		if input.Latest {
+			result = input.latestLobbyPage(caller, nil, head, allMessages, readChannel, labelFilters, limit)
+			return nil
+		}
 		filtered := make([]protocol.RoomMessage, 0, min(limit, len(allMessages)))
 		throughSequence := min(input.AfterSequence, head.HeadSequence)
 		hasMore := false
@@ -230,19 +247,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 				throughSequence = entry.Sequence
 				continue
 			}
-			if entry.Kind == protocol.RoomMessageKindPresence && !includePresence {
-				throughSequence = entry.Sequence
-				continue
-			}
-			if len(input.Kinds) > 0 && !slices.Contains(input.Kinds, entry.Kind) {
-				throughSequence = entry.Sequence
-				continue
-			}
-			if input.ConversationID != "" && input.ConversationID != entry.ConversationID {
-				throughSequence = entry.Sequence
-				continue
-			}
-			if !protocol.MatchesLabelFilters(entry.Labels, labelFilters) {
+			if !input.matchesRoomFilters(entry, includePresence, labelFilters) {
 				throughSequence = entry.Sequence
 				continue
 			}
@@ -382,7 +387,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		}
 	}
 
-	if caller.Kind != "run" && input.ConversationID == "" {
+	if caller.Kind != "run" && !input.Latest && input.ConversationID == "" {
 		if path, exists, pathErr := service.store.RoomJSONLPath(threadID); pathErr == nil && exists {
 			result.Path = path
 		}
@@ -440,6 +445,10 @@ func (service *Service) readLobbyRoomForMember(
 		}
 
 		allMessages := state.RoomMessages[protocol.LobbyThreadID]
+		if input.Latest {
+			result = input.latestLobbyPage(caller, &mailbox, head, allMessages, readChannel, labelFilters, limit)
+			return nil
+		}
 		filtered := make([]protocol.RoomMessage, 0, min(limit, len(allMessages)))
 		throughSequence := min(effectiveAfterSequence, head.HeadSequence)
 		hasMore := false
@@ -459,19 +468,7 @@ func (service *Service) readLobbyRoomForMember(
 				throughSequence = entry.Sequence
 				continue
 			}
-			if entry.Kind == protocol.RoomMessageKindPresence && !includePresence {
-				throughSequence = entry.Sequence
-				continue
-			}
-			if len(input.Kinds) > 0 && !slices.Contains(input.Kinds, entry.Kind) {
-				throughSequence = entry.Sequence
-				continue
-			}
-			if input.ConversationID != "" && input.ConversationID != entry.ConversationID {
-				throughSequence = entry.Sequence
-				continue
-			}
-			if !protocol.MatchesLabelFilters(entry.Labels, labelFilters) {
+			if !input.matchesRoomFilters(entry, includePresence, labelFilters) {
 				throughSequence = entry.Sequence
 				continue
 			}
@@ -514,7 +511,7 @@ func (service *Service) readLobbyRoomForMember(
 		return ReadRoomResult{}, err
 	}
 
-	if caller.Kind != "run" && input.ConversationID == "" {
+	if caller.Kind != "run" && !input.Latest && input.ConversationID == "" {
 		if path, exists, pathErr := service.store.RoomJSONLPath(protocol.LobbyThreadID); pathErr == nil && exists {
 			result.Path = path
 		}
