@@ -22,15 +22,16 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 )
 
-func initializeGitRepositoryOnBranch(t *testing.T, repositoryPath string, branchName string) {
+func initializeGitRepositoryOnBranch(t *testing.T, repositoryPath string, branchName string) func(...string) string {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(repositoryPath, 0o755))
-	runGit := func(arguments ...string) {
+	runGit := func(arguments ...string) string {
 		t.Helper()
 		command := exec.CommandContext(t.Context(), "git", arguments...)
 		command.Dir = repositoryPath
 		output, err := command.CombinedOutput()
 		require.NoError(t, err, "git %s failed: %s", strings.Join(arguments, " "), string(output))
+		return strings.TrimSpace(string(output))
 	}
 	runGit("init", "-b", branchName)
 	runGit("config", "user.email", "orchestra-test@example.com")
@@ -39,6 +40,7 @@ func initializeGitRepositoryOnBranch(t *testing.T, repositoryPath string, branch
 	require.NoError(t, os.WriteFile(filepath.Join(repositoryPath, "README.md"), []byte("# "+filepath.Base(repositoryPath)+"\n"), 0o644))
 	runGit("add", "README.md")
 	runGit("commit", "-m", "Initial commit")
+	return runGit
 }
 
 func startBareLobbyMCPSession(

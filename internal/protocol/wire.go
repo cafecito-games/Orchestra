@@ -248,6 +248,7 @@ type OrchestratorClientMessage struct {
 	Arguments         json.RawMessage         `json:"arguments,omitempty"`
 	IncludeCheckpoint bool                    `json:"includeCheckpoint,omitempty"`
 	At                string                  `json:"at,omitempty"`
+	ContractWatches   *ContractWatchState     `json:"contractWatches,omitempty"`
 }
 
 type DoorbellNotification struct {
@@ -272,6 +273,7 @@ type InboxCheckpoint struct {
 }
 
 type OrchestratorServerMessage struct {
+	ContractUpdate  *ContractUpdate       `json:"contractUpdate,omitempty"`
 	Type            string                `json:"type"`
 	ProtocolVersion string                `json:"protocolVersion,omitempty"`
 	ClientID        string                `json:"clientId,omitempty"`

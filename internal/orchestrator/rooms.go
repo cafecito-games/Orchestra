@@ -79,13 +79,14 @@ type PostRoomMessageInput struct {
 }
 
 type PostRoomMessageResult struct {
-	ThreadID         string                  `json:"threadId"`
-	Room             protocol.ThreadRoomHead `json:"room"`
-	Message          protocol.RoomMessage    `json:"message"`
-	NudgedTaskIDs    []string                `json:"nudgedTaskIds"`
-	WokenInstanceIDs []string                `json:"wokenInstanceIds,omitempty"`
-	WakeTaskIDs      []string                `json:"wakeTaskIds,omitempty"`
-	Replayed         bool                    `json:"replayed"`
+	InterestedConsumers []string                `json:"interestedConsumers,omitempty"`
+	ThreadID            string                  `json:"threadId"`
+	Room                protocol.ThreadRoomHead `json:"room"`
+	Message             protocol.RoomMessage    `json:"message"`
+	NudgedTaskIDs       []string                `json:"nudgedTaskIds"`
+	WokenInstanceIDs    []string                `json:"wokenInstanceIds,omitempty"`
+	WakeTaskIDs         []string                `json:"wakeTaskIds,omitempty"`
+	Replayed            bool                    `json:"replayed"`
 }
 
 type NudgeRoomInput struct {
@@ -1061,6 +1062,11 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			Replayed:         false,
 		}
 
+		if protocol.IsLobbyThreadID(threadID) && message.Kind == "contract" && len(message.Blocks) > 0 {
+			mutation.OnCommit(func() {
+				result.InterestedConsumers = service.pushContractUpdates(caller, message)
+			})
+		}
 		if shouldTriggerSchedule || len(doorbellSessionIDs) > 0 || len(lobbyDoorbellSessions) > 0 || notifyAttachedDoorbell {
 			messageCopy := message
 			threadTitle := thread.Title

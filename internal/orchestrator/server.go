@@ -95,6 +95,7 @@ type ServiceOptions struct {
 }
 
 type orchestratorClientSession struct {
+	contracts  contractStream
 	clientID   string
 	sessionID  string
 	grantID    string
@@ -781,7 +782,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		mailboxAddress = registeredMailbox.Address
 	}
 
-	if err := session.send(sessionContext, protocol.OrchestratorServerMessage{
+	welcome := protocol.OrchestratorServerMessage{
 		Type:            "welcome",
 		ProtocolVersion: protocol.ProtocolVersion,
 		ClientID:        clientID,
@@ -789,7 +790,13 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		Mailbox:         mailboxPointer,
 		Scopes:          service.toolNames(),
 		At:              service.nowUTC(),
-	}); err != nil {
+	}
+	if registration.ContractWatches != nil {
+		err = service.sendContractUpdate(sessionContext, session, registration, welcome)
+	} else {
+		err = session.send(sessionContext, welcome)
+	}
+	if err != nil {
 		return
 	}
 
@@ -865,6 +872,12 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 				}
 			}
 		case "tool.call":
+			if message.Tool == "watch_contract" {
+				if err := service.sendContractUpdate(sessionContext, session, message, protocol.OrchestratorServerMessage{Type: "tool.result", RequestID: message.RequestID, At: service.nowUTC()}); err != nil {
+					return
+				}
+				continue
+			}
 			requestID := message.RequestID
 			toolName := message.Tool
 			arguments := slices.Clone(message.Arguments)
