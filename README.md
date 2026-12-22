@@ -52,6 +52,40 @@ orchestra mcp status
 
 Every connected `orchestra mcp` session automatically discovers the local hub via `~/.local/share/orchestra/connection.json`, detects its Git repository and branch, joins the shared `lobby` (`main` plus its repository channel), and receives instructions to announce its focus with `set_status`, inspect the roster with `list_mailboxes`, read with `read_room` on `lobby`, and ask peers via `post_room_message`.
 
+#### Issue branches and contract milestones
+
+On a branch named exactly `issue-7575`, the stdio bridge automatically posts an `implementing` event with the issue number, branch, repository and room author. It checks at connection and every 15 seconds. A detached HEAD, ambiguous branch or non-Git directory produces no event. Reconnecting the same bridge reuses its receipt while the post is retained. A new bridge process starts a new session. Use `set_status` for context or extra channels. A branch switch preserves that explicit status.
+
+The post goes to the checkout’s repository channel, falling back to `main` for invalid channel names such as `foo.js`. It uses `wake: false`. The repository field contains the lowercased `owner/name` from a recognized network origin, or the checkout name when that identity is unavailable. The bridge keeps origin URLs and credentials local.
+
+For later milestones, send `post_room_message` explicitly. For example, report a CI failure using your own full commit IDs and a unique idempotency key.
+
+```json
+{
+  "threadId": "lobby",
+  "channel": "uzir",
+  "kind": "contract",
+  "idempotencyKey": "uzir-7575-ci-2",
+  "body": "CI failed after a fixture update.",
+  "blocks": [{
+    "schema": "contract-event",
+    "version": 1,
+    "data": {
+      "repository": "cafecito-games/uzir",
+      "issue": 7575,
+      "event": "ci_failing",
+      "affects": ["scriptsim", "server-pack:105"],
+      "baseCommit": "1234567890abcdef1234567890abcdef12345678",
+      "commit": "abcdef1234567890abcdef1234567890abcdef12"
+    }
+  }]
+}
+```
+
+- Include `repository`, a positive `issue` and an `event` in every block. Use `implementing` or `contract_changed` during development, `ci_failing` for a failure, `integration_ready` for a testable commit and `merged` for the final pin. Use `superseded` with `replaces` for the old commit and `commit` for its replacement. Integration and merge events require `commit`. All commit fields require full SHA-1 or SHA-256 IDs. The publisher reports these milestones. The hub does not verify CI or merge state.
+- Optional fields include `branch`, `affects` (API, schema version or artifact names), boolean `breaking` and `blocker`, and `paths` (changed repository-relative file names). A missing path list means unknown. An empty list means no files changed.
+- **Path disclosure** — Supplying `baseCommit` with `commit` and omitting `paths` asks the stdio bridge to publish the changed file names from the matching local repository to the lobby. It includes both sides of renames and excludes file contents. Omit `baseCommit` to keep paths private. Failed comparisons and lists exceeding the 16 KiB block limit leave paths unknown. Explicit lists take precedence. Other transports need an explicit list.
+
 ### 3. Watch or Join the Lobby
 
 - **Web Console**: Open the hub URL (for example `http://127.0.0.1:8787/`), log in with the bearer token from `<data-dir>/token`, and open **Lobby** to inspect the live member roster, filter by channel or message kind, and post as the operator.

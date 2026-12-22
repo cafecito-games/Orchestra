@@ -159,6 +159,9 @@ func validateBuiltInBlockSchema(schema string, version int, data map[string]any)
 		return fmt.Errorf("unsupported version %d for schema %q (expected 1)", version, schema)
 	}
 	switch schema {
+	case BlockSchemaContractEvent:
+		_, err := ParseContractEvent(StructuredBlock{Schema: schema, Version: version, Data: data})
+		return err
 	case BlockSchemaGitCommit:
 		allowed := []string{"sha", "branch", "repository", "summary", "filesChanged"}
 		if err := rejectUnknownBlockKeys(schema, data, allowed); err != nil {
@@ -347,6 +350,13 @@ func FormatStructuredBlockSummary(block StructuredBlock) string {
 	tag := fmt.Sprintf("%s@%d", block.Schema, block.Version)
 	var parts []string
 	switch block.Schema {
+	case BlockSchemaContractEvent:
+		if event, err := ParseContractEvent(block); err == nil {
+			parts = append(parts, fmt.Sprintf("%s#%d %s", event.Repository, event.Issue, event.Event))
+			if event.Commit != "" {
+				parts = append(parts, "commit="+event.Commit)
+			}
+		}
 	case BlockSchemaGitCommit:
 		if sha, ok := block.Data["sha"].(string); ok && sha != "" {
 			if len(sha) > 12 {
