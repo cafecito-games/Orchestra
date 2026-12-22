@@ -168,7 +168,7 @@ func TestTaskClaimLeaseExpiryAndEpochFencing(t *testing.T) {
 
 	// Advance past renewed expiry (+31s) and trigger expiration sweep.
 	clock.Advance(31 * time.Second)
-	service.expireTaskClaims()
+	service.expireClaims()
 
 	// Verify task returned to ready and task.claim_expired event was emitted.
 	contextAfterExpiry, err := service.GetThreadContext(thread.ID)

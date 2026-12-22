@@ -783,3 +783,38 @@ func TestEnsureCursorSigningKey_ClosedStoreReturnsErrStoreClosed(t *testing.T) {
 	require.ErrorIs(t, err, ErrStoreClosed)
 	assert.Empty(t, key)
 }
+
+func TestStoreResourceClaimsSurviveRestartAndRelease(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir)
+	require.NoError(t, err)
+	claim := protocol.ResourceClaim{
+		ID: "claim-1", Repository: "example/engine", Resource: "server-pack-format:105", MailboxID: "mbox-1",
+		ClaimedAt: "2026-12-22T12:00:00Z", ExpiresAt: "2026-12-22T12:30:00Z",
+	}
+	key := claim.Repository + "/" + claim.Resource
+	_, err = db.Mutate(func(state *State, _ *Mutation) error {
+		state.ResourceClaims[key] = claim
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	db, err = Open(dir)
+	require.NoError(t, err)
+	_, err = db.Mutate(func(state *State, _ *Mutation) error {
+		require.Equal(t, claim, state.ResourceClaims[key])
+		delete(state.ResourceClaims, key)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	db, err = Open(dir)
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Read(func(state *State) error {
+		require.Empty(t, state.ResourceClaims)
+		return nil
+	}))
+}

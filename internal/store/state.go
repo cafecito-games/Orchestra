@@ -57,6 +57,7 @@ type State struct {
 	LobbyMessageAuthorMailboxes map[string]string
 	MailMessages                map[string]protocol.MailMessage
 	MailReceipts                map[string]protocol.MailReceipt
+	ResourceClaims              map[string]protocol.ResourceClaim
 	AccessGrants                map[string]protocol.AccessGrantRecord
 	Schedules                   map[string]protocol.ScheduledMessage
 	EventStreams                map[string]protocol.ThreadEventStream
@@ -101,6 +102,7 @@ func NewState() *State {
 		LobbyMessageAuthorMailboxes: map[string]string{},
 		MailMessages:                map[string]protocol.MailMessage{},
 		MailReceipts:                map[string]protocol.MailReceipt{},
+		ResourceClaims:              map[string]protocol.ResourceClaim{},
 		AccessGrants:                map[string]protocol.AccessGrantRecord{},
 		Schedules:                   map[string]protocol.ScheduledMessage{},
 		EventStreams:                map[string]protocol.ThreadEventStream{},
@@ -223,6 +225,9 @@ func (state *State) ensureInitialized() {
 	}
 	if state.MailMessages == nil {
 		state.MailMessages = map[string]protocol.MailMessage{}
+	}
+	if state.ResourceClaims == nil {
+		state.ResourceClaims = map[string]protocol.ResourceClaim{}
 	}
 	if state.MailReceipts == nil {
 		state.MailReceipts = map[string]protocol.MailReceipt{}

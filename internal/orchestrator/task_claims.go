@@ -511,9 +511,11 @@ func (service *Service) ReleaseTaskClaim(caller CallerIdentity, input ReleaseTas
 	return result, err
 }
 
-func (service *Service) expireTaskClaims() {
+func (service *Service) expireClaims() {
 	_, _ = service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		service.expireTaskClaimsInState(state, mutation, service.now())
+		now := service.now()
+		service.expireTaskClaimsInState(state, mutation, now)
+		expireResourceClaims(state, now)
 		return nil
 	})
 }

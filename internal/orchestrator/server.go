@@ -417,7 +417,7 @@ func (service *Service) runSweepLoop(operationContext context.Context) {
 		case <-operationContext.Done():
 			return
 		case <-ticker.C:
-			service.expireTaskClaims()
+			service.expireClaims()
 			service.processDueSchedules()
 			if service.mode == ServiceModeOrchestrator {
 				service.expireIdleInstances()

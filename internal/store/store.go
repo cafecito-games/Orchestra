@@ -62,6 +62,7 @@ const (
 	collectionLobbyMessageAuthorMailboxes = "lobby_message_author_mailboxes"
 	collectionMailMessages                = "mail_messages"
 	collectionMailReceipts                = "mail_receipts"
+	collectionResourceClaims              = "resource_claims"
 	collectionAccessGrants                = "access_grants"
 	collectionSchedules                   = "schedules"
 	collectionInternalSecrets             = "internal_secrets"
@@ -930,6 +931,9 @@ func serializeCollections(state *State) (map[string]map[string]string, error) {
 	if result[collectionMailMessages], err = serializeMap(state.MailMessages); err != nil {
 		return nil, err
 	}
+	if result[collectionResourceClaims], err = serializeMap(state.ResourceClaims); err != nil {
+		return nil, err
+	}
 	if result[collectionMailReceipts], err = serializeMap(state.MailReceipts); err != nil {
 		return nil, err
 	}
@@ -1017,6 +1021,8 @@ func decodeRecordIntoState(state *State, collection, recordID string, data []byt
 		return decodeInto(state.LobbyMessageAuthorMailboxes, recordID, data)
 	case collectionMailMessages:
 		return decodeInto(state.MailMessages, recordID, data)
+	case collectionResourceClaims:
+		return decodeInto(state.ResourceClaims, recordID, data)
 	case collectionMailReceipts:
 		return decodeInto(state.MailReceipts, recordID, data)
 	case collectionAccessGrants:
