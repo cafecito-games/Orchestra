@@ -18,6 +18,7 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/store"
+	"github.com/cafecito-games/Orchestra/internal/subscriptions"
 	"github.com/cafecito-games/Orchestra/internal/workspace"
 )
 
@@ -30,16 +31,16 @@ func subscriptionRepository(t *testing.T) string {
 	require.NoError(t, err)
 	_, err = git.Run(t.Context(), directory, "init", "-b", "main")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(directory, subscriptionFile), []byte(watchConfig), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, subscriptions.LegacyFile), []byte(watchConfig), 0o600))
 	return directory
 }
 
 func TestContractWatchConfig(t *testing.T) {
 	directory := subscriptionRepository(t)
-	file := filepath.Join(directory, subscriptionFile)
+	file := filepath.Join(directory, subscriptions.LegacyFile)
 	nested := filepath.Join(directory, "pkg")
 	require.NoError(t, os.Mkdir(nested, 0o700))
-	watches, err := readSubscriptions(nested)
+	watches, err := subscriptions.Load(t.Context(), "", nested)
 	require.NoError(t, err)
 	require.Len(t, watches, 1)
 	assert.Equal(t, "org/engine", watches[0].Repository)
@@ -52,12 +53,12 @@ func TestContractWatchConfig(t *testing.T) {
 		"invalid ID":        strings.Replace(watchConfig, `"paths"`, `"id":"fake","paths"`, 1),
 		"URL":               strings.Replace(watchConfig, "org/engine", "https://host/api", 1),
 		"invalid issue":     strings.Replace(watchConfig, `"paths"`, `"issue":-1,"paths"`, 1),
-		"oversize":          watchConfig + strings.Repeat(" ", maxSubscriptionBytes),
+		"oversize":          watchConfig + strings.Repeat(" ", subscriptions.MaxBytes),
 		"unknown field":     strings.Replace(watchConfig, "paths", "path", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(file, []byte(contents), 0o600))
-			_, err := readSubscriptions(directory)
+			_, err := subscriptions.Load(t.Context(), "", directory)
 			require.Error(t, err)
 		})
 	}
@@ -65,10 +66,10 @@ func TestContractWatchConfig(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside")
 	require.NoError(t, os.WriteFile(outside, []byte(watchConfig), 0o600))
 	require.NoError(t, os.Symlink(outside, file))
-	_, err = readSubscriptions(directory)
+	_, err = subscriptions.Load(t.Context(), "", directory)
 	require.Error(t, err)
 	var contracts bridgeContracts
-	registration := contracts.registration(directory, "local", "token")
+	registration := contracts.registration(t.Context(), "", directory, "local", "token")
 	assert.Empty(t, registration.Subscriptions)
 	require.Len(t, contracts.appendHints(nil), 1)
 	assert.Empty(t, contracts.appendHints(nil))
@@ -179,7 +180,7 @@ func TestContractWatchCheckpointAndReconnect(t *testing.T) {
 func TestContractWatchBoundedQueue(t *testing.T) {
 	bridge := NewBridge(Configuration{Workspace: t.TempDir()})
 	directory := t.TempDir()
-	bridge.contracts.registration(directory, "host", "grant")
+	bridge.contracts.registration(t.Context(), "", directory, "host", "grant")
 	for i := range 50 {
 		bridge.receiveContractUpdate(protocol.OrchestratorServerMessage{ContractUpdate: &protocol.ContractUpdate{ThroughSequence: int64(i), Notices: []protocol.ContractNotice{{Summary: strconv.Itoa(i)}}}})
 	}
@@ -187,7 +188,7 @@ func TestContractWatchBoundedQueue(t *testing.T) {
 	hints := bridge.contracts.appendHints(nil)
 	require.Len(t, hints, 1)
 	assert.Equal(t, "[Orchestra dependencies]\n34\n35\n36\n37", hints[0].(*mcp.TextContent).Text)
-	registration := bridge.contracts.registration(directory, "host", "new-grant")
+	registration := bridge.contracts.registration(t.Context(), "", directory, "host", "new-grant")
 	assert.Nil(t, registration.AfterSequence)
 	assert.Empty(t, bridge.contracts.appendHints(nil))
 }

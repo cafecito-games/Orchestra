@@ -1,14 +1,8 @@
 package mcpbridge
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
-	"errors"
-	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,12 +12,7 @@ import (
 
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
-	"github.com/cafecito-games/Orchestra/internal/workspace"
-)
-
-const (
-	subscriptionFile     = ".orchestra-subscriptions.json"
-	maxSubscriptionBytes = 32 * 1024
+	"github.com/cafecito-games/Orchestra/internal/subscriptions"
 )
 
 func contractWatchTool() orchestrator.MCPToolDefinition {
@@ -49,77 +38,7 @@ type bridgeContracts struct {
 	pending []string
 }
 
-// Only read a fixed, regular file from the Git worktree containing this
-// workspace. A config file cannot name other files, commands or endpoints.
-func readSubscriptions(directory string) ([]protocol.ContractWatch, error) {
-	if directory == "" {
-		return nil, nil
-	}
-	git, err := workspace.FindGit()
-	if err != nil {
-		return nil, nil
-	}
-	raw, err := git.RunWithTimeout(context.Background(), gitInspectionTimeout, directory, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, nil
-	}
-	rootPath, err := filepath.EvalSymlinks(strings.TrimSuffix(string(raw), "\n"))
-	if err != nil {
-		return nil, err
-	}
-	absolute, err := filepath.Abs(directory)
-	if err != nil {
-		return nil, err
-	}
-	canonical, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return nil, err
-	}
-	relative, err := filepath.Rel(rootPath, canonical)
-	if err != nil || !filepath.IsLocal(relative) {
-		return nil, errors.New("workspace is outside checkout")
-	}
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	info, err := root.Lstat(subscriptionFile)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxSubscriptionBytes {
-		return nil, errors.New("expected a regular subscription file of at most 32 KiB")
-	}
-	file, err := root.Open(subscriptionFile)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	if current, statErr := file.Stat(); statErr != nil || !os.SameFile(info, current) {
-		return nil, errors.New("subscription file changed during open")
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxSubscriptionBytes+1))
-	if err != nil || len(data) > maxSubscriptionBytes {
-		return nil, errors.New("cannot read subscriptions")
-	}
-	var config struct {
-		Subscriptions []protocol.ContractWatch `json:"subscriptions"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&config) != nil || decoder.Decode(new(any)) != io.EOF || config.Subscriptions == nil {
-		return nil, errors.New("invalid subscription configuration")
-	}
-	for _, watch := range config.Subscriptions {
-		if watch.ID != "" {
-			return nil, errors.New("repository subscriptions cannot define temporary IDs")
-		}
-	}
-	return config.Subscriptions, protocol.ValidateContractWatches(config.Subscriptions)
-}
-
-func (contracts *bridgeContracts) registration(directory, endpoint, token string) *protocol.ContractWatchState {
+func (contracts *bridgeContracts) registration(ctx context.Context, home, directory, endpoint, token string) *protocol.ContractWatchState {
 	contracts.mu.Lock()
 	defer contracts.mu.Unlock()
 	target := sha256.Sum256([]byte(endpoint + "\x00" + token))
@@ -129,11 +48,13 @@ func (contracts *bridgeContracts) registration(directory, endpoint, token string
 		contracts.target = target
 		contracts.pending = nil
 		contracts.state = protocol.ContractWatchState{}
-		watches, err := readSubscriptions(directory)
+		entries, err := subscriptions.Load(ctx, home, directory)
 		if err != nil {
-			contracts.pending = []string{"Invalid " + subscriptionFile + " ignored. Check the file format, paths and size."}
+			contracts.pending = []string{"Static subscriptions unavailable. Run orchestra subscriptions validate in this workspace."}
 		} else {
-			contracts.state.Subscriptions = watches
+			for _, entry := range entries {
+				contracts.state.Subscriptions = append(contracts.state.Subscriptions, entry.ContractWatch)
+			}
 		}
 	}
 	state := contracts.state
