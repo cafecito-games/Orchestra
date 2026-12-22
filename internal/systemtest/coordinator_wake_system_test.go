@@ -103,6 +103,8 @@ func TestSystemAutonomousCoordinatorWakeMultiStageDAG(t *testing.T) {
 				"summary": "Resolved autonomously by resident coordinator after stage 1",
 			},
 		},
+		// The thread resolves before the harness reports completion of the wake turn.
+		map[string]any{"gate": "finish-coordinator-wake"},
 		map[string]any{
 			"message": "Coordinator finalized thread autonomously.",
 		},
@@ -166,35 +168,37 @@ func TestSystemAutonomousCoordinatorWakeMultiStageDAG(t *testing.T) {
 	// Disconnect external MCP client completely; orchestration proceeds unattended.
 	_ = mcpSession.stdin.Close()
 
-	var finalDetail protocol.ThreadDetailResponse
-	var lastJSON string
-	resolved := assert.Eventually(t, func() bool {
-		output, _ := invokeOrchestraCLI(t, binaries.orchestraPath, cliEnv, "thread", threadID, "--json")
-		lastJSON = output
-		var detail protocol.ThreadDetailResponse
-		if json.Unmarshal([]byte(output), &detail) != nil {
-			return false
-		}
-		finalDetail = detail
-		return detail.Thread.Status == "resolved"
-	}, 10*time.Second, 250*time.Millisecond)
-	require.True(t, resolved, "detail:\n%s\nmaster:\n%s\nslave:\n%s", lastJSON, masterProcess.logs(), slaveProcess.logs())
+	waitForWakeStatus := func(status string) protocol.ThreadDetailResponse {
+		t.Helper()
+		var snapshot protocol.ThreadDetailResponse
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			output, _ := invokeOrchestraCLI(t, binaries.orchestraPath, cliEnv, "thread", threadID, "--json")
+			var detail protocol.ThreadDetailResponse
+			require.NoError(c, json.Unmarshal([]byte(output), &detail))
+			require.Equal(c, "resolved", detail.Thread.Status)
+			foundWakeTask := false
+			for _, task := range detail.Tasks {
+				if task.Origin.Kind == "coordinator-wake" {
+					foundWakeTask = true
+					assert.Equal(c, status, task.Status, "wake task %s", task.ID)
+					assert.Equal(c, coordInstanceID, task.PlacementInstanceID)
+				}
+			}
+			assert.True(c, foundWakeTask, "expected an autonomous coordinator-wake task to execute")
+			snapshot = detail
+		}, 10*time.Second, 100*time.Millisecond, "master:\n%s\nslave:\n%s", masterProcess.logs(), slaveProcess.logs())
+		return snapshot
+	}
+
+	waitForWakeStatus("running")
+	fakeHarnesses.openGate(t, "finish-coordinator-wake")
+	finalDetail := waitForWakeStatus("completed")
 
 	require.NotNil(t, finalDetail.Thread.Orchestrator)
 	assert.Equal(t, "instance", finalDetail.Thread.Orchestrator.Kind)
 	assert.Equal(t, coordInstanceID, finalDetail.Thread.Orchestrator.InstanceID)
 	assert.Positive(t, finalDetail.Thread.Orchestrator.LastHandledEventSequence)
 	assert.Empty(t, finalDetail.Thread.Orchestrator.PendingWakeTaskID)
-
-	foundWakeTask := false
-	for _, task := range finalDetail.Tasks {
-		if task.Origin.Kind == "coordinator-wake" {
-			foundWakeTask = true
-			assert.Equal(t, "completed", task.Status)
-			assert.Equal(t, coordInstanceID, task.PlacementInstanceID)
-		}
-	}
-	assert.True(t, foundWakeTask, "expected an autonomous coordinator-wake task to execute")
 
 	// Verify human-readable CLI output surfaces Coordinator Instance details.
 	textOutput, stderrOutput := invokeOrchestraCLI(t, binaries.orchestraPath, cliEnv, "thread", threadID)
