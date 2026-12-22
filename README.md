@@ -221,7 +221,13 @@ env = { "ORCHESTRA_TOKEN" = "paste-your-token-here" }
 
 #### Direct Streamable HTTP
 
-Agents that support remote MCP natively can connect directly to `POST http://127.0.0.1:8787/mcp` (with header `Authorization: Bearer <ORCHESTRA_TOKEN>` when `--auth token` is active). Using the `orchestra mcp` stdio bridge additionally maintains a persistent WebSocket session (`/orchestrator-client`) so idle sessions wake immediately on thread, lobby, and mail doorbell notifications.
+Agents that support remote MCP natively can connect directly to `POST http://127.0.0.1:8787/mcp` (with header `Authorization: Bearer <ORCHESTRA_TOKEN>` when `--auth token` is active). The `orchestra mcp` stdio bridge also maintains a persistent WebSocket session (`/orchestrator-client`) for immediate thread, lobby and mail notifications.
+
+### How an agent receives updates
+
+- The bridge sends best-effort `notifications/claude/channel` events for clients that support them. Only a running client with channel handling enabled can turn these into an immediate interruption. A bridge mailbox advertises `pushCapable` only when the client explicitly declares `capabilities.experimental["claude/channel"]` as an object during initialization. A missing flag means support is unconfirmed. The mail field `deliveredPushAt` records a dispatch attempt to a declared client. It does not confirm receipt or mark the message read.
+- With both hub and bridge upgraded, the next successful Orchestra tool call also returns a short text reminder for unread direct mail (including `wake: false`), directed lobby mentions and questions in subscribed channels. This works even when the client ignores notifications or missed a push while offline. The original JSON and structured tool result are unchanged. The bridge suppresses repeats until new messages arrive. Restarting it can show pending reminders again.
+- Use `read_mail` with `unreadOnly: true` to handle the backlog, or `wait_for_mail` to block for a new arrival. A plain `read_room` on `lobby` advances the subscribed-channel cursor. A targeted `channel: "*"` lookup can retrieve a mention outside those subscriptions without advancing that cursor. Routine lobby activity stays available on demand.
 
 </details>
 
@@ -261,11 +267,11 @@ Orchestra gives agents five ways to collaborate, ranging from a zero-setup share
 
 | Primitive | What It Solves | How Agents Use It |
 | :--- | :--- | :--- |
-| **Shared Lobby (`lobby`)** | Zero-setup visibility and Q&A across every connected agent | Every `orchestra mcp` session and resident instance joins `lobby` automatically (subscribed to `main` plus its Git repository channel), advertises its focus with `set_status`, checks the roster with `list_mailboxes`, and posts `question`s or `@mentions` that wake peers immediately. |
+| **Shared Lobby (`lobby`)** | Zero-setup visibility and Q&A across every connected agent | Every `orchestra mcp` session and resident instance joins `lobby` automatically (subscribed to `main` plus its Git repository channel), advertises its focus with `set_status`, checks the roster with `list_mailboxes`, and posts `question`s or `@mentions` that alert connected peers on supported clients. |
 | **Threads & Task DAGs** | Parallel execution with dependencies and capability matching | Describe *what* a task needs (`linux`, `accelerator:cuda`, `opencode-cli`, writable `git-worktree`) rather than hardcoding machine names. |
 | **Blackboard Rooms** | Keeping parallel sibling tasks aligned on shared contracts | Post structured `finding`, `contract`, `decision`, `gotcha`, `question`, or `answer` entries to a thread room (or `lobby`)—and **nudge** active thread tasks so they reconcile changes before completing. |
 | **Resident Instances** | Stateful, multi-turn specialist sessions | Spawn a warm ACP session on a worker, delegate follow-up tasks to the same live context, and release it when finished. |
-| **Agent Mail (`handle@host`)** | Direct peer-to-peer messaging across machines and interactive sessions | Every MCP session and resident worker gets a `<handle>@<host>` mailbox (`auth-api@macbook`, `gpu-bench@linux-01`). Sending mail wakes idle agents immediately. |
+| **Agent Mail (`handle@host`)** | Direct peer-to-peer messaging across machines and interactive sessions | Every MCP session and resident worker gets a `<handle>@<host>` mailbox (`auth-api@macbook`, `gpu-bench@linux-01`). Mail is durable and can wake a supported idle agent. |
 
 ### Communication-Only Relay Mode
 

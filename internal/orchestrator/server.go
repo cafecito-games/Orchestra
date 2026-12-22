@@ -323,6 +323,10 @@ func NewService(options ServiceOptions) (*Service, error) {
 			if mailbox.Kind != "mcp-session" {
 				continue
 			}
+			if mailbox.PushCapable {
+				mailbox.PushCapable = false
+				state.Mailboxes[mailboxID] = mailbox
+			}
 			if mailbox.Status == "online" {
 				mailbox.Status = "offline"
 				mailbox.LastSeenAt = nowText
@@ -884,6 +888,9 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 					)
 				} else {
 					response.Result = resultBytes
+					if message.IncludeCheckpoint {
+						response.Checkpoint = service.inboxCheckpoint(session)
+					}
 					service.logger.Debug(
 						"client",
 						"tool completed",
@@ -908,19 +915,23 @@ func (service *Service) sendToOrchestratorSession(sessionID string, message prot
 	_ = session.send(context.Background(), message)
 }
 
-func sessionCanReadLobbyChannelInState(
-	state *store.State,
-	session *orchestratorClientSession,
-	channel string,
-	now time.Time,
-) bool {
+func sessionCanReadInState(state *store.State, session *orchestratorClientSession, now time.Time) bool {
 	if session == nil {
 		return false
 	}
 	if session.grantID != "" && !isAccessGrantActiveInState(state, session.grantID, now) {
 		return false
 	}
-	if !protocol.ScopeAllowsOperation(session.scope, protocol.AccessOpRead) {
+	return protocol.ScopeAllowsOperation(session.scope, protocol.AccessOpRead)
+}
+
+func sessionCanReadLobbyChannelInState(
+	state *store.State,
+	session *orchestratorClientSession,
+	channel string,
+	now time.Time,
+) bool {
+	if !sessionCanReadInState(state, session, now) {
 		return false
 	}
 	if !protocol.ScopeAllowsThread(session.scope, protocol.LobbyThreadID) {

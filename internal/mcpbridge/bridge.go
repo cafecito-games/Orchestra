@@ -245,6 +245,7 @@ type Bridge struct {
 	mailRegistration protocol.ClientMailRegistration
 	mailIdentified   bool
 	mailbox          *protocol.AgentMailbox
+	lastHint         protocol.InboxCheckpoint
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -287,7 +288,6 @@ func NewBridge(configuration Configuration) *Bridge {
 			Workspace:     workspaceDirectory,
 			Repository:    repository,
 			Branch:        branch,
-			PushCapable:   true,
 			ProcessID:     processID,
 		},
 	}
@@ -367,9 +367,7 @@ func (connection *capturingConnection) Read(operationContext context.Context) (j
 	message, err := connection.delegate.Read(operationContext)
 	if err == nil {
 		if incomingRequest, ok := message.(*jsonrpc.Request); ok && incomingRequest != nil {
-			if clientName := extractMCPClientName(incomingRequest.Method, incomingRequest.Params); clientName != "" {
-				connection.bridge.recordDiscoveredHarness(operationContext, clientName)
-			}
+			connection.bridge.recordMCPClient(operationContext, incomingRequest.Method, incomingRequest.Params)
 		}
 	}
 	return message, err
@@ -387,45 +385,38 @@ func (connection *capturingConnection) SessionID() string {
 	return connection.delegate.SessionID()
 }
 
-func extractMCPClientName(method string, rawParameters json.RawMessage) string {
+func (bridge *Bridge) recordMCPClient(operationContext context.Context, method string, rawParameters json.RawMessage) {
 	if method != "initialize" && method != "server/discover" {
-		return ""
-	}
-	if len(rawParameters) == 0 {
-		return ""
-	}
-	var payload struct {
-		ClientInfo *struct {
-			Name string `json:"name"`
-		} `json:"clientInfo"`
-		Meta map[string]json.RawMessage `json:"_meta"`
-	}
-	if json.Unmarshal(rawParameters, &payload) != nil {
-		return ""
-	}
-	if payload.ClientInfo != nil && strings.TrimSpace(payload.ClientInfo.Name) != "" {
-		return strings.TrimSpace(payload.ClientInfo.Name)
-	}
-	if rawMetaClient, exists := payload.Meta["io.modelcontextprotocol/clientInfo"]; exists {
-		var metaClient struct {
-			Name string `json:"name"`
-		}
-		if json.Unmarshal(rawMetaClient, &metaClient) == nil && strings.TrimSpace(metaClient.Name) != "" {
-			return strings.TrimSpace(metaClient.Name)
-		}
-	}
-	return ""
-}
-
-func (bridge *Bridge) recordDiscoveredHarness(operationContext context.Context, clientName string) {
-	trimmed := strings.TrimSpace(clientName)
-	if trimmed == "" {
 		return
 	}
+	var payload struct {
+		ClientInfo   mcp.Implementation         `json:"clientInfo"`
+		Capabilities mcp.ClientCapabilities     `json:"capabilities"`
+		Meta         map[string]json.RawMessage `json:"_meta"`
+	}
+	if json.Unmarshal(rawParameters, &payload) != nil {
+		return
+	}
+	name := strings.TrimSpace(payload.ClientInfo.Name)
+	if name == "" {
+		var metaClient mcp.Implementation
+		if json.Unmarshal(payload.Meta["io.modelcontextprotocol/clientInfo"], &metaClient) == nil {
+			name = strings.TrimSpace(metaClient.Name)
+		}
+	}
+	// A harness name alone cannot establish whether channel delivery is enabled.
+	_, pushCapable := payload.Capabilities.Experimental["claude/channel"].(map[string]any)
 	bridge.mailMutex.Lock()
-	changed := bridge.mailRegistration.Harness != trimmed || !bridge.mailIdentified
-	bridge.mailRegistration.Harness = trimmed
-	bridge.mailIdentified = true
+	changed := false
+	if name != "" && (!bridge.mailIdentified || bridge.mailRegistration.Harness != name) {
+		bridge.mailRegistration.Harness = name
+		bridge.mailIdentified = true
+		changed = true
+	}
+	if method == "initialize" && bridge.mailRegistration.PushCapable != pushCapable {
+		bridge.mailRegistration.PushCapable = pushCapable
+		changed = true
+	}
 	bridge.mailMutex.Unlock()
 	if changed {
 		bridge.identifyMailbox(operationContext)
@@ -453,16 +444,6 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 			},
 		},
 	)
-	protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-		return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
-			if method == "initialize" && request != nil {
-				if initializeParameters, ok := request.GetParams().(*mcp.InitializeParams); ok && initializeParameters != nil && initializeParameters.ClientInfo != nil {
-					bridge.recordDiscoveredHarness(operationContext, initializeParameters.ClientInfo.Name)
-				}
-			}
-			return next(operationContext, method, request)
-		}
-	})
 	bridge.toolMutex.Lock()
 	bridge.protocolServer = protocolServer
 	definitions := orchestrator.OrchestratorToolDefinitions()
@@ -486,7 +467,8 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		tool.OutputSchema = definition.OutputSchema
 	}
 	protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments)
+		var checkpoint protocol.InboxCheckpoint
+		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
 		if rpcErr != nil {
 			errorText, _ := json.Marshal(rpcErr)
 			return &mcp.CallToolResult{
@@ -502,10 +484,12 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 				IsError: true,
 			}, nil
 		}
-		return &mcp.CallToolResult{
+		result := &mcp.CallToolResult{
 			Content:           []mcp.Content{&mcp.TextContent{Text: string(resultBytes)}},
 			StructuredContent: structured,
-		}, nil
+		}
+		result.Content = bridge.appendCheckpointHint(result.Content, checkpoint)
+		return result, nil
 	})
 }
 
@@ -559,12 +543,13 @@ func (bridge *Bridge) invokeTool(
 	operationContext context.Context,
 	toolName string,
 	rawArguments json.RawMessage,
+	checkpoint *protocol.InboxCheckpoint,
 ) (json.RawMessage, *protocol.HubRPCError) {
 	if toolName == "post_artifact" {
-		return bridge.invokePostArtifact(operationContext, rawArguments)
+		return bridge.invokePostArtifact(operationContext, rawArguments, checkpoint)
 	}
 
-	resultBytes, rpcErr := bridge.callOverWebSocket(operationContext, toolName, rawArguments)
+	resultBytes, rpcErr := bridge.callOverWebSocket(operationContext, toolName, rawArguments, checkpoint)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -627,6 +612,7 @@ func (bridge *Bridge) invokeTool(
 func (bridge *Bridge) invokePostArtifact(
 	operationContext context.Context,
 	rawArguments json.RawMessage,
+	checkpoint *protocol.InboxCheckpoint,
 ) (json.RawMessage, *protocol.HubRPCError) {
 	var argumentsMap map[string]any
 	if len(rawArguments) > 0 {
@@ -640,7 +626,7 @@ func (bridge *Bridge) invokePostArtifact(
 	filePathValue, _ := argumentsMap["filePath"].(string)
 	filePathValue = strings.TrimSpace(filePathValue)
 	if filePathValue == "" {
-		return bridge.callOverWebSocket(operationContext, "post_artifact", rawArguments)
+		return bridge.callOverWebSocket(operationContext, "post_artifact", rawArguments, checkpoint)
 	}
 
 	cleanPath, err := filepath.Abs(filePathValue)
@@ -674,7 +660,7 @@ func (bridge *Bridge) invokePostArtifact(
 		return nil, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
 	}
 
-	grantPayload, target, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, "post_artifact", forwardedArguments)
+	grantPayload, target, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, "post_artifact", forwardedArguments, checkpoint)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -727,8 +713,9 @@ func (bridge *Bridge) callOverWebSocket(
 	operationContext context.Context,
 	toolName string,
 	rawArguments json.RawMessage,
+	checkpoint *protocol.InboxCheckpoint,
 ) (json.RawMessage, *protocol.HubRPCError) {
-	result, _, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, toolName, rawArguments)
+	result, _, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, toolName, rawArguments, checkpoint)
 	return result, rpcErr
 }
 
@@ -736,6 +723,7 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 	operationContext context.Context,
 	toolName string,
 	rawArguments json.RawMessage,
+	checkpoint *protocol.InboxCheckpoint,
 ) (json.RawMessage, connectionTarget, *protocol.HubRPCError) {
 	waitConnectContext, cancelWait := context.WithTimeout(operationContext, 10*time.Second)
 	connection, target, waitErr := bridge.awaitConnectionWithTarget(waitConnectContext)
@@ -765,11 +753,12 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 		rawArguments = json.RawMessage(`{}`)
 	}
 	encodedCall, err := json.Marshal(protocol.OrchestratorClientMessage{
-		Type:      "tool.call",
-		RequestID: requestID,
-		Tool:      toolName,
-		Arguments: rawArguments,
-		At:        time.Now().UTC().Format(time.RFC3339Nano),
+		Type:              "tool.call",
+		IncludeCheckpoint: checkpoint != nil,
+		RequestID:         requestID,
+		Tool:              toolName,
+		Arguments:         rawArguments,
+		At:                time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
 		return nil, connectionTarget{}, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
@@ -793,6 +782,9 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 	case response := <-responseChannel:
 		if response.Error != nil {
 			return nil, connectionTarget{}, response.Error
+		}
+		if checkpoint != nil && response.Checkpoint != nil {
+			*checkpoint = *response.Checkpoint
 		}
 		if len(response.Result) == 0 {
 			return json.RawMessage(`{}`), target, nil
@@ -913,7 +905,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	close(bridge.connected)
 	bridge.connectionMutex.Unlock()
 
-	if _, nowIdentified := bridge.snapshotMailRegistration(); nowIdentified && !wasIdentified {
+	if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable || (nowIdentified && !wasIdentified) {
 		go bridge.identifyMailbox(operationContext)
 	}
 	if reattach {
@@ -1207,7 +1199,7 @@ func (bridge *Bridge) reattachRememberedThreads(operationContext context.Context
 
 	for _, threadID := range threadIDs {
 		arguments, _ := json.Marshal(map[string]string{"threadId": threadID})
-		_, _ = bridge.callOverWebSocket(operationContext, "attach_thread", arguments)
+		_, _ = bridge.callOverWebSocket(operationContext, "attach_thread", arguments, nil)
 	}
 }
 
