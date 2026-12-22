@@ -42,6 +42,7 @@ type ListMailboxesResult struct {
 }
 
 type SendMailInput struct {
+	ConversationID string                     `json:"conversationId,omitempty"`
 	IdempotencyKey string                     `json:"idempotencyKey"`
 	From           string                     `json:"from,omitempty"`
 	To             string                     `json:"to,omitempty"`
@@ -60,12 +61,13 @@ type SendMailResult struct {
 }
 
 type ReadMailInput struct {
-	Address       string `json:"address,omitempty"`
-	Box           string `json:"box,omitempty"`
-	UnreadOnly    bool   `json:"unreadOnly,omitempty"`
-	AfterSequence int64  `json:"afterSequence,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
-	MarkRead      *bool  `json:"markRead,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
+	Address        string `json:"address,omitempty"`
+	Box            string `json:"box,omitempty"`
+	UnreadOnly     bool   `json:"unreadOnly,omitempty"`
+	AfterSequence  int64  `json:"afterSequence,omitempty"`
+	Limit          int    `json:"limit,omitempty"`
+	MarkRead       *bool  `json:"markRead,omitempty"`
 }
 
 type ReadMailResult struct {
@@ -577,6 +579,14 @@ func (service *Service) SendMail(
 	caller CallerIdentity,
 	input SendMailInput,
 ) (SendMailResult, error) {
+	if err := service.validateConversationID(input.ConversationID); err != nil {
+		return SendMailResult{}, err
+	}
+	if strings.TrimSpace(input.ReplyToID) != "" {
+		if err := requireScopeOperation(caller, protocol.AccessOpRead); err != nil {
+			return SendMailResult{}, err
+		}
+	}
 	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
 	if idempotencyKey == "" || !protocol.IsBoundedString(idempotencyKey, 128) {
 		return SendMailResult{}, invalidRequest("idempotencyKey is required and must be at most 128 bytes")
@@ -596,11 +606,25 @@ func (service *Service) SendMail(
 	}
 
 	sourceKey := caller.SourceKey()
-	receiptKey := sourceKey + "\x00mail\x00" + idempotencyKey
 	digest := canonicalDigest(input)
 
 	var result SendMailResult
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		nowText := service.nowUTC()
+		senderMailbox, senderErr := service.ensureCallerMailboxInState(state, caller, input.From, nowText)
+		if senderErr != nil {
+			return senderErr
+		}
+
+		// Concurrent sessions may share a client ID. A retry may return
+		// private message data only to the original sending mailbox.
+		receiptKey := sourceKey + "\x00mail\x00" + idempotencyKey
+		if caller.Kind == "orchestrator-client" {
+			legacy, exists := state.MailReceipts[receiptKey]
+			if !exists || state.MailMessages[legacy.MessageID].FromMailboxID != senderMailbox.ID {
+				receiptKey = sourceKey + "\x00mailbox:" + senderMailbox.ID + "\x00" + idempotencyKey
+			}
+		}
 		if existingReceipt, found := state.MailReceipts[receiptKey]; found {
 			if existingReceipt.Digest != digest {
 				return conflictError("idempotency_conflict", "idempotencyKey was already used for a different send_mail request")
@@ -616,22 +640,17 @@ func (service *Service) SendMail(
 			return nil
 		}
 
-		nowText := service.nowUTC()
-		senderMailbox, senderErr := service.ensureCallerMailboxInState(state, caller, input.From, nowText)
-		if senderErr != nil {
-			return senderErr
-		}
-
 		targetQuery := strings.TrimSpace(input.To)
 		var replyTarget *protocol.MailMessage
 		if strings.TrimSpace(input.ReplyToID) != "" {
 			original, exists := state.MailMessages[strings.TrimSpace(input.ReplyToID)]
-			if !exists {
-				return notFound(fmt.Sprintf("replyToId %q does not exist", input.ReplyToID))
+			if !exists || (caller.Kind != "operator" && !mailParticipant(original, senderMailbox.ID)) {
+				return notFound("replyToId does not exist")
 			}
 			replyTarget = &original
 			if targetQuery == "" {
-				targetQuery = original.FromAddress
+				// A previous address may have been reassigned after a rename.
+				targetQuery = state.Mailboxes[original.FromMailboxID].Address
 			}
 			if subject == "" && original.Subject != "" {
 				if strings.HasPrefix(strings.ToLower(original.Subject), "re:") {
@@ -663,12 +682,21 @@ func (service *Service) SendMail(
 		if blockErr != nil {
 			return invalidBlockError(blockErr)
 		}
-		replyToID := ""
+		replyToID, parentConversation := "", ""
 		if replyTarget != nil {
+			if !mailParticipant(*replyTarget, recipientMailbox.ID) {
+				return forbiddenError("a mail reply can only target a participant in the original exchange")
+			}
 			replyToID = replyTarget.ID
+			parentConversation = replyTarget.ConversationID
+		}
+		conversationID, conversationErr := resolveConversationID(input.ConversationID, parentConversation)
+		if conversationErr != nil {
+			return conversationErr
 		}
 
 		message := protocol.MailMessage{
+			ConversationID: conversationID,
 			ID:             protocol.NewIdentifier("mail"),
 			Sequence:       sequence,
 			SourceKey:      sourceKey,
@@ -774,6 +802,12 @@ func (service *Service) ReadMail(
 	caller CallerIdentity,
 	input ReadMailInput,
 ) (ReadMailResult, error) {
+	if err := requireScopeOperation(caller, protocol.AccessOpRead); err != nil {
+		return ReadMailResult{}, err
+	}
+	if err := service.validateConversationID(input.ConversationID); err != nil {
+		return ReadMailResult{}, err
+	}
 	box := strings.ToLower(strings.TrimSpace(input.Box))
 	if box == "" {
 		box = "inbox"
@@ -790,7 +824,7 @@ func (service *Service) ReadMail(
 		limit = protocol.MaximumMailReadLimit
 	}
 
-	markRead := box == "inbox"
+	markRead := box == "inbox" && input.ConversationID == ""
 	if input.MarkRead != nil {
 		markRead = *input.MarkRead && box == "inbox"
 	}
@@ -800,26 +834,20 @@ func (service *Service) ReadMail(
 		nowText := service.nowUTC()
 		var targetMailbox protocol.AgentMailbox
 		if strings.TrimSpace(input.Address) != "" {
-			if caller.Kind == "run" {
+			resolved, found := resolveMailboxInState(state, input.Address)
+			if !found {
+				return notFound(fmt.Sprintf("mailbox %q does not exist", input.Address))
+			}
+			if caller.Kind != "operator" {
 				callerMailbox, resolveErr := service.ensureCallerMailboxInState(state, caller, "", nowText)
 				if resolveErr != nil {
 					return resolveErr
 				}
-				resolved, found := resolveMailboxInState(state, input.Address)
-				if !found {
-					return notFound(fmt.Sprintf("mailbox %q does not exist", input.Address))
-				}
 				if resolved.ID != callerMailbox.ID {
-					return forbiddenError("worker run can only read its own mailbox")
+					return forbiddenError("agents can only read their own mailbox")
 				}
-				targetMailbox = resolved
-			} else {
-				resolved, found := resolveMailboxInState(state, input.Address)
-				if !found {
-					return notFound(fmt.Sprintf("mailbox %q does not exist", input.Address))
-				}
-				targetMailbox = resolved
 			}
+			targetMailbox = resolved
 		} else {
 			resolved, resolveErr := service.ensureCallerMailboxInState(state, caller, "", nowText)
 			if resolveErr != nil {
@@ -828,7 +856,7 @@ func (service *Service) ReadMail(
 			targetMailbox = resolved
 		}
 
-		matched := collectMailMessages(state, targetMailbox.ID, box, input.UnreadOnly, input.AfterSequence)
+		matched := collectMailMessages(state, targetMailbox.ID, box, input)
 		hasMore := false
 		if len(matched) > limit {
 			hasMore = true
@@ -2014,11 +2042,13 @@ func collectMailMessages(
 	state *store.State,
 	mailboxID string,
 	box string,
-	unreadOnly bool,
-	afterSequence int64,
+	input ReadMailInput,
 ) []protocol.MailMessage {
 	var matched []protocol.MailMessage
 	for _, message := range state.MailMessages {
+		if input.ConversationID != "" && message.ConversationID != input.ConversationID {
+			continue
+		}
 		if box == "sent" {
 			if message.FromMailboxID != mailboxID {
 				continue
@@ -2027,10 +2057,10 @@ func collectMailMessages(
 			if message.ToMailboxID != mailboxID {
 				continue
 			}
-			if unreadOnly && message.Read {
+			if input.UnreadOnly && message.Read {
 				continue
 			}
-			if afterSequence > 0 && message.Sequence <= afterSequence {
+			if input.AfterSequence > 0 && message.Sequence <= input.AfterSequence {
 				continue
 			}
 		}

@@ -17,6 +17,7 @@ import (
 )
 
 type ReadRoomInput struct {
+	ConversationID         string   `json:"conversationId,omitempty"`
 	ThreadID               string   `json:"threadId,omitempty"`
 	Channel                string   `json:"channel,omitempty"`
 	AfterSequence          int64    `json:"afterSequence,omitempty"`
@@ -58,6 +59,7 @@ type ReadRoomResult struct {
 }
 
 type PostRoomMessageInput struct {
+	ConversationID          string                     `json:"conversationId,omitempty"`
 	ThreadID                string                     `json:"threadId,omitempty"`
 	IdempotencyKey          string                     `json:"idempotencyKey"`
 	Channel                 string                     `json:"channel,omitempty"`
@@ -131,6 +133,12 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		return ReadRoomResult{}, err
 	}
 	if err := requireScopeThread(caller, threadID); err != nil {
+		return ReadRoomResult{}, err
+	}
+	if input.ConversationID != "" && !protocol.IsLobbyThreadID(threadID) {
+		return ReadRoomResult{}, invalidRequest("conversationId is only supported in the lobby")
+	}
+	if err := service.validateConversationID(input.ConversationID); err != nil {
 		return ReadRoomResult{}, err
 	}
 	readChannel, channelErr := protocol.NormalizeRoomReadChannel(input.Channel)
@@ -227,6 +235,10 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 				continue
 			}
 			if len(input.Kinds) > 0 && !slices.Contains(input.Kinds, entry.Kind) {
+				throughSequence = entry.Sequence
+				continue
+			}
+			if input.ConversationID != "" && input.ConversationID != entry.ConversationID {
 				throughSequence = entry.Sequence
 				continue
 			}
@@ -370,7 +382,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		}
 	}
 
-	if caller.Kind != "run" {
+	if caller.Kind != "run" && input.ConversationID == "" {
 		if path, exists, pathErr := service.store.RoomJSONLPath(threadID); pathErr == nil && exists {
 			result.Path = path
 		}
@@ -423,7 +435,7 @@ func (service *Service) readLobbyRoomForMember(
 		}
 
 		effectiveAfterSequence := input.AfterSequence
-		if afterSequenceOmitted {
+		if afterSequenceOmitted && input.ConversationID == "" {
 			effectiveAfterSequence = mailbox.LobbyReadSequence
 		}
 
@@ -455,6 +467,10 @@ func (service *Service) readLobbyRoomForMember(
 				throughSequence = entry.Sequence
 				continue
 			}
+			if input.ConversationID != "" && input.ConversationID != entry.ConversationID {
+				throughSequence = entry.Sequence
+				continue
+			}
 			if !protocol.MatchesLabelFilters(entry.Labels, labelFilters) {
 				throughSequence = entry.Sequence
 				continue
@@ -470,7 +486,7 @@ func (service *Service) readLobbyRoomForMember(
 			throughSequence = head.HeadSequence
 		}
 
-		canAdvance := readChannel == "" &&
+		canAdvance := input.ConversationID == "" && readChannel == "" &&
 			len(input.Kinds) == 0 &&
 			len(labelFilters) == 0 &&
 			!skippedSubscribedByScope &&
@@ -498,7 +514,7 @@ func (service *Service) readLobbyRoomForMember(
 		return ReadRoomResult{}, err
 	}
 
-	if caller.Kind != "run" {
+	if caller.Kind != "run" && input.ConversationID == "" {
 		if path, exists, pathErr := service.store.RoomJSONLPath(protocol.LobbyThreadID); pathErr == nil && exists {
 			result.Path = path
 		}
@@ -538,6 +554,12 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		return PostRoomMessageResult{}, err
 	}
 	if err := requireScopeThread(caller, threadID); err != nil {
+		return PostRoomMessageResult{}, err
+	}
+	if input.ConversationID != "" && !protocol.IsLobbyThreadID(threadID) {
+		return PostRoomMessageResult{}, invalidRequest("conversationId is only supported in the lobby")
+	}
+	if err := service.validateConversationID(input.ConversationID); err != nil {
 		return PostRoomMessageResult{}, err
 	}
 	idempotencyKey := strings.TrimSpace(input.IdempotencyKey)
@@ -612,6 +634,7 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 	}
 
 	normalizedInput := PostRoomMessageInput{
+		ConversationID:          input.ConversationID,
 		ThreadID:                threadID,
 		IdempotencyKey:          idempotencyKey,
 		Channel:                 normalizedChannel,
@@ -723,17 +746,31 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 			}
 		}
 
+		var conversationID string
 		if protocol.IsLobbyThreadID(threadID) {
+			var parentConversation string
 			for _, target := range []*int64{input.ReplyToSequence, input.SupersedesSequence} {
 				if target == nil {
 					continue
 				}
-				_, found := slices.BinarySearchFunc(state.RoomMessages[threadID], *target, func(entry protocol.RoomMessage, sequence int64) int {
+				index, found := slices.BinarySearchFunc(state.RoomMessages[threadID], *target, func(entry protocol.RoomMessage, sequence int64) int {
 					return cmp.Compare(entry.Sequence, sequence)
 				})
 				if !found {
 					return invalidRequest(fmt.Sprintf("lobby message #%d has expired", *target))
 				}
+				if target == input.ReplyToSequence {
+					parent := state.RoomMessages[threadID][index]
+					if !protocol.ScopeAllowsOperation(caller.Scope, protocol.AccessOpRead) || !protocol.ScopeAllowsRoomChannel(caller.Scope, parent.Channel) {
+						return forbiddenError("reply parent is outside the permitted lobby scope")
+					}
+					parentConversation = parent.ConversationID
+				}
+			}
+			var conversationErr error
+			conversationID, conversationErr = resolveConversationID(input.ConversationID, parentConversation)
+			if conversationErr != nil {
+				return conversationErr
 			}
 		}
 
@@ -822,6 +859,7 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		}
 
 		message := protocol.RoomMessage{
+			ConversationID:     conversationID,
 			Sequence:           nextSequence,
 			ID:                 protocol.NewRoomMessageIdentifier(),
 			ThreadID:           threadID,

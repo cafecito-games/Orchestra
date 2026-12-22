@@ -162,12 +162,13 @@ var definitions = map[string]toolDefinition{
 		title:       "Read thread room",
 		description: "Read ordered blackboard entries for the current thread (or the reserved lobby thread for resident instances) and advance your task's lastReadRoomSequence cursor.",
 		input: object(schema{
-			"threadId":      text(),
-			"afterSequence": schema{"type": "integer", "minimum": 0},
-			"channel":       text(),
-			"kinds":         list(enum(protocol.RoomMessageKinds...)),
-			"labels":        list(text()),
-			"limit":         schema{"type": "integer", "minimum": 1, "maximum": protocol.MaximumRoomReadLimit},
+			"conversationId": map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Look up a lobby conversation across retained history without advancing the cursor. Use channel * for all permitted channels."},
+			"threadId":       text(),
+			"afterSequence":  schema{"type": "integer", "minimum": 0},
+			"channel":        text(),
+			"kinds":          list(enum(protocol.RoomMessageKinds...)),
+			"labels":         list(text()),
+			"limit":          schema{"type": "integer", "minimum": 1, "maximum": protocol.MaximumRoomReadLimit},
 		}),
 		output: resultSchema(schema{
 			"threadId": text(), "room": anyObject(), "channel": text(), "messages": objects(),
@@ -455,6 +456,7 @@ var definitions = map[string]toolDefinition{
 		title:       "Send agent mail",
 		description: "Send a peer-to-peer prompt or reply to another agent by <handle>@<host>, pushing/waking the target agent immediately when supported.",
 		input: object(schema{
+			"conversationId": map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Copy a conversationId from a related lobby post or mail. Replies inherit the parent key."},
 			"idempotencyKey": text(),
 			"to":             text(),
 			"replyToId":      text(),
@@ -467,13 +469,14 @@ var definitions = map[string]toolDefinition{
 	},
 	"read_mail": {
 		title:       "Read agent mail",
-		description: "Read messages in this agent's inbox or sent folder, optionally marking inbox messages read.",
+		description: "Read only this agent's inbox or sent folder. Inbox messages are marked read by default except when filtering by conversationId.",
 		input: object(schema{
-			"box":           enum("inbox", "sent"),
-			"unreadOnly":    boolean(),
-			"afterSequence": schema{"type": "integer", "minimum": 0},
-			"limit":         schema{"type": "integer", "minimum": 1, "maximum": protocol.MaximumMailReadLimit},
-			"markRead":      boolean(),
+			"conversationId": map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Filter your own inbox or sent mail by conversationId. Filtered reads default to markRead=false."},
+			"box":            enum("inbox", "sent"),
+			"unreadOnly":     boolean(),
+			"afterSequence":  schema{"type": "integer", "minimum": 0},
+			"limit":          schema{"type": "integer", "minimum": 1, "maximum": protocol.MaximumMailReadLimit},
+			"markRead":       boolean(),
 		}),
 		output: resultSchema(schema{"mailbox": anyObject(), "messages": objects(), "hasMore": boolean()}, "mailbox", "messages", "hasMore"),
 	},
@@ -559,6 +562,7 @@ var definitions = map[string]toolDefinition{
 
 func postRoomMessageInputSchema(canDelegate bool) schema {
 	properties := schema{
+		"conversationId":          map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Lobby only. Copy a conversationId from a related mail or lobby post. Publish only public text. Replies inherit the parent key."},
 		"threadId":                text(),
 		"idempotencyKey":          text(),
 		"kind":                    enum(protocol.PostableRoomMessageKinds...),
