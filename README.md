@@ -159,6 +159,41 @@ Offline MCP sessions disappear from `orchestra lobby who`, `list_mailboxes` and 
 
 The hub updates its SQLite store and regenerates the Lobby's `messages.jsonl` mirror. Avoid downgrading a pruned data directory to v0.5.0, which expects consecutive message numbers.
 
+### 5. Follow upstream contracts
+
+In the **consumer** checkout (for example UzirEdit), commit a regular file named `.orchestra-subscriptions.json` at the Git worktree root. Each new `orchestra mcp` process reads that file once and registers its filters with the hub. Use this file to follow Uzir releases and the script API.
+
+```json
+{
+  "subscriptions": [{
+    "repository": "cafecito-games/uzir",
+    "paths": ["pack-formats.json", "apps/pkg/worldscript/**", "apps/server/cmd/scriptsim/**", "protocol/**"],
+    "events": ["contract_changed", "ci_failing", "integration_ready", "merged"]
+  }]
+}
+```
+
+When an agent announces work on an issue, the producer can see up to eight online subscriber addresses for that repository and issue, even if their filters only select later milestones. This discovery uses inherited subscriptions and respects channel access. Temporary watches and filter details stay private.
+
+The hub matches `contract-event@1` blocks in Lobby `contract` posts against the exact repository name (case insensitive), optional issue number and selected events. A path is an exact file name or a recursive `directory/**` prefix, case sensitive. Paths filter `contract_changed` notices. Unknown paths still trigger a selected breaking change or blocker. Other selected milestones always arrive with the available path evidence. A fixture-only CI fix outside the watched files reports “no watched paths changed”. Missing evidence reports “path impact unknown”.
+
+For “notify me when Uzir #7576 merges or its script API changes first”, the agent can call the stdio-only `watch_contract` tool with these arguments.
+
+```json
+{
+  "action": "add", "id": "uzir-7576", "untilMerged": true,
+  "repository": "cafecito-games/uzir", "issue": 7576,
+  "paths": ["apps/server/cmd/scriptsim/**"],
+  "events": ["contract_changed", "merged"]
+}
+```
+
+Use `{"action":"list"}` to inspect the filters and `{"action":"remove","id":"uzir-7576"}` to cancel a temporary watch. Reuse the ID to replace its settings. Only temporary issue watches support `untilMerged`. A visible matching merge ends them even when the watch omits the merge event.
+
+- **Delivery** respects Lobby read grants and skips your own posts. Matching blockers and breaking changes can interrupt supported clients unless the author sets `wake: false`. Up to four matches appear alongside each successful Orchestra tool result, including urgent items in case a push went unnoticed. The bridge keeps the newest 16 pending items. Overlapping filters produce one notice per event. Checkpoint delivery leaves the Lobby read cursor unchanged.
+- **Recovery** starts at the current Lobby head. The same process reconnecting to the same endpoint and grant resumes its filters and checks up to the latest 512 retained Lobby entries. Older or expired entries, including merges, may be missed. Restarting drops temporary watches and pending notices and reloads the repository file. Check recent Lobby history manually after a restart or extended outage.
+- **Limits** include a 32 KiB file, 32 total subscriptions per process and 32 paths per subscription. A malformed file or symlink is ignored with a checkpoint warning. Filters travel to the hub. Keep secrets out of repository configuration.
+
 ---
 
 ## Quickstart (Local in 60 Seconds)

@@ -84,8 +84,15 @@ func (bridge *Bridge) announceIssueBranch(ctx context.Context, last protocol.Cli
 		}},
 	}
 	payload, _ := json.Marshal(post)
-	if _, rpcErr := bridge.callOverWebSocket(ctx, "post_room_message", payload, nil); rpcErr != nil && rpcErr.Retryable {
+	response, rpcErr := bridge.callOverWebSocket(ctx, "post_room_message", payload, nil)
+	if rpcErr != nil && rpcErr.Retryable {
 		return protocol.ClientMailRegistration{}
+	}
+	var result orchestrator.PostRoomMessageResult
+	if rpcErr == nil && json.Unmarshal(response, &result) == nil && len(result.InterestedConsumers) > 0 {
+		bridge.contracts.mu.Lock()
+		bridge.contracts.enqueue(fmt.Sprintf("Repository subscribers for %s#%d: %s", repository, issue, strings.Join(result.InterestedConsumers, ", ")))
+		bridge.contracts.mu.Unlock()
 	}
 	return registration
 }

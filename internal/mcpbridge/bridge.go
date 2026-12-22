@@ -217,6 +217,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 }
 
 type Bridge struct {
+	contracts     bridgeContracts
 	configuration Configuration
 	sessionID     string
 
@@ -446,6 +447,7 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 	)
 	bridge.toolMutex.Lock()
 	bridge.protocolServer = protocolServer
+	bridge.addTool(protocolServer, contractWatchTool())
 	definitions := orchestrator.OrchestratorToolDefinitions()
 	if bridge.toolScopesKnown {
 		definitions = toolDefinitionsForScopes(bridge.toolScopes)
@@ -489,6 +491,7 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 			StructuredContent: structured,
 		}
 		result.Content = bridge.appendCheckpointHint(result.Content, checkpoint)
+		result.Content = bridge.contracts.appendHints(result.Content)
 		return result, nil
 	})
 }
@@ -876,6 +879,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		ClientID:        bridge.configuration.ClientID,
 		SessionID:       bridge.sessionID,
 		Mail:            &initialRegistration,
+		ContractWatches: bridge.contracts.registration(initialRegistration.Workspace, targetEndpoint, targetToken),
 		At:              time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	writeContext, cancelWrite := context.WithTimeout(operationContext, 10*time.Second)
@@ -899,6 +903,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		bridge.storeMailbox(*welcome.Mailbox)
 	}
 	bridge.applyToolScopes(welcome.Scopes)
+	bridge.receiveContractUpdate(welcome)
 
 	bridge.connectionMutex.Lock()
 	bridge.connection = connection
@@ -932,6 +937,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		var message protocol.OrchestratorServerMessage
 		if err := json.Unmarshal(payload, &message); err != nil {
 			continue
+		}
+		if message.ContractUpdate != nil {
+			bridge.receiveContractUpdate(message)
 		}
 		switch message.Type {
 		case "tool.result", "mail.identified":

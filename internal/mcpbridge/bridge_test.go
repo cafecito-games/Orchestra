@@ -115,7 +115,7 @@ func TestStdioBridgeInitializeToolsCallArtifactUploadAndDoorbell(t *testing.T) {
 	assert.NotContains(t, string(listRawBytes), `"outputSchema":null`)
 	listResult := listResponse["result"].(map[string]any)
 	toolsSlice := listResult["tools"].([]any)
-	assert.Len(t, toolsSlice, len(protocol.OrchestratorToolNames))
+	assert.Len(t, toolsSlice, len(protocol.OrchestratorToolNames)+1) // watch_contract is stdio-only
 	bridgeToolsByName := map[string]map[string]any{}
 	for _, rawTool := range toolsSlice {
 		toolMap := rawTool.(map[string]any)
