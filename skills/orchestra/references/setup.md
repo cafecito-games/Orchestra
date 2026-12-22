@@ -1,0 +1,89 @@
+# Set up Orchestra
+
+## Check the existing installation
+
+Start with the requested scope. A repository-only change needs the subscription files and offline validation. Installing a skill provides guidance. The Orchestra binary, hub and MCP connection are separate.
+
+```sh
+orchestra version
+orchestra service status
+orchestra mcp status
+orchestra subscriptions --help
+```
+
+Check which binary the harness actually invokes. If a command or MCP tool is missing, check the installed version and transport. Use a build containing the relevant feature. When installation is requested, Homebrew users can run `brew install cafecito-games/tap/orchestra`. From an Orchestra source checkout with Go 1.26+ and Task, `task install` builds and installs into `~/.local/bin`.
+
+## Connect a coding agent
+
+Reuse the intended hub. A machine may be using a remote hub even when no local service is installed. When asked to set up a new local service on Linux or macOS, use `orchestra service install` for the default master or `orchestra service install --mode relay` for communication and pull tasks only. Check `orchestra service status`.
+
+For example, preview the Codex registration, then install it if authorized.
+
+```sh
+orchestra mcp install --harness codex --dry-run
+orchestra mcp install --harness codex
+orchestra mcp status
+```
+
+Other targets are `claude`, `antigravity` and `opencode`. Omitting the target configures detected harnesses. Restart the client or its MCP server. Start the stdio bridge in the intended Git worktree. Confirm `get_mail_identity` shows the expected checkout and use `list_mailboxes` to verify peer visibility.
+
+A local `orchestra mcp` discovers the hub automatically. For a remote hub, use the approved `--endpoint` and supply credentials through the harness's private environment, such as `ORCHESTRA_TOKEN` for bearer authentication. Keep host settings in `~/.orchestra/config.toml`. Do not put endpoints, secrets or commands in subscription files. Direct HTTP MCP clients lack the stdio bridge's Git discovery, subscription loading and `watch_contract` tool.
+
+## Configure a consumer repository
+
+1. Ensure Git is on the bridge’s PATH. Use `git rev-parse --show-toplevel` in the consumer checkout. Identify the upstream producer's advertised repository and relevant paths relative to **its** root. Match the exact repository spelling apart from case. A checkout basename and `owner/name` are distinct.
+2. Inspect existing subscription files. Preserve unrelated names and edits. Use the smallest appropriate scope, in increasing precedence.
+
+| File | Scope |
+| --- | --- |
+| `~/.orchestra/subscriptions.yaml` | Personal defaults in every workspace |
+| `.orchestra/subscriptions.yaml` | Shared team subscriptions at the Git worktree root |
+| `.orchestra/subscriptions.local.yaml` | Personal overrides in this checkout |
+
+A team file should work for a colleague with no personal defaults. For example, in an editor repository watching its engine, use this shared file.
+
+```yaml
+subscriptions:
+  engine-api:
+    repository: team/engine
+    paths: [pack-formats.json, api/**, protocol/**]
+    events: [contract_changed, ci_failing, integration_ready, merged]
+```
+
+For an optional personal override in that checkout, narrow the watch to an issue and disable a global entry.
+
+```yaml
+subscriptions:
+  engine-api:
+    issue: 7576
+    events: [contract_changed, merged]
+  release-feed:
+    enabled: false
+```
+
+Names match case-sensitively. Later layers inherit omitted fields and replace lists. Use `paths: []` to clear path restrictions, `issue: 0` to clear issue filtering and `enabled: true` to re-enable a disabled entry. Use exact file paths or `directory/**`. Paths constrain change events and annotate milestones like CI and merge. Select `implementing` to hear about work starts. The hub receives active filters, including personal defaults, and can show subscribed addresses to producers.
+
+If `.orchestra-subscriptions.json` already exists, the new shared YAML replaces it. Migrate every intended array entry to a named rule before switching. Without shared YAML the old entries remain available as `legacy-1`, `legacy-2`, etc.
+
+3. Keep the local file out of Git. If the project ignores the entire directory, replace that rule with these lines and check `git status --short --untracked-files=all` and `git check-ignore -v .orchestra/subscriptions.local.yaml`. Avoid staging other runtime files.
+
+```gitignore
+**/.orchestra/*
+!/.orchestra/subscriptions.yaml
+```
+
+4. Run these commands from the consumer checkout. They work without a running hub. Confirm that the merged repository, events, paths, optional issue and source files match the request.
+
+```sh
+orchestra subscriptions validate
+orchestra subscriptions list
+orchestra subscriptions list --json
+```
+
+5. Restart the relevant stdio bridge to load changed files. Check `watch_contract({"action":"list"})` for the active filters. Temporary watch IDs and static rule names are independent. If restart is outside the requested scope, report offline validation and the reload still needed.
+
+## Diagnose missing updates
+
+- Invalid settings prevent static registration. Check the validation error, unsupported fields, duplicate names, symlinks, the 32 KiB file limit, 32 active watches and 32 paths per watch.
+- Verify both agents use the same hub and have access to the producer's lobby channel. The producer must post a structured contract event. A Git push alone does not publish CI or merge state. Events from your own mailbox are skipped.
+- Check the next successful Orchestra tool result for reminders. Immediate push requires a running, supporting client. A fresh bridge starts at the current lobby head. Recover earlier decisions with `read_room` on `lobby`, `latest: true` and a topic or repository channel. Check unread mail separately.
