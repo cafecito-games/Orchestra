@@ -155,6 +155,28 @@ func waitForLobbyDoorbell(t *testing.T, session *mcpStdioSession, minimumSequenc
 	return matched
 }
 
+// Simulate a host that only shows tool results to the agent and ignores
+// channel notifications. The first content item is the ordinary JSON result.
+func checkpointHints(t *testing.T, session *mcpStdioSession) string {
+	t.Helper()
+	response := session.callRPC(t, "tools/call", map[string]any{
+		"name": "get_mail_identity", "arguments": map[string]any{},
+	})
+	require.Nil(t, response["error"])
+	result, _ := response["result"].(map[string]any)
+	require.NotNil(t, result["structuredContent"])
+	content, _ := result["content"].([]any)
+	require.NotEmpty(t, content)
+	var hints []string
+	for _, item := range content[1:] {
+		part, _ := item.(map[string]any)
+		if text, ok := part["text"].(string); ok {
+			hints = append(hints, text)
+		}
+	}
+	return strings.Join(hints, "\n")
+}
+
 func TestSystemLobbyEndToEnd(t *testing.T) {
 	binaries := ensureCompiledBinaries(t)
 
@@ -306,6 +328,26 @@ func TestSystemLobbyEndToEnd(t *testing.T) {
 			require.Positive(t, questionPosted.Message.Sequence)
 
 			waitForLobbyDoorbell(t, agentB, questionPosted.Message.Sequence, hubProcess)
+
+			// Neither client negotiated channel support. A direct message and
+			// lobby question must surface even if the host ignores both pushes.
+			assert.False(t, identityB.Mailbox.PushCapable)
+			var sent orchestrator.SendMailResult
+			agentA.callTool(t, "send_mail", map[string]any{
+				"idempotencyKey": "api-compatibility",
+				"to":             identityB.Mailbox.Address,
+				"body":           "Does your integration need v1 support?",
+			}, &sent)
+			assert.Empty(t, sent.Message.DeliveredPushAt)
+			hints := checkpointHints(t, agentB)
+			assert.Contains(t, hints, "read_mail")
+			assert.Contains(t, hints, "read_room")
+			assert.Empty(t, checkpointHints(t, agentB), "unchanged hints should not repeat")
+
+			var unread orchestrator.ReadMailResult
+			agentB.callTool(t, "read_mail", map[string]any{"unreadOnly": true}, &unread)
+			require.Len(t, unread.Messages, 1)
+			assert.Equal(t, sent.Message.ID, unread.Messages[0].ID)
 
 			var bLobbyRead orchestrator.ReadRoomResult
 			agentB.callTool(t, "read_room", map[string]any{

@@ -2769,6 +2769,11 @@ func cancelSupersededQueuedRoomWakeTasksInState(
 	}
 }
 
+func lobbyTargetsMailbox(mailbox protocol.AgentMailbox, handles []string, message protocol.RoomMessage, mentions protocol.ParsedRoomMentions, operator bool) bool {
+	return (operator && mentions.All) || matchesAnyHandle(handles, mentions.Handles) ||
+		(message.Kind == "question" && protocol.InstanceSubscribesToRoomChannel(mailbox.Channels, message.Channel))
+}
+
 func (service *Service) resolveLobbyNotificationTargetsInState(
 	state *store.State,
 	caller CallerIdentity,
@@ -2788,8 +2793,6 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 		callerSessionID = caller.SessionID
 		callerClientID = caller.ClientID
 	}
-	allowAll := parsedMentions.All && caller.Kind == "operator"
-	isQuestion := message.Kind == "question"
 
 	var residentInstanceIDs []string
 	var sessions []*orchestratorClientSession
@@ -2816,14 +2819,7 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 			continue
 		}
 
-		matched := allowAll
-		if !matched && len(parsedMentions.Handles) > 0 && len(candidateHandles) > 0 {
-			matched = matchesAnyHandle(candidateHandles, parsedMentions.Handles)
-		}
-		if !matched && isQuestion {
-			matched = protocol.InstanceSubscribesToRoomChannel(mailbox.Channels, message.Channel)
-		}
-		if !matched {
+		if !lobbyTargetsMailbox(mailbox, candidateHandles, message, parsedMentions, caller.Kind == "operator") {
 			continue
 		}
 

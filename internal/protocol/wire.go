@@ -238,15 +238,16 @@ type HubRPCResponse struct {
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.
 type OrchestratorClientMessage struct {
-	Type            string                  `json:"type"`
-	ProtocolVersion string                  `json:"protocolVersion,omitempty"`
-	ClientID        string                  `json:"clientId,omitempty"`
-	SessionID       string                  `json:"sessionId,omitempty"`
-	Mail            *ClientMailRegistration `json:"mail,omitempty"`
-	RequestID       string                  `json:"requestId,omitempty"`
-	Tool            string                  `json:"tool,omitempty"`
-	Arguments       json.RawMessage         `json:"arguments,omitempty"`
-	At              string                  `json:"at,omitempty"`
+	Type              string                  `json:"type"`
+	ProtocolVersion   string                  `json:"protocolVersion,omitempty"`
+	ClientID          string                  `json:"clientId,omitempty"`
+	SessionID         string                  `json:"sessionId,omitempty"`
+	Mail              *ClientMailRegistration `json:"mail,omitempty"`
+	RequestID         string                  `json:"requestId,omitempty"`
+	Tool              string                  `json:"tool,omitempty"`
+	Arguments         json.RawMessage         `json:"arguments,omitempty"`
+	IncludeCheckpoint bool                    `json:"includeCheckpoint,omitempty"`
+	At                string                  `json:"at,omitempty"`
 }
 
 type DoorbellNotification struct {
@@ -259,6 +260,17 @@ type DoorbellNotification struct {
 	OccurredAt      string   `json:"occurredAt"`
 }
 
+// InboxCheckpoint carries only unread counts and retrieval cursors. The
+// workstation can alert a model without copying untrusted bodies into its turn.
+type InboxCheckpoint struct {
+	MailboxID          string `json:"mailboxId"`
+	MailCount          int    `json:"mailCount,omitempty"`
+	MailSequence       int64  `json:"mailSequence,omitempty"`
+	LobbyCount         int    `json:"lobbyCount,omitempty"`
+	FirstLobbySequence int64  `json:"firstLobbySequence,omitempty"`
+	LobbySequence      int64  `json:"lobbySequence,omitempty"`
+}
+
 type OrchestratorServerMessage struct {
 	Type            string                `json:"type"`
 	ProtocolVersion string                `json:"protocolVersion,omitempty"`
@@ -268,6 +280,7 @@ type OrchestratorServerMessage struct {
 	Scopes          []string              `json:"scopes,omitempty"`
 	RequestID       string                `json:"requestId,omitempty"`
 	Result          json.RawMessage       `json:"result,omitempty"`
+	Checkpoint      *InboxCheckpoint      `json:"checkpoint,omitempty"`
 	Error           *HubRPCError          `json:"error,omitempty"`
 	Doorbell        *DoorbellNotification `json:"doorbell,omitempty"`
 	Mail            *MailNotification     `json:"mail,omitempty"`

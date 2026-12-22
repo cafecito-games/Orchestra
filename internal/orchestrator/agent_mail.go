@@ -210,6 +210,7 @@ func (service *Service) DisconnectClientMailbox(sessionID string) {
 		for mailboxID, mailbox := range state.Mailboxes {
 			if mailbox.Kind == "mcp-session" && mailbox.SessionID == sessionID && mailbox.Status == "online" {
 				mailbox.Status = "offline"
+				mailbox.PushCapable = false
 				mailbox.LobbyOfflineAt = nowText
 				mailbox.UpdatedAt = nowText
 				mailbox.LastSeenAt = nowText
@@ -690,17 +691,17 @@ func (service *Service) SendMail(
 			CreatedAt:      nowText,
 		}
 
-		shouldPushToSession := false
-		targetSessionID := ""
+		var targetSession *orchestratorClientSession
 		shouldTriggerSchedule := false
 
 		if wakeRequested {
 			switch recipientMailbox.Kind {
 			case "mcp-session":
-				if recipientMailbox.Status == "online" && recipientMailbox.SessionID != "" && service.hasLiveOrchestratorSession(recipientMailbox.SessionID) {
+				targetSession = service.mailSessionInState(state, recipientMailbox)
+				// Keep best-effort channel notifications for older clients, but
+				// only report a push attempt for a declared channel capability.
+				if targetSession != nil && recipientMailbox.PushCapable {
 					message.DeliveredPushAt = nowText
-					shouldPushToSession = true
-					targetSessionID = recipientMailbox.SessionID
 				}
 			case "instance":
 				if recipientMailbox.InstanceID != "" {
@@ -741,8 +742,8 @@ func (service *Service) SendMail(
 		recipientAddress := recipientMailbox.Address
 		mutation.OnCommit(func() {
 			service.broadcastMail(committedMessage)
-			if shouldPushToSession && targetSessionID != "" {
-				service.sendToOrchestratorSession(targetSessionID, protocol.OrchestratorServerMessage{
+			if service.isCurrentOrchestratorSession(targetSession) {
+				_ = targetSession.send(context.Background(), protocol.OrchestratorServerMessage{
 					Type: "mail.received",
 					Mail: &protocol.MailNotification{
 						MailboxAddress: recipientAddress,
@@ -1003,14 +1004,17 @@ func (service *Service) WaitForMail(
 	}
 }
 
-func (service *Service) hasLiveOrchestratorSession(sessionID string) bool {
-	if sessionID == "" {
-		return false
+func (service *Service) mailSessionInState(state *store.State, mailbox protocol.AgentMailbox) *orchestratorClientSession {
+	if mailbox.Status != "online" || mailbox.SessionID == "" {
+		return nil
 	}
 	service.clientsMutex.RLock()
-	_, exists := service.clients[sessionID]
+	session := service.clients[mailbox.SessionID]
 	service.clientsMutex.RUnlock()
-	return exists
+	if session == nil || session.clientID != mailbox.ClientID || !sessionCanReadInState(state, session, service.now()) {
+		return nil
+	}
+	return session
 }
 
 func (service *Service) upsertClientMailboxInState(
@@ -1145,8 +1149,10 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 		} else if protocol.IsLobbyMemberMailbox(mailbox) {
 			mailbox.Channels = buildLobbyChannels(mailbox.Repository, state.MailboxAgentChannels[mailbox.ID])
 		}
-		if pushCapable {
-			mailbox.PushCapable = true
+		// A registration replaces the previous capability. Ordinary mailbox
+		// lookups pass no registration and must preserve it.
+		if registration != nil || mutation != nil {
+			mailbox.PushCapable = pushCapable
 		}
 		if requestedName != "" && !mailbox.CustomHandle {
 			if targetHandle, targetHost, _, err := protocol.NormalizeRenameTarget(requestedName, mailbox.Host); err == nil {

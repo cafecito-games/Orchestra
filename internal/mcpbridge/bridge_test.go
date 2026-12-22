@@ -305,7 +305,7 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 		"method":  "initialize",
 		"params": map[string]any{
 			"protocolVersion": "2025-06-18",
-			"capabilities":    map[string]any{},
+			"capabilities":    map[string]any{"experimental": map[string]any{"claude/channel": map[string]any{}}},
 			"clientInfo":      map[string]string{"name": "", "version": "1.0.0"},
 		},
 	})
@@ -336,7 +336,7 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 		resultMap, _ := response["result"].(map[string]any)
 		structured, _ := resultMap["structuredContent"].(map[string]any)
 		mailboxObject, _ := structured["mailbox"].(map[string]any)
-		return mailboxObject["address"] == "claude1234@fabrica"
+		return mailboxObject["address"] == "claude1234@fabrica" && mailboxObject["pushCapable"] == true
 	}, 3*time.Second, 50*time.Millisecond)
 
 	codexRequestID := float64(10)
@@ -352,7 +352,7 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 		resultMap, _ := response["result"].(map[string]any)
 		structured, _ := resultMap["structuredContent"].(map[string]any)
 		mailboxObject, _ := structured["mailbox"].(map[string]any)
-		return mailboxObject["address"] == "codex345@bunker"
+		return mailboxObject["address"] == "codex345@bunker" && mailboxObject["pushCapable"] != true
 	}, 3*time.Second, 50*time.Millisecond)
 
 	claudeRequestID++
@@ -388,6 +388,9 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 	sendResponse := readByID(codexClient, codexRequestID, nil)
 	sendResult := sendResponse["result"].(map[string]any)
 	assert.NotEqual(t, true, sendResult["isError"])
+	sent := sendResult["structuredContent"].(map[string]any)["message"].(map[string]any)
+	assert.NotEmpty(t, sent["deliveredPushAt"])
+	assert.Equal(t, false, sent["read"])
 
 	checkMailNotification := func(candidate map[string]any) bool {
 		t.Helper()
@@ -418,6 +421,52 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 			require.Fail(t, "timed out waiting for notifications/claude/channel agent_mail push")
 		}
 	}
+
+	// The receiving client ignores channel notifications. Only the next
+	// successful tool result should alert it, even after a dispatched push.
+	call := func(client *liveBridgeClient, id float64, name string, args map[string]any) []any {
+		t.Helper()
+		sendRPC(client, map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "tools/call",
+			"params": map[string]any{"name": name, "arguments": args},
+		})
+		result := readByID(client, id, nil)["result"].(map[string]any)
+		require.NotEqual(t, true, result["isError"])
+		content := result["content"].([]any)
+		original, err := json.Marshal(result["structuredContent"])
+		require.NoError(t, err)
+		assert.JSONEq(t, string(original), content[0].(map[string]any)["text"].(string))
+		return content
+	}
+	hint := call(claudeClient, 1001, "list_threads", map[string]any{})
+	require.Len(t, hint, 2)
+	assert.Contains(t, hint[1].(map[string]any)["text"], "Unread mail: 1")
+	assert.Len(t, call(claudeClient, 1002, "list_threads", map[string]any{}), 1)
+	inbox := call(claudeClient, 1003, "read_mail", map[string]any{"unreadOnly": true})
+	assert.Contains(t, inbox[0].(map[string]any)["text"], "Updated GraphQL schema")
+
+	operator := orchestrator.CallerIdentity{Kind: "operator", OperatorID: "ops"}
+	direct, err := service.SendMail(operator, orchestrator.SendMailInput{
+		IdempotencyKey: "missed", To: "codex345@bunker", Body: "Private question",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, direct.Message.DeliveredPushAt)
+	_, err = service.PostRoomMessage(operator, orchestrator.PostRoomMessageInput{
+		ThreadID: protocol.LobbyThreadID, IdempotencyKey: "question", Kind: "question", Body: "Who owns this?",
+	})
+	require.NoError(t, err)
+	hint = call(codexClient, 1004, "list_threads", map[string]any{})
+	require.Len(t, hint, 2)
+	text := hint[1].(map[string]any)["text"].(string)
+	assert.Contains(t, text, "read_mail")
+	assert.Contains(t, text, "read_room")
+	assert.NotContains(t, text, "Private question")
+	assert.NotContains(t, text, "Who owns this?")
+	assert.Len(t, call(codexClient, 1005, "list_threads", map[string]any{}), 1)
+	wait := call(codexClient, 1006, "wait_for_mail", map[string]any{"timeoutMilliseconds": 10})
+	assert.Contains(t, wait[0].(map[string]any)["text"], "Private question")
+	read := call(codexClient, 1007, "read_room", map[string]any{"threadId": protocol.LobbyThreadID})
+	assert.Contains(t, read[0].(map[string]any)["text"], "Who owns this?")
 }
 
 func TestStdioBridgeErrorHandlingAndResilience(t *testing.T) {
@@ -1113,7 +1162,7 @@ func TestInvokePostArtifact_PinsTargetSessionAcrossFailover(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	response, rpcErr := bridge.invokePostArtifact(t.Context(), rawArguments)
+	response, rpcErr := bridge.invokePostArtifact(t.Context(), rawArguments, nil)
 	require.Nil(t, rpcErr)
 	assert.Contains(t, string(response), "art-pinned")
 	assert.Equal(t, int32(1), masterAUploads.Load(), "upload must go to Master A that issued the grant")
@@ -1281,7 +1330,7 @@ func TestBridgeGitRegistrationInsideAndOutsideRepository(t *testing.T) {
 		"channels": []string{"backend"},
 	})
 	require.NoError(t, err)
-	_, rpcErr := repoBridge.invokeTool(t.Context(), "set_status", setStatusArgs)
+	_, rpcErr := repoBridge.invokeTool(t.Context(), "set_status", setStatusArgs, nil)
 	require.Nil(t, rpcErr)
 
 	cachedMailbox := repoBridge.Mailbox()
