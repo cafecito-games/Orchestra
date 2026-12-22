@@ -42,6 +42,7 @@ const (
 
 type Configuration struct {
 	ConfigFilePath           string
+	SubscriptionHome         string
 	Profile                  string
 	Endpoint                 string
 	Token                    string
@@ -89,7 +90,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet := flag.NewFlagSet("orchestra mcp", flag.ContinueOnError)
 	flagSet.SetOutput(io.Discard)
 
-	var configuration Configuration
+	configuration := Configuration{SubscriptionHome: localstate.HomeDirectory(rawLookupEnvironment)}
 	var configFileFlag string
 	var profileFlag string
 	var tlsCACert string
@@ -879,7 +880,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		ClientID:        bridge.configuration.ClientID,
 		SessionID:       bridge.sessionID,
 		Mail:            &initialRegistration,
-		ContractWatches: bridge.contracts.registration(initialRegistration.Workspace, targetEndpoint, targetToken),
+		ContractWatches: bridge.contracts.registration(operationContext, bridge.configuration.SubscriptionHome, initialRegistration.Workspace, targetEndpoint, targetToken),
 		At:              time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	writeContext, cancelWrite := context.WithTimeout(operationContext, 10*time.Second)

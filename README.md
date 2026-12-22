@@ -181,17 +181,57 @@ The hub updates its SQLite store and regenerates the Lobby's `messages.jsonl` mi
 
 ### 5. Follow upstream contracts
 
-In the **consumer** checkout (for example UzirEdit), commit a regular file named `.orchestra-subscriptions.json` at the Git worktree root. Each new `orchestra mcp` process reads that file once and registers its filters with the hub. Use this file to follow Uzir releases and the script API.
+The stdio bridge reads named subscriptions from three optional files. Configure a shared dependency in the **consumer** repository, for example UzirEdit watching Uzir. Git must be on the PATH so the loader can check for repository overrides. Outside a checkout only personal defaults apply.
 
-```json
-{
-  "subscriptions": [{
-    "repository": "cafecito-games/uzir",
-    "paths": ["pack-formats.json", "apps/pkg/worldscript/**", "apps/server/cmd/scriptsim/**", "protocol/**"],
-    "events": ["contract_changed", "ci_failing", "integration_ready", "merged"]
-  }]
-}
+| Order | File | Use |
+| --- | --- | --- |
+| 1 | `~/.orchestra/subscriptions.yaml` | Your defaults across checkouts |
+| 2 | `.orchestra/subscriptions.yaml` | Team settings at the Git worktree root |
+| 3 | `.orchestra/subscriptions.local.yaml` | Personal overrides for one worktree |
+
+For example, commit this `.orchestra/subscriptions.yaml` in UzirEdit.
+
+```yaml
+subscriptions:
+  uzir-scripting:
+    repository: cafecito-games/uzir
+    paths:
+      - pack-formats.json
+      - apps/pkg/worldscript/**
+      - apps/server/cmd/scriptsim/**
+      - protocol/**
+    events: [contract_changed, ci_failing, integration_ready, merged]
 ```
+
+Later files update matching names, inherit omitted fields, and replace entire lists. Names are case-sensitive, start with an ASCII letter or digit, and allow letters, digits, dots, underscores and hyphens up to 64 characters. New active entries need a repository and at least one event. Use `paths: []` to remove a path filter, `issue: 0` to clear an issue restriction and `enabled: false` to turn off an inherited entry. A later `enabled: true` can restore it.
+
+For example, use this `.orchestra/subscriptions.local.yaml` to narrow the team watch and disable a personal default.
+
+```yaml
+subscriptions:
+  uzir-scripting:
+    issue: 7576
+    events: [contract_changed, merged]
+  release-feed:
+    enabled: false
+```
+
+Keep `.orchestra/subscriptions.local.yaml` out of Git. If the repository ignores the entire `.orchestra/` directory, replace that rule with the following so only the shared file is eligible for commit.
+
+```gitignore
+**/.orchestra/*
+!/.orchestra/subscriptions.yaml
+```
+
+From the checkout or a subdirectory, inspect the files offline, then restart the stdio bridge to apply changes. The commands show the next session's static configuration. Use `watch_contract` with `{"action":"list"}` to inspect the running session, including its temporary watches.
+
+```bash
+orchestra subscriptions validate
+orchestra subscriptions list
+orchestra subscriptions list --json
+```
+
+**Migrating from JSON** — If the shared repository YAML is absent, the bridge still reads `.orchestra-subscriptions.json` at the worktree root. Its array entries get names `legacy-1`, `legacy-2`, and so on. To migrate, move each object under a descriptive name in the YAML mapping and compare the effective filters with `subscriptions list`. The shared YAML takes precedence over JSON, including an empty `subscriptions: {}` mapping.
 
 When an agent announces work on an issue, the producer can see up to eight online subscriber addresses for that repository and issue, even if their filters only select later milestones. This discovery uses inherited subscriptions and respects channel access. Temporary watches and filter details stay private.
 
@@ -211,8 +251,8 @@ For “notify me when Uzir #7576 merges or its script API changes first”, the 
 Use `{"action":"list"}` to inspect the filters and `{"action":"remove","id":"uzir-7576"}` to cancel a temporary watch. Reuse the ID to replace its settings. Only temporary issue watches support `untilMerged`. A visible matching merge ends them even when the watch omits the merge event.
 
 - **Delivery** respects Lobby read grants and skips your own posts. Matching blockers and breaking changes can interrupt supported clients unless the author sets `wake: false`. Up to four matches appear alongside each successful Orchestra tool result, including urgent items in case a push went unnoticed. The bridge keeps the newest 16 pending items. Overlapping filters produce one notice per event. Checkpoint delivery leaves the Lobby read cursor unchanged.
-- **Recovery** starts at the current Lobby head. The same process reconnecting to the same endpoint and grant resumes its filters and checks up to the latest 512 retained Lobby entries. Older or expired entries, including merges, may be missed. Restarting drops temporary watches and pending notices and reloads the repository file. Check recent Lobby history manually after a restart or extended outage.
-- **Limits** include a 32 KiB file, 32 total subscriptions per process and 32 paths per subscription. A malformed file or symlink is ignored with a checkpoint warning. Filters travel to the hub. Keep secrets out of repository configuration.
+- **Recovery** starts at the current Lobby head. The same process reconnecting to the same endpoint and grant resumes its filters and checks up to the latest 512 retained Lobby entries. Older or expired entries, including merges, may be missed. Restarting drops temporary watches and pending notices and reloads all subscription files. Check recent Lobby history manually after a restart or extended outage.
+- **Limits** include 32 KiB per file, 32 active subscriptions per process including temporary watches, and 32 paths per subscription. A malformed layer or symlink prevents static registration and produces a checkpoint warning. Run `orchestra subscriptions validate` to locate the problem. These files accept only subscription settings. Machine and connection settings stay in `config.toml`. All active static filters travel to the hub, including personal ones. Names and source paths stay local. Keep secrets out of filters.
 
 ---
 

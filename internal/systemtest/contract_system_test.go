@@ -26,12 +26,24 @@ func TestSystemCrossRepositorySubscriptions(t *testing.T) {
 
 	consumerDir := filepath.Join(t.TempDir(), "editor")
 	initializeGitRepositoryOnBranch(t, consumerDir, "main")
-	config := `{"subscriptions":[{
-		"repository":"engine",
-		"events":["implementing","contract_changed","ci_failing","merged"],
-		"paths":["apps/scriptsim/**"]
-	}]}`
-	require.NoError(t, os.WriteFile(filepath.Join(consumerDir, ".orchestra-subscriptions.json"), []byte(config), 0o600))
+	// Each layer contributes to the effective watch. The bridge must inherit
+	// the producer, replace the events, and use the local path filter.
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".orchestra"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(consumerDir, ".orchestra"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".orchestra", "subscriptions.yaml"), []byte(`subscriptions:
+  engine-api:
+    repository: engine
+    events: [merged]
+    paths: [fixtures/**]
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(consumerDir, ".orchestra", "subscriptions.yaml"), []byte(`subscriptions:
+  engine-api:
+    events: [implementing, contract_changed, ci_failing, merged]
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(consumerDir, ".orchestra", "subscriptions.local.yaml"), []byte(`subscriptions:
+  engine-api:
+    paths: [apps/scriptsim/**]
+`), 0o600))
 	consumer, _ := startBareLobbyMCPSession(t, binary, consumerDir, env, "editor-agent")
 	assert.Empty(t, checkpointHints(t, consumer))
 

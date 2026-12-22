@@ -75,6 +75,8 @@ func Run(
 		return runTask(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "token":
 		return runToken(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
+	case "subscriptions":
+		return runSubscriptions(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "schedules":
 		return runSchedules(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "room":
@@ -123,6 +125,7 @@ Operator Commands:
   thread      Inspect a thread's task DAG, resident instances, runs, messages, and transcripts
   task        Run leased pull-mode tasks or manage lifecycle recovery (task run|unblock|reopen)
   token       Issue, list, or revoke narrowed scoped access grant tokens (token create|list|revoke)
+  subscriptions  List or validate subscription files for the current checkout
   schedules   List or cancel durable scheduled room and mail deliveries
   room        Read, post, nudge, or locate a thread's shared blackboard room
   lobby       Read the shared chat, tail live with filters, list members, or post

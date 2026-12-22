@@ -2,7 +2,8 @@ bin/
 dist/
 node_modules/
 web/.vite/
-.orchestra/
+**/.orchestra/*
+!/.orchestra/subscriptions.yaml
 .task/
 *.sqlite
 *.sqlite-shm

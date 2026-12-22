@@ -148,13 +148,18 @@ func ResolveConfigFilePath(
 	return "", false, nil
 }
 
-// DefaultConfigFilePath returns the primary `~/.orchestra/config.toml` path for display and error reporting.
-func DefaultConfigFilePath(lookupEnvironment func(string) (string, bool)) string {
+// HomeDirectory uses the supplied environment in isolation when provided.
+func HomeDirectory(lookupEnvironment func(string) (string, bool)) string {
 	useOSFallback := lookupEnvironment == nil
 	if lookupEnvironment == nil {
 		lookupEnvironment = os.LookupEnv
 	}
-	homeDirectory := resolveHomeDirectory(lookupEnvironment, useOSFallback)
+	return resolveHomeDirectory(lookupEnvironment, useOSFallback)
+}
+
+// DefaultConfigFilePath returns the primary `~/.orchestra/config.toml` path for display and error reporting.
+func DefaultConfigFilePath(lookupEnvironment func(string) (string, bool)) string {
+	homeDirectory := HomeDirectory(lookupEnvironment)
 	if homeDirectory == "" {
 		return "~/.orchestra/config.toml"
 	}
