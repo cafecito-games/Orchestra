@@ -549,6 +549,9 @@ func (bridge *Bridge) invokeTool(
 		return bridge.invokePostArtifact(operationContext, rawArguments, checkpoint)
 	}
 
+	if toolName == "post_room_message" {
+		rawArguments = bridge.withContractPaths(operationContext, rawArguments)
+	}
 	resultBytes, rpcErr := bridge.callOverWebSocket(operationContext, toolName, rawArguments, checkpoint)
 	if rpcErr != nil {
 		return nil, rpcErr
@@ -910,6 +913,15 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	}
 	if reattach {
 		go bridge.reattachRememberedThreads(operationContext)
+	}
+	if welcome.Mailbox != nil {
+		watchContext, cancelWatch := context.WithCancel(operationContext)
+		var watch sync.WaitGroup
+		watch.Go(func() { bridge.watchIssueBranch(watchContext) })
+		defer func() {
+			cancelWatch()
+			watch.Wait()
+		}()
 	}
 
 	for {
