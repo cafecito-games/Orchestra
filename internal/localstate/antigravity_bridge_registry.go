@@ -24,9 +24,11 @@ type AntigravityBridgeRecord struct {
 }
 
 // ResolveAntigravityBridgeRegistryDir resolves the private per-user directory
-// storing live Antigravity MCP bridge IPC records. When an explicit
-// lookupEnvironment has no override or home directory (isolated unit tests), it
-// returns "" so tests never touch the operator's real home directory.
+// storing live Antigravity MCP bridge IPC records. Both `orchestra mcp` and
+// `orchestra mcp hook antigravity` call this resolver so profile-level
+// connection-file overrides never split bridge and hook directories. When an
+// explicit lookupEnvironment has no override or home directory (isolated unit
+// tests), it returns "" so tests never touch the operator's real home directory.
 func ResolveAntigravityBridgeRegistryDir(lookupEnvironment func(string) (string, bool)) string {
 	useOSFallback := lookupEnvironment == nil
 	if lookupEnvironment == nil {
@@ -40,8 +42,19 @@ func ResolveAntigravityBridgeRegistryDir(lookupEnvironment func(string) (string,
 		}
 		return expandHomePrefix(strings.TrimSpace(explicitDir), homeDirectory)
 	}
-	connectionFilePath := ResolveConnectionFilePath(lookupEnvironment)
-	return AntigravityBridgeRegistryDirForConnectionFile(connectionFilePath)
+	if dataRoot, found := lookupEnvironment("ORCHESTRA_DATA_ROOT"); found && strings.TrimSpace(dataRoot) != "" {
+		return filepath.Join(expandHomePrefix(strings.TrimSpace(dataRoot), homeDirectory), "antigravity-bridges")
+	}
+	if xdgDataHome, found := lookupEnvironment("XDG_DATA_HOME"); found && strings.TrimSpace(xdgDataHome) != "" {
+		return filepath.Join(expandHomePrefix(strings.TrimSpace(xdgDataHome), homeDirectory), "orchestra", "antigravity-bridges")
+	}
+	if homeDirectory != "" {
+		return filepath.Join(homeDirectory, ".local", "share", "orchestra", "antigravity-bridges")
+	}
+	if explicitConnectionFile, found := lookupEnvironment("ORCHESTRA_CONNECTION_FILE"); found {
+		return AntigravityBridgeRegistryDirForConnectionFile(explicitConnectionFile)
+	}
+	return ""
 }
 
 // AntigravityBridgeRegistryDirForConnectionFile derives the bridge registry
@@ -144,14 +157,19 @@ func FindAntigravityBridgesForHost(registryDirectory string, hostPID int) ([]Ant
 	}
 	var matches []AntigravityBridgeRecord
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		expectedPID, ok := parseAntigravityBridgeRecordPID(entry.Name())
 		if !ok {
 			continue
 		}
-		rawBytes, readErr := os.ReadFile(filepath.Join(trimmedDir, entry.Name()))
+		recordPath := filepath.Join(trimmedDir, entry.Name())
+		info, statErr := os.Lstat(recordPath)
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		rawBytes, readErr := os.ReadFile(recordPath)
 		if readErr != nil {
 			continue
 		}

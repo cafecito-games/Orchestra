@@ -107,9 +107,10 @@ func TestAntigravityCheckpoint_EndToEndAndZeroIdleTraffic(t *testing.T) {
 	recordPath := localstate.AntigravityBridgeRecordPath(registryDir, record.BridgePID)
 	require.FileExists(t, recordPath)
 
-	// Wait for hub registration.
+	// Wait for full hub registration (including applyToolScopes completion).
 	require.Eventually(t, func() bool {
-		return agyHarness.bridge.Mailbox() != nil && claudeHarness.bridge.Mailbox() != nil
+		return agyHarness.bridge.isConnected() && agyHarness.bridge.Mailbox() != nil &&
+			claudeHarness.bridge.isConnected() && claudeHarness.bridge.Mailbox() != nil
 	}, 5*time.Second, 20*time.Millisecond)
 	agyMailbox := agyHarness.bridge.Mailbox()
 	require.NotNil(t, agyMailbox)
@@ -288,7 +289,8 @@ func TestAntigravityCheckpoint_SubagentTwoSessionsAndMultiRootFailClosed(t *test
 	bridgeB.initialize(t, "antigravity-client")
 
 	require.Eventually(t, func() bool {
-		return bridgeA.bridge.Mailbox() != nil && bridgeB.bridge.Mailbox() != nil
+		return bridgeA.bridge.isConnected() && bridgeA.bridge.Mailbox() != nil &&
+			bridgeB.bridge.isConnected() && bridgeB.bridge.Mailbox() != nil
 	}, 5*time.Second, 20*time.Millisecond)
 
 	recA, okA := bridgeA.bridge.AntigravityHookRecord()
@@ -618,4 +620,201 @@ func TestAntigravityCheckpoint_AuthHostPIDHubDownAndReconnect(t *testing.T) {
 		return false
 	}, 3*time.Second, 20*time.Millisecond)
 	assert.Contains(t, reconnectHint, "Unread mail: 2.")
+}
+
+func TestAntigravityCheckpoint_ConfigProfileConnectionFileAndTildeHookDir(t *testing.T) {
+	homeDir := t.TempDir()
+	profileConnectionFile := filepath.Join(t.TempDir(), "custom-profile", "connection.json")
+	configFile := filepath.Join(homeDir, ".orchestra", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(configFile), 0o755))
+	require.NoError(t, os.WriteFile(configFile, []byte("[default.mcp]\nconnection-file = \""+filepath.ToSlash(profileConnectionFile)+"\"\n"), 0o600))
+
+	lookupProfileEnv := func(key string) (string, bool) {
+		switch key {
+		case "HOME":
+			return homeDir, true
+		default:
+			return "", false
+		}
+	}
+	parsedProfileCfg, err := ParseConfiguration([]string{"--config", configFile}, lookupProfileEnv)
+	require.NoError(t, err)
+	expectedRegistry := localstate.ResolveAntigravityBridgeRegistryDir(lookupProfileEnv)
+	assert.Equal(t, expectedRegistry, parsedProfileCfg.AntigravityHookDir,
+		"bridge and hook must resolve identical registry directory even when profile sets connection-file")
+	assert.Equal(t, filepath.Join(homeDir, ".local", "share", "orchestra", "antigravity-bridges"), parsedProfileCfg.AntigravityHookDir)
+
+	lookupTildeEnv := func(key string) (string, bool) {
+		switch key {
+		case "HOME":
+			return homeDir, true
+		case localstate.AntigravityHookDirEnvironmentVariable:
+			return "~/custom-agy-hooks", true
+		default:
+			return "", false
+		}
+	}
+	parsedTildeCfg, err := ParseConfiguration([]string{"--config", "none"}, lookupTildeEnv)
+	require.NoError(t, err)
+	expectedTilde := filepath.Join(homeDir, "custom-agy-hooks")
+	assert.Equal(t, expectedTilde, parsedTildeCfg.AntigravityHookDir)
+	assert.Equal(t, expectedTilde, localstate.ResolveAntigravityBridgeRegistryDir(lookupTildeEnv))
+
+	// Explicit ORCHESTRA_ANTIGRAVITY_HOOK_DIR=none must disable IPC rather than falling back to ConnectionFilePath.
+	lookupDisabledEnv := func(key string) (string, bool) {
+		switch key {
+		case "HOME":
+			return homeDir, true
+		case localstate.AntigravityHookDirEnvironmentVariable:
+			return "none", true
+		default:
+			return "", false
+		}
+	}
+	parsedDisabledCfg, err := ParseConfiguration([]string{"--config", "none"}, lookupDisabledEnv)
+	require.NoError(t, err)
+	assert.Empty(t, NewBridge(parsedDisabledCfg).antigravityRegistryDir())
+}
+
+func TestAntigravityCheckpoint_LateIdentifyRetractionRace(t *testing.T) {
+	registryDir := filepath.Join(t.TempDir(), "antigravity-bridges")
+	hostPID := 44555
+
+	var hubMutex sync.Mutex
+	hubCheckpointHook := false
+	releaseFirstIdentify := make(chan struct{})
+	firstIdentifySeen := make(chan struct{}, 1)
+	var identifyCalls atomic.Int32
+
+	fakeHub := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		_, _, err = conn.Read(request.Context())
+		if err != nil {
+			return
+		}
+		welcomeBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+			Type:         "welcome",
+			Capabilities: []string{protocol.ServerCapabilityInboxCheckpoint},
+			Mailbox: &protocol.AgentMailbox{
+				ID:      "mbox-late",
+				Address: "antigravity@local",
+				Handle:  "antigravity",
+				Harness: "antigravity",
+				Kind:    "mcp-session",
+				Status:  "online",
+			},
+		})
+		_ = conn.Write(request.Context(), websocket.MessageText, welcomeBytes)
+
+		for {
+			_, raw, readErr := conn.Read(request.Context())
+			if readErr != nil {
+				return
+			}
+			var msg protocol.OrchestratorClientMessage
+			if json.Unmarshal(raw, &msg) != nil {
+				continue
+			}
+			if msg.Type == "mail.identify" {
+				callNum := identifyCalls.Add(1)
+				requestedHook := msg.Mail != nil && msg.Mail.CheckpointHook
+				if callNum == 1 {
+					select {
+					case firstIdentifySeen <- struct{}{}:
+					default:
+					}
+					// Delay the hub's reply past the hook's 100ms timeout so
+					// the late mail.identified(CheckpointHook:true) arrives AFTER
+					// multi-root ambiguity has already latched.
+					go func(reqID string, hookVal bool) {
+						<-releaseFirstIdentify
+						hubMutex.Lock()
+						hubCheckpointHook = hookVal
+						hubMutex.Unlock()
+						replyBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+							Type:      "mail.identified",
+							RequestID: reqID,
+							Mailbox: &protocol.AgentMailbox{
+								ID:             "mbox-late",
+								Address:        "antigravity@local",
+								Handle:         "antigravity",
+								Harness:        "antigravity",
+								Kind:           "mcp-session",
+								Status:         "online",
+								CheckpointHook: hookVal,
+							},
+						})
+						_ = conn.Write(request.Context(), websocket.MessageText, replyBytes)
+					}(msg.RequestID, requestedHook)
+					continue
+				}
+				hubMutex.Lock()
+				hubCheckpointHook = requestedHook
+				hubMutex.Unlock()
+				replyBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+					Type:      "mail.identified",
+					RequestID: msg.RequestID,
+					Mailbox: &protocol.AgentMailbox{
+						ID:             "mbox-late",
+						Address:        "antigravity@local",
+						Handle:         "antigravity",
+						Harness:        "antigravity",
+						Kind:           "mcp-session",
+						Status:         "online",
+						CheckpointHook: requestedHook,
+					},
+				})
+				_ = conn.Write(request.Context(), websocket.MessageText, replyBytes)
+			}
+		}
+	}))
+	t.Cleanup(fakeHub.Close)
+
+	harness := startBridgeHarness(t, Configuration{
+		Endpoint:           fakeHub.URL,
+		ClientID:           "agy-late-race",
+		ProcessID:          hostPID,
+		AntigravityHookDir: registryDir,
+	}, func(b *Bridge) {
+		b.inboxCheckpointTimeout = 100 * time.Millisecond
+	})
+	harness.initialize(t, "antigravity-client")
+	require.Eventually(t, func() bool {
+		return harness.bridge.isConnected() && harness.bridge.Mailbox() != nil
+	}, 3*time.Second, 20*time.Millisecond)
+
+	record, ok := harness.bridge.AntigravityHookRecord()
+	require.True(t, ok)
+
+	// 1. First root hook starts mail.identify(true), which stalls past 100ms timeout.
+	code, resp := postAntigravityCheckpoint(t, record, AntigravityHookRequest{
+		HostPID: hostPID, ConversationID: "root-1", RootConversationID: "root-1", Event: "PreInvocation",
+	})
+	assert.Equal(t, http.StatusOK, code)
+	assert.Empty(t, resp.Hint)
+	<-firstIdentifySeen
+
+	// 2. Second root arrives BEFORE the delayed identify(true) reply lands.
+	code, resp = postAntigravityCheckpoint(t, record, AntigravityHookRequest{
+		HostPID: hostPID, ConversationID: "root-2", RootConversationID: "root-2", Event: "PreInvocation",
+	})
+	assert.Equal(t, http.StatusOK, code)
+	assert.Empty(t, resp.Hint)
+
+	// 3. Release the delayed mail.identified(CheckpointHook: true) reply.
+	close(releaseFirstIdentify)
+
+	// Bridge must observe the late CheckpointHook:true in storeMailbox and retract it to false on the hub.
+	require.Eventually(t, func() bool {
+		hubMutex.Lock()
+		hubState := hubCheckpointHook
+		hubMutex.Unlock()
+		mb := harness.bridge.Mailbox()
+		return !hubState && mb != nil && !mb.CheckpointHook && identifyCalls.Load() >= 2
+	}, 3*time.Second, 20*time.Millisecond)
 }

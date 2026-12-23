@@ -155,6 +155,8 @@ func (bridge *Bridge) ensureAntigravityCheckpointServer() {
 	httpServer := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 1 * time.Second,
+		ReadTimeout:       2 * time.Second,
+		IdleTimeout:       5 * time.Second,
 	}
 
 	bridge.antigravityHook.mutex.Lock()
@@ -220,7 +222,9 @@ func (bridge *Bridge) stopAntigravityCheckpointServer() {
 
 	if httpServer != nil {
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		_ = httpServer.Shutdown(shutdownContext)
+		if shutdownErr := httpServer.Shutdown(shutdownContext); shutdownErr != nil {
+			_ = httpServer.Close()
+		}
 		cancel()
 	} else if listener != nil {
 		_ = listener.Close()
@@ -272,14 +276,15 @@ func (bridge *Bridge) observeAntigravityRootConversation(rootConversationID stri
 		return false
 	}
 	bridge.antigravityMultiRoot = true
-	if bridge.mailRegistration.CheckpointHook || (bridge.mailbox != nil && bridge.mailbox.CheckpointHook) {
-		bridge.mailRegistration.CheckpointHook = false
+	bridge.mailRegistration.CheckpointHook = false
+	if bridge.antigravityRetractAttempts < 2 {
+		bridge.antigravityRetractAttempts++
 		copyReg := bridge.mailRegistration
 		clearRegistration = &copyReg
 	}
 	bridge.mailMutex.Unlock()
 
-	if clearRegistration != nil {
+	if clearRegistration != nil && bridge.isConnected() {
 		go bridge.clearAntigravityCheckpointHookOnHub(*clearRegistration)
 	}
 	return true

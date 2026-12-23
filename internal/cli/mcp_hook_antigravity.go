@@ -8,7 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -175,11 +177,27 @@ func runAntigravityPreInvocationHook(
 	return 0
 }
 
+func isValidLoopbackAddress(rawAddress string) bool {
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(rawAddress))
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port <= 0 || port > 65535 {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func queryAntigravityBridgeCheckpoint(
 	operationContext context.Context,
 	record localstate.AntigravityBridgeRecord,
 	hookRequest mcpbridge.AntigravityHookRequest,
 ) (string, bool) {
+	if !isValidLoopbackAddress(record.Address) {
+		return "", false
+	}
 	encodedRequest, err := json.Marshal(hookRequest)
 	if err != nil {
 		return "", false
@@ -197,12 +215,15 @@ func queryAntigravityBridgeCheckpoint(
 	httpRequest.Header.Set("Content-Type", "application/json")
 	httpRequest.Header.Set("Accept", "application/json")
 
-	// Never send loopback IPC requests or bearer tokens through environment proxies.
+	// Never send loopback IPC requests or bearer tokens through environment proxies or redirects.
 	httpClient := &http.Client{
 		Timeout: antigravityHookHTTPTimeout,
 		Transport: &http.Transport{
 			Proxy:             nil,
 			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 	response, err := httpClient.Do(httpRequest)

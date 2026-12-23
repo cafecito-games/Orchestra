@@ -206,3 +206,80 @@ func TestRunAntigravityPreInvocationHook_SlowBridgeDoesNotBlock(t *testing.T) {
 	assert.Equal(t, 0, exitCode)
 	assert.Equal(t, "{}", strings.TrimSpace(stdout.String()))
 }
+
+func TestRunAntigravityPreInvocationHook_RejectsNonLoopbackAndRedirects(t *testing.T) {
+	assert.True(t, isValidLoopbackAddress("127.0.0.1:43210"))
+	assert.True(t, isValidLoopbackAddress("[::1]:43210"))
+	for _, invalid := range []string{
+		"",
+		"example.com:8080",
+		"localhost:8080",
+		"192.168.1.5:8080",
+		"10.0.0.1:8080",
+		"127.0.0.1:0",
+		"127.0.0.1:70000",
+		"127.0.0.1",
+	} {
+		assert.False(t, isValidLoopbackAddress(invalid), "expected %q to be rejected", invalid)
+	}
+
+	// Verify HTTP 302 redirects are refused without forwarding bearer tokens.
+	var targetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(redirectTarget.Close)
+
+	redirectingBridge := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, redirectTarget.URL, http.StatusFound)
+	}))
+	t.Cleanup(redirectingBridge.Close)
+
+	registryDir := filepath.Join(t.TempDir(), "antigravity-bridges")
+	liveBridgePID := os.Getpid()
+	hostPID := 55333
+	_, err := localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+		BridgePID: liveBridgePID,
+		HostPID:   hostPID,
+		Address:   strings.TrimPrefix(redirectingBridge.URL, "http://"),
+		Token:     "secret-tok",
+	})
+	require.NoError(t, err)
+
+	var stdout, stderr bytes.Buffer
+	exitCode := runAntigravityPreInvocationHook(
+		context.Background(),
+		[]string{"--hook-dir", registryDir},
+		strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":"c-1","rootConversationId":"c-1"}`),
+		&stdout,
+		&stderr,
+		func(string) (string, bool) { return "", false },
+		func() int { return hostPID },
+	)
+	assert.Equal(t, 0, exitCode)
+	assert.Equal(t, "{}", strings.TrimSpace(stdout.String()))
+	assert.Equal(t, int32(0), targetHits.Load(), "redirect target must never be called")
+
+	// Verify non-loopback record address fails closed without dialing.
+	nonLoopbackDir := filepath.Join(t.TempDir(), "non-loopback")
+	_, err = localstate.WriteAntigravityBridgeRecord(nonLoopbackDir, localstate.AntigravityBridgeRecord{
+		BridgePID: liveBridgePID,
+		HostPID:   hostPID,
+		Address:   "192.0.2.1:8080",
+		Token:     "secret-tok",
+	})
+	require.NoError(t, err)
+	stdout.Reset()
+	exitCode = runAntigravityPreInvocationHook(
+		context.Background(),
+		[]string{"--hook-dir", nonLoopbackDir},
+		strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":"c-1","rootConversationId":"c-1"}`),
+		&stdout,
+		&stderr,
+		func(string) (string, bool) { return "", false },
+		func() int { return hostPID },
+	)
+	assert.Equal(t, 0, exitCode)
+	assert.Equal(t, "{}", strings.TrimSpace(stdout.String()))
+}

@@ -95,9 +95,13 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet := flag.NewFlagSet("orchestra mcp", flag.ContinueOnError)
 	flagSet.SetOutput(io.Discard)
 
+	antigravityHookDir := localstate.ResolveAntigravityBridgeRegistryDir(rawLookupEnvironment)
+	if explicitHookDir, hasExplicit := lookupEnvironment(localstate.AntigravityHookDirEnvironmentVariable); hasExplicit && localstate.IsDisabledConnectionFilePath(explicitHookDir) {
+		antigravityHookDir = "none"
+	}
 	configuration := Configuration{
 		SubscriptionHome:   localstate.HomeDirectory(rawLookupEnvironment),
-		AntigravityHookDir: firstEnvironmentValue(lookupEnvironment, localstate.AntigravityHookDirEnvironmentVariable),
+		AntigravityHookDir: antigravityHookDir,
 	}
 	var configFileFlag string
 	var profileFlag string
@@ -274,6 +278,7 @@ type Bridge struct {
 	openCodeSession               openCodeSessionState
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
+	antigravityRetractAttempts    int
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -670,9 +675,20 @@ func (bridge *Bridge) applyToolScopes(scopes []string) {
 	if bridge.protocolServer == nil {
 		return
 	}
-	bridge.protocolServer.RemoveTools(protocol.OrchestratorToolNames...)
-	for _, definition := range toolDefinitionsForScopes(scopes) {
+	definitions := toolDefinitionsForScopes(scopes)
+	allowed := make(map[string]bool, len(definitions))
+	for _, definition := range definitions {
+		allowed[definition.Name] = true
 		bridge.addTool(bridge.protocolServer, definition)
+	}
+	var disallowed []string
+	for _, name := range protocol.OrchestratorToolNames {
+		if !allowed[name] {
+			disallowed = append(disallowed, name)
+		}
+	}
+	if len(disallowed) > 0 {
+		bridge.protocolServer.RemoveTools(disallowed...)
 	}
 }
 
@@ -1121,6 +1137,7 @@ func (bridge *Bridge) Mailbox() *protocol.AgentMailbox {
 }
 
 func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
+	var clearRegistration *protocol.ClientMailRegistration
 	bridge.mailMutex.Lock()
 	changed := bridge.mailbox == nil ||
 		bridge.mailbox.ID != mailbox.ID ||
@@ -1130,7 +1147,16 @@ func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	if changed {
 		bridge.checkpointPendingGeneration++
 	}
+	if bridge.antigravityMultiRoot && mailbox.CheckpointHook && bridge.antigravityRetractAttempts < 2 {
+		bridge.antigravityRetractAttempts++
+		bridge.mailRegistration.CheckpointHook = false
+		copyReg := bridge.mailRegistration
+		clearRegistration = &copyReg
+	}
 	bridge.mailMutex.Unlock()
+	if clearRegistration != nil {
+		go bridge.clearAntigravityCheckpointHookOnHub(*clearRegistration)
+	}
 }
 
 func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.OrchestratorServerMessage) {

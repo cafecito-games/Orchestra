@@ -358,10 +358,42 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, otherMatches)
 
+	// Symlinked bridge record files must be ignored.
+	if runtime.GOOS != "windows" {
+		outsideTarget := filepath.Join(t.TempDir(), "outside.json")
+		outsidePayload, marshalErr := json.Marshal(localstate.AntigravityBridgeRecord{
+			BridgePID: os.Getppid(),
+			HostPID:   4242,
+			Address:   "127.0.0.1:33333",
+			Token:     "symlink-token",
+		})
+		require.NoError(t, marshalErr)
+		require.NoError(t, os.WriteFile(outsideTarget, outsidePayload, 0o600))
+		symlinkPath := localstate.AntigravityBridgeRecordPath(registryDir, os.Getppid())
+		require.NoError(t, os.Symlink(outsideTarget, symlinkPath))
+
+		afterSymlinkMatches, findErr := localstate.FindAntigravityBridgesForHost(registryDir, 4242)
+		require.NoError(t, findErr)
+		require.Len(t, afterSymlinkMatches, 1, "symlinked bridge record must be ignored")
+		assert.Equal(t, livePID, afterSymlinkMatches[0].BridgePID)
+		_ = os.Remove(symlinkPath)
+	}
+
 	// Cleanup removes own record.
 	require.NoError(t, localstate.RemoveAntigravityBridgeRecord(registryDir, livePID))
 	_, statLive := os.Stat(livePath)
 	require.ErrorIs(t, statLive, os.ErrNotExist)
+
+	// ResolveAntigravityBridgeRegistryDir expands ~ and stays independent of ORCHESTRA_CONNECTION_FILE when HOME is set.
+	homeDir := t.TempDir()
+	assert.Equal(t, filepath.Join(homeDir, "my-hooks"), localstate.ResolveAntigravityBridgeRegistryDir(lookupFromMap(map[string]string{
+		"HOME": homeDir,
+		localstate.AntigravityHookDirEnvironmentVariable: "~/my-hooks",
+	})))
+	assert.Equal(t, filepath.Join(homeDir, ".local", "share", "orchestra", "antigravity-bridges"), localstate.ResolveAntigravityBridgeRegistryDir(lookupFromMap(map[string]string{
+		"HOME":                      homeDir,
+		"ORCHESTRA_CONNECTION_FILE": filepath.Join(t.TempDir(), "other", "connection.json"),
+	})))
 }
 
 func TestResolveHookHostPIDWithInspector(t *testing.T) {
