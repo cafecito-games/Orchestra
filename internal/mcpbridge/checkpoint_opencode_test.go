@@ -555,13 +555,29 @@ func TestInboxCheckpoint_OpenCodeSuccessiveSessionsAndAmbiguityRecovery(t *testi
 func TestInboxCheckpoint_OpenCodeSubagentToolCallsDoNotPoisonParent(t *testing.T) {
 	service, server, _, senderCaller := startOpenCodeTestHub(t)
 
+	var clockMutex sync.Mutex
+	currentTime := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	nowFunc := func() time.Time {
+		clockMutex.Lock()
+		defer clockMutex.Unlock()
+		return currentTime
+	}
+	advanceClock := func(delta time.Duration) {
+		clockMutex.Lock()
+		currentTime = currentTime.Add(delta)
+		clockMutex.Unlock()
+	}
+
 	harness := startBridgeHarness(t, Configuration{
 		Endpoint:  server.URL,
 		ClientID:  "opencode-subagent",
 		MailName:  "ocsub",
 		MailHost:  "work",
 		Workspace: t.TempDir(),
-	}, nil)
+	}, func(bridge *Bridge) {
+		bridge.openCodeSession.nowFunc = nowFunc
+		bridge.openCodeSession.idleWindow = 2 * time.Minute
+	})
 	harness.initialize(t, "opencode")
 
 	reportSubagent := func(subID string, parentID string) string {
@@ -614,6 +630,28 @@ func TestInboxCheckpoint_OpenCodeSubagentToolCallsDoNotPoisonParent(t *testing.T
 		return parentHint != ""
 	}, 3*time.Second, 25*time.Millisecond)
 	assert.Contains(t, parentHint, "Unread mail: 1.")
+
+	// Advance past the idle window while parent stays active, then subagent re-reports
+	// before calling another Orchestra tool: parent keeps CheckpointHook and gets new hints.
+	advanceClock(90 * time.Second)
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_parent"))
+	advanceClock(90 * time.Second)
+	assert.Empty(t, reportSubagent("ses_sub_after", "ses_parent"))
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_sub_after")
+
+	_, err = service.SendMail(senderCaller, orchestrator.SendMailInput{
+		IdempotencyKey: "oc-sub-mail-2",
+		To:             "ocsub@work",
+		Body:           "for parent after subagent re-report",
+	})
+	require.NoError(t, err)
+
+	var parentHint2 string
+	require.Eventually(t, func() bool {
+		parentHint2 = callOpenCodeCheckpoint(t, harness, "ses_parent")
+		return parentHint2 != ""
+	}, 3*time.Second, 25*time.Millisecond)
+	assert.Contains(t, parentHint2, "Unread mail: 2.")
 
 	mb, ok := findMailboxByAddress(service, "ocsub@work")
 	require.True(t, ok)

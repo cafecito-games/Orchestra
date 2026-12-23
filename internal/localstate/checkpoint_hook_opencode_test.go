@@ -544,9 +544,16 @@ assert.deepEqual(executedCalls[executedCalls.length - 1].input, {
   sessionId: "ses_sub",
   parentSessionId: "ses_main",
 });
-// Second Orchestra tool call from same subagent does not re-report.
+// Second Orchestra tool call from same subagent re-reports so bridge idle-window
+// expiry or bridge restarts never misclassify the subagent as a top-level session.
 await hooks.before({ sessionID: "ses_sub", tool: "execute", agent: "general", messageID: "m2" });
-assert.equal(executedCalls.length, callsBeforeSub + 1);
+assert.equal(executedCalls.length, callsBeforeSub + 2);
+assert.deepEqual(executedCalls[executedCalls.length - 1].input, {
+  client: "opencode",
+  event: "session.context",
+  sessionId: "ses_sub",
+  parentSessionId: "ses_main",
+});
 
 // 2g. Hanging checkpoint execution AND hanging session.get both resolve within the 1.5s deadline (run in parallel).
 toolMode = "hang";

@@ -96,7 +96,6 @@ export default {
 
     const afterToolSessions = new Set();
     const parentIDCache = new Map();
-    const reportedSubagents = new Set();
     let callCounter = 0;
 
     function rememberBoundedMap(map, key, value) {
@@ -167,12 +166,11 @@ export default {
         if (typeof toolName !== "string" || (toolName !== "execute" && !toolName.startsWith("orchestra_"))) {
           return;
         }
-        if (reportedSubagents.has(sessionID)) return;
         await withDeadline(CHECKPOINT_TIMEOUT_MS, async (signal, isTimedOut) => {
           const parentID = await lookupParentSessionID(sessionID);
-          if (!parentID) return;
+          if (!parentID || isTimedOut()) return;
           const checkpointTool = await findCheckpointTool();
-          if (!checkpointTool) return;
+          if (!checkpointTool || isTimedOut()) return;
           await checkpointTool.execute(
             {
               client: "opencode",
@@ -189,9 +187,6 @@ export default {
               progress: async () => {},
             },
           );
-          if (!isTimedOut()) {
-            rememberBoundedSet(reportedSubagents, sessionID);
-          }
         });
       } catch {
         // Fail closed: never block tool execution.
@@ -212,10 +207,10 @@ export default {
 
         await withDeadline(CHECKPOINT_TIMEOUT_MS, async (signal, isTimedOut) => {
           const parentID = await lookupParentSessionID(sessionID);
-          if (parentID !== "") return;
+          if (parentID !== "" || isTimedOut()) return;
 
           const checkpointTool = await findCheckpointTool();
-          if (!checkpointTool) return;
+          if (!checkpointTool || isTimedOut()) return;
 
           const result = await checkpointTool.execute(
             {
@@ -249,7 +244,6 @@ export default {
     return async () => {
       afterToolSessions.clear();
       parentIDCache.clear();
-      reportedSubagents.clear();
       for (const registration of [permissionRegistration, beforeToolRegistration, afterToolRegistration, contextRegistration]) {
         if (registration && typeof registration.dispose === "function") {
           await registration.dispose().catch(() => {});
