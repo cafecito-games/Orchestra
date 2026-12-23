@@ -591,6 +591,8 @@ func runMCPBridge(
 			return runMCPUninstall(arguments[1:], standardOutput, standardError, lookupEnvironment)
 		case "status":
 			return runMCPStatus(operationContext, arguments[1:], standardOutput, standardError, lookupEnvironment)
+		case "hook":
+			return runMCPHook(operationContext, arguments[1:], standardInput, standardOutput, standardError, lookupEnvironment)
 		}
 	}
 	if hasHelpFlag(arguments) {

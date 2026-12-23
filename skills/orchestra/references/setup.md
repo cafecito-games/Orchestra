@@ -27,17 +27,19 @@ orchestra mcp status
 
 Other targets are `claude`, `antigravity` and `opencode`. Omitting the target configures detected harnesses. Restart the client or its MCP server. Start the stdio bridge in the intended Git worktree. Confirm `get_mail_identity` shows the expected checkout and use `list_mailboxes` to verify peer visibility.
 
-### Enable mid-turn checkpoint hooks (Codex, Claude Code, and OpenCode)
+### Enable mid-turn checkpoint hooks (Antigravity, Codex, Claude Code, and OpenCode)
 
-By default, unread hints surface only on Orchestra tool calls (`orchestra_call`), and declared `channel` pushes are unconfirmed. To surface unread direct mail and targeted lobby mentions during long Codex, Claude Code, or OpenCode turns that run only shell, patch, or non-Orchestra tools, install the opt-in checkpoint hook/plugin:
+By default, unread hints surface only on Orchestra tool calls (`orchestra_call`), and declared `channel` pushes are unconfirmed. To surface unread direct mail and targeted lobby mentions during long Antigravity, Codex, Claude Code, or OpenCode turns that run only shell, patch, or non-Orchestra tools, install the opt-in checkpoint hook/plugin:
 
 ```sh
+orchestra mcp install --harness antigravity --checkpoint-hook
 orchestra mcp install --harness codex --checkpoint-hook
 orchestra mcp install --harness claude --checkpoint-hook
 orchestra mcp install --harness opencode --checkpoint-hook
 orchestra mcp status
 ```
 
+- **Antigravity** (`>= 1.6.3`): adds `"orchestra-checkpoint"` (`PreInvocation`) to `~/.gemini/config/hooks.json`, preserving all other hooks. Restart Antigravity. Dedicated `agy` CLI sessions match their own bridge via host PID and `conversationId == rootConversationId`; subagents stay silent, and shared multi-conversation hosts (`agy server`, Agent View `/new`, or Antigravity App/IDE when multiple root conversations share one bridge) fail closed back to `orchestra_call`.
 - **Codex** (`>= 0.148.0`): appends a `PostToolUse` `mcp_tool` hook last in `~/.codex/hooks.json` so existing hook indices stay intact. Restart Codex and approve the hook through `/hooks` (never bypass trust review). Enabling the hook causes Codex subagents to start an extra `orchestra mcp` process; the bridge delays hub registration so subagent checkpoints return empty text and create no ghost mailbox or lobby presence unless the subagent calls Orchestra directly.
 - **Claude Code** (`>= 2.1.357`): appends `PostToolUse` and `PostToolUseFailure` `mcp_tool` hooks in `~/.claude/settings.json` so failing shell commands also surface hints. Restart Claude Code.
 - **OpenCode** (`>= 2.2.5`): installs a managed zero-dependency plugin at `~/.config/opencode/plugins/orchestra-inbox-checkpoint.js` (respecting `XDG_CONFIG_HOME`, preserving all other plugins). It injects pending hints at the next `session.context` step boundary after any completed or failed tool call, skips subagents (`parentID`), and fails closed (reverting to `orchestra_call`) when multiple top-level sessions share one per-directory bridge ambiguously. Restart OpenCode (or run `opencode service restart`).
@@ -104,4 +106,4 @@ orchestra subscriptions list --json
 - Invalid settings prevent static registration. Check the validation error, unsupported fields, duplicate names, symlinks, the 32 KiB file limit, 32 active watches and 32 paths per watch.
 - Verify both agents use the same hub and have access to the producer's lobby channel. The producer must post a structured contract event. A Git push alone does not publish CI or merge state. Events from your own mailbox are skipped.
 - Check `get_mail_identity` for `deliveryMode`: `tool_hook` means the checkpoint hook has been observed; `channel` means channel support was declared but display is unconfirmed; `orchestra_call` means hints wait for the next Orchestra tool call; `offline` means no live session; `wake_task` means a resident instance wake task; `not_requested` means the sender set `wake: false`.
-- Check the next successful Orchestra tool result for reminders, or enable `--checkpoint-hook` on Codex (`>= 0.148.0`, approved via `/hooks`) or Claude Code (`>= 2.1.357`) for mid-turn hints after completed tool calls. A running command is not interrupted and arrivals after the final tool call wait for the next tool call. A fresh bridge starts at the current lobby head. Recover earlier decisions with `read_room` on `lobby`, `latest: true` and a topic or repository channel. Check unread mail separately.
+- Check the next successful Orchestra tool result for reminders, or enable `--checkpoint-hook` on Antigravity (`>= 1.6.3`), Codex (`>= 0.148.0`, approved via `/hooks`), or Claude Code (`>= 2.1.357`) for mid-turn hints before the next model call / after completed tool calls. A running command is not interrupted and arrivals after the final tool call wait for the next turn or tool call. A fresh bridge starts at the current lobby head. Recover earlier decisions with `read_room` on `lobby`, `latest: true` and a topic or repository channel. Check unread mail separately.

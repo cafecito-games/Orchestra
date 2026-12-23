@@ -54,6 +54,8 @@ type Configuration struct {
 	MailHost                 string
 	Workspace                string
 	ProcessID                int
+	AntigravityBridgePID     int
+	AntigravityHookDir       string
 	HTTPClient               *http.Client
 	ConnectionFilePath       string
 	LegacyConnectionFilePath string
@@ -93,7 +95,10 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet := flag.NewFlagSet("orchestra mcp", flag.ContinueOnError)
 	flagSet.SetOutput(io.Discard)
 
-	configuration := Configuration{SubscriptionHome: localstate.HomeDirectory(rawLookupEnvironment)}
+	configuration := Configuration{
+		SubscriptionHome:   localstate.HomeDirectory(rawLookupEnvironment),
+		AntigravityHookDir: firstEnvironmentValue(lookupEnvironment, localstate.AntigravityHookDirEnvironmentVariable),
+	}
 	var configFileFlag string
 	var profileFlag string
 	var tlsCACert string
@@ -248,6 +253,8 @@ type Bridge struct {
 
 	inboxCheckpointTimeout time.Duration
 	beforeCommitCheckpoint func()
+	parentPIDFunc          func() int
+	antigravityHook        antigravityHookState
 
 	requestSequence atomic.Int64
 	pendingMutex    sync.Mutex
@@ -256,15 +263,17 @@ type Bridge struct {
 	attachedMutex   sync.Mutex
 	attachedThreads map[string]bool
 
-	mailMutex                   sync.RWMutex
-	mailRegistration            protocol.ClientMailRegistration
-	mailIdentified              bool
-	mailbox                     *protocol.AgentMailbox
-	lastHint                    protocol.InboxCheckpoint
-	checkpointPendingGeneration uint64
-	checkpointClearedGeneration uint64
-	hubSupportsCheckpoint       bool
-	openCodeSession             openCodeSessionState
+	mailMutex                     sync.RWMutex
+	mailRegistration              protocol.ClientMailRegistration
+	mailIdentified                bool
+	mailbox                       *protocol.AgentMailbox
+	lastHint                      protocol.InboxCheckpoint
+	checkpointPendingGeneration   uint64
+	checkpointClearedGeneration   uint64
+	hubSupportsCheckpoint         bool
+	openCodeSession               openCodeSessionState
+	antigravityRootConversationID string
+	antigravityMultiRoot          bool
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -320,6 +329,8 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 
 	connectGateReady := bridge.resetConnectGate()
 	defer bridge.stopCodexConnectTimer()
+	bridge.resetAntigravityHookState()
+	defer bridge.stopAntigravityCheckpointServer()
 
 	connectionDone := make(chan struct{})
 	go func() {
@@ -533,6 +544,9 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 	} else {
 		bridge.releaseHubConnectGate()
 	}
+	if protocol.NormalizeHarnessMailSlug(effectiveHarness) == "antigravity" {
+		bridge.ensureAntigravityCheckpointServer()
+	}
 	if changed && bridge.isConnected() {
 		bridge.identifyMailbox(operationContext)
 	}
@@ -587,6 +601,7 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		bridge.releaseHubConnectGate()
 		if request != nil && request.Params != nil {
 			bridge.observeOpenCodeToolSession(request.Params.Meta)
+			bridge.noteAntigravityToolMeta(request.Params.Meta)
 		}
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)

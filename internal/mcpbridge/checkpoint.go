@@ -146,9 +146,10 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		return emptyCheckpointToolResult(), nil
 	}
 
-	openCodeSessionID := ""
+	var isAllowedLocked func() bool
+	var onRetract func(protocol.ClientMailRegistration)
 	if client == checkpointClientOpenCode {
-		openCodeSessionID = openCodeMetaSessionID(request.Params.Meta)
+		openCodeSessionID := openCodeMetaSessionID(request.Params.Meta)
 		allowed, clearHubHook := bridge.authorizeOpenCodeCheckpointSession(openCodeSessionID)
 		if clearHubHook {
 			go bridge.clearOpenCodeCheckpointHook()
@@ -156,6 +157,45 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		if !allowed {
 			return emptyCheckpointToolResult(), nil
 		}
+		isAllowedLocked = func() bool {
+			return bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID)
+		}
+		onRetract = func(protocol.ClientMailRegistration) {
+			go bridge.clearOpenCodeCheckpointHook()
+		}
+	}
+
+	formatted, ok := bridge.evaluateCheckpointHook(operationContext, isAllowedLocked, onRetract, func(text string) (string, bool) {
+		encoded, marshalErr := json.Marshal(checkpointHookResponse{
+			HookSpecificOutput: checkpointHookSpecificOutput{
+				HookEventName:     event,
+				AdditionalContext: text,
+			},
+		})
+		if marshalErr != nil {
+			return "", false
+		}
+		return string(encoded), true
+	})
+	if !ok {
+		return emptyCheckpointToolResult(), nil
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: formatted}},
+	}, nil
+}
+
+// evaluateCheckpointHook runs the shared checkpoint-hook contract used by MCP
+// tool hooks/plugins (Codex, Claude Code, OpenCode) and local bridge hook IPC
+// (Antigravity).
+func (bridge *Bridge) evaluateCheckpointHook(
+	operationContext context.Context,
+	isAllowedLocked func() bool,
+	onRetract func(protocol.ClientMailRegistration),
+	formatHint func(text string) (string, bool),
+) (string, bool) {
+	if operationContext.Err() != nil {
+		return "", false
 	}
 
 	bridge.releaseHubConnectGate()
@@ -165,13 +205,13 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 
 	connection, connectErr := bridge.awaitConnection(checkpointContext)
 	if connectErr != nil || checkpointContext.Err() != nil {
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 
 	bridge.mailMutex.Lock()
-	if !bridge.hubSupportsCheckpoint {
+	if !bridge.hubSupportsCheckpoint || (isAllowedLocked != nil && !isAllowedLocked()) {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 	needIdentify := bridge.mailbox == nil || !bridge.mailbox.CheckpointHook || !bridge.mailRegistration.CheckpointHook
 	registrationWithHook := bridge.mailRegistration
@@ -180,28 +220,31 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 
 	if needIdentify {
 		identified := bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook)
-		retractHook := false
+		var retractRegistration *protocol.ClientMailRegistration
 		bridge.mailMutex.Lock()
-		if openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID) {
+		if isAllowedLocked != nil && !isAllowedLocked() {
 			bridge.mailRegistration.CheckpointHook = false
-			retractHook = true
+			copyReg := bridge.mailRegistration
+			retractRegistration = &copyReg
 		} else if identified {
 			bridge.mailRegistration.CheckpointHook = true
 		}
 		bridge.mailMutex.Unlock()
-		if retractHook {
-			go bridge.clearOpenCodeCheckpointHook()
-			return emptyCheckpointToolResult(), nil
+		if retractRegistration != nil {
+			if onRetract != nil {
+				onRetract(*retractRegistration)
+			}
+			return "", false
 		}
 		if checkpointContext.Err() != nil || operationContext.Err() != nil {
-			return emptyCheckpointToolResult(), nil
+			return "", false
 		}
 	}
 
 	bridge.mailMutex.Lock()
-	if !bridge.hubSupportsCheckpoint || (openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID)) {
+	if !bridge.hubSupportsCheckpoint || (isAllowedLocked != nil && !isAllowedLocked()) {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 	pendingGeneration := bridge.checkpointPendingGeneration
 	clearedGeneration := bridge.checkpointClearedGeneration
@@ -212,20 +255,20 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	bridge.mailMutex.Unlock()
 
 	if expectedMailboxID == "" || pendingGeneration == clearedGeneration {
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 
 	checkpoint, ok := bridge.fetchInboxCheckpoint(checkpointContext, connection)
 	if !ok || checkpointContext.Err() != nil || operationContext.Err() != nil {
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 
-	// Preview and marshal before committing cursor or pending generation so a
-	// cancellation or marshal failure cannot permanently drop a hint.
+	// Preview and format before committing cursor or pending generation so a
+	// cancellation or formatting failure cannot permanently drop a hint.
 	bridge.mailMutex.Lock()
-	if openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID) {
+	if isAllowedLocked != nil && !isAllowedLocked() {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 	currentMailboxID := ""
 	if bridge.mailbox != nil {
@@ -233,11 +276,11 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 	if currentMailboxID == "" || currentMailboxID != expectedMailboxID {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 	if checkpoint != nil && checkpoint.MailboxID != "" && checkpoint.MailboxID != currentMailboxID {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 	var preview renderedCheckpointHint
 	hasPreview := false
@@ -246,17 +289,12 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 	bridge.mailMutex.Unlock()
 
-	var encoded []byte
+	formatted := ""
 	if hasPreview {
-		var marshalErr error
-		encoded, marshalErr = json.Marshal(checkpointHookResponse{
-			HookSpecificOutput: checkpointHookSpecificOutput{
-				HookEventName:     event,
-				AdditionalContext: preview.text,
-			},
-		})
-		if marshalErr != nil {
-			return emptyCheckpointToolResult(), nil
+		var formatOK bool
+		formatted, formatOK = formatHint(preview.text)
+		if !formatOK {
+			return "", false
 		}
 	}
 
@@ -265,9 +303,13 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 
 	bridge.mailMutex.Lock()
-	if operationContext.Err() != nil || (openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID)) {
+	if operationContext.Err() != nil || checkpointContext.Err() != nil {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
+	}
+	if isAllowedLocked != nil && !isAllowedLocked() {
+		bridge.mailMutex.Unlock()
+		return "", false
 	}
 	currentMailboxID = ""
 	if bridge.mailbox != nil {
@@ -275,35 +317,30 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 	if currentMailboxID == "" || currentMailboxID != expectedMailboxID {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
 	if checkpoint != nil && checkpoint.MailboxID != "" && checkpoint.MailboxID != currentMailboxID {
 		bridge.mailMutex.Unlock()
-		return emptyCheckpointToolResult(), nil
-	}
-	if bridge.checkpointPendingGeneration == pendingGeneration {
-		bridge.checkpointClearedGeneration = pendingGeneration
+		return "", false
 	}
 	var committed renderedCheckpointHint
 	hasCommitted := false
 	if checkpoint != nil {
 		committed, hasCommitted = bridge.renderCheckpointHintLocked(operationContext, *checkpoint, true)
 	}
+	if bridge.checkpointPendingGeneration == pendingGeneration {
+		bridge.checkpointClearedGeneration = pendingGeneration
+	}
 	bridge.mailMutex.Unlock()
 
 	if !hasCommitted {
-		return emptyCheckpointToolResult(), nil
+		return "", false
 	}
-	if committed.text != preview.text || len(encoded) == 0 {
-		var marshalErr error
-		encoded, marshalErr = json.Marshal(checkpointHookResponse{
-			HookSpecificOutput: checkpointHookSpecificOutput{
-				HookEventName:     event,
-				AdditionalContext: committed.text,
-			},
-		})
-		if marshalErr != nil {
-			return emptyCheckpointToolResult(), nil
+	if committed.text != preview.text || formatted == "" {
+		var formatOK bool
+		formatted, formatOK = formatHint(committed.text)
+		if !formatOK {
+			return "", false
 		}
 	}
 
@@ -314,9 +351,7 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		Via:           protocol.HintViaToolHook,
 	})
 
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
-	}, nil
+	return formatted, true
 }
 
 func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, connection *websocket.Conn) (*protocol.InboxCheckpoint, bool) {
