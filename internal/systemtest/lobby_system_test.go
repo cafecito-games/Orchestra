@@ -423,6 +423,327 @@ func TestSystemLobbyEndToEnd(t *testing.T) {
 			require.True(t, foundLeave, "expected leave presence entry for killed agent B; hub logs:\n%s", hubProcess.logs())
 			assert.Contains(t, leaveEntry.Body, identityB.Mailbox.Address)
 			assert.Contains(t, leaveEntry.Body, "left")
+
+			// Checkpoint hook end-to-end coverage for both Codex and Claude Code profiles.
+			t.Run("checkpoint-hooks", func(t *testing.T) {
+				runCheckpointHookSystemScenario(t, binaries.orchestraPath, hubMode.subcommand)
+			})
+		})
+	}
+}
+
+func callInboxCheckpointSystem(
+	t *testing.T,
+	session *mcpStdioSession,
+	arguments map[string]any,
+	meta map[string]any,
+) string {
+	t.Helper()
+	params := map[string]any{
+		"name":      "inbox_checkpoint",
+		"arguments": arguments,
+	}
+	if meta != nil {
+		params["_meta"] = meta
+	}
+	response := session.callRPC(t, "tools/call", params)
+	require.Nil(t, response["error"])
+	result, _ := response["result"].(map[string]any)
+	assert.NotEqual(t, true, result["isError"])
+	assert.Nil(t, result["structuredContent"])
+	content, _ := result["content"].([]any)
+	require.Len(t, content, 1)
+	first, _ := content[0].(map[string]any)
+	text, _ := first["text"].(string)
+	return text
+}
+
+func runCheckpointHookSystemScenario(t *testing.T, orchestraBinary string, hubSubcommand string) {
+	profiles := []struct {
+		name         string
+		clientInfo   string
+		hookClient   string
+		failEvent    string
+		isCodex      bool
+		mainThreadID string
+	}{
+		{
+			name:         "codex",
+			clientInfo:   "codex-mcp-client",
+			hookClient:   "codex",
+			failEvent:    "PostToolUse",
+			isCodex:      true,
+			mainThreadID: "codex-main-thread-1",
+		},
+		{
+			name:       "claude",
+			clientInfo: "claude-code",
+			hookClient: "claude",
+			failEvent:  "PostToolUseFailure",
+			isCodex:    false,
+		},
+	}
+
+	for _, profile := range profiles {
+		t.Run(profile.name, func(t *testing.T) {
+			isolatedHome := t.TempDir()
+			hubDataDir := filepath.Join(t.TempDir(), hubSubcommand+"-"+profile.name+"-data")
+			senderRepo := filepath.Join(t.TempDir(), "sender-repo")
+			hookedRepo := filepath.Join(t.TempDir(), "hooked-repo")
+			initializeGitRepositoryOnBranch(t, senderRepo, "main")
+			initializeGitRepositoryOnBranch(t, hookedRepo, "main")
+
+			hubEnvironment := buildIsolatedBaseEnvironment(
+				t,
+				"HOME="+isolatedHome,
+				"ORCHESTRA_CONFIG=none",
+			)
+			bridgeEnvironment := buildIsolatedBaseEnvironment(
+				t,
+				"HOME="+isolatedHome,
+				"ORCHESTRA_CONFIG=none",
+			)
+
+			listenAddress := allocateFreeLoopbackAddress(t)
+			hubBaseURL := "http://" + listenAddress
+			hubProcess := startManagedProcess(t, "hook-"+hubSubcommand+"-"+profile.name, orchestraBinary, []string{
+				hubSubcommand,
+				"--listen", listenAddress,
+				"--data-dir", hubDataDir,
+			}, hubEnvironment)
+			waitForMasterReady(t, hubBaseURL, hubProcess)
+
+			sender, _ := startBareLobbyMCPSession(t, orchestraBinary, senderRepo, bridgeEnvironment, "peer-sender")
+			hooked, _ := startBareLobbyMCPSession(t, orchestraBinary, hookedRepo, bridgeEnvironment, profile.clientInfo)
+
+			var senderIdentity struct {
+				Mailbox protocol.AgentMailbox `json:"mailbox"`
+			}
+			sender.callTool(t, "get_mail_identity", map[string]any{}, &senderIdentity)
+
+			mainCheckpoint := func(eventName string) string {
+				t.Helper()
+				if profile.isCodex {
+					return callInboxCheckpointSystem(t, hooked, map[string]any{
+						"client":    profile.hookClient,
+						"event":     eventName,
+						"sessionId": profile.mainThreadID,
+					}, map[string]any{"threadId": profile.mainThreadID})
+				}
+				return callInboxCheckpointSystem(t, hooked, map[string]any{
+					"client":  profile.hookClient,
+					"event":   eventName,
+					"agentId": "",
+				}, nil)
+			}
+
+			// First valid main-agent inbox_checkpoint establishes connection (for Codex) and sets checkpointHook.
+			assert.Empty(t, mainCheckpoint("PostToolUse"))
+
+			// Discover hooked mailbox via sender's list_mailboxes without calling any non-checkpoint tool on hooked.
+			var hookedMailbox protocol.AgentMailbox
+			require.Eventually(t, func() bool {
+				var listed orchestrator.ListMailboxesResult
+				sender.callTool(t, "list_mailboxes", map[string]any{}, &listed)
+				for _, mailbox := range listed.Mailboxes {
+					if mailbox.ID != senderIdentity.Mailbox.ID && mailbox.Status == "online" && mailbox.CheckpointHook {
+						hookedMailbox = mailbox
+						return true
+					}
+				}
+				return false
+			}, 10*time.Second, 100*time.Millisecond)
+
+			// For Codex, start a separate subagent bridge process; its subagent checkpoint must stay disconnected
+			// and create no mailbox or lobby presence entry.
+			var codexSubagent *mcpStdioSession
+			if profile.isCodex {
+				codexSubagent, _ = startBareLobbyMCPSession(t, orchestraBinary, hookedRepo, bridgeEnvironment, profile.clientInfo)
+				subText := callInboxCheckpointSystem(t, codexSubagent, map[string]any{
+					"client":    "codex",
+					"event":     "PostToolUse",
+					"sessionId": profile.mainThreadID,
+				}, map[string]any{"threadId": "codex-subagent-thread-99"})
+				assert.Empty(t, subText)
+			}
+
+			// 1. Direct mail (wake: true) -> subagent checkpoint leaves hint pending -> main checkpoint surfaces hook JSON.
+			const privateSubject = "SECRET_SYSTEM_SUBJECT_XYZ"
+			const privateBody = "SECRET_SYSTEM_BODY_ABC"
+			var sentMail orchestrator.SendMailResult
+			sender.callTool(t, "send_mail", map[string]any{
+				"idempotencyKey": "hook-sys-mail-1",
+				"to":             hookedMailbox.Address,
+				"subject":        privateSubject,
+				"body":           privateBody,
+			}, &sentMail)
+			assert.Equal(t, protocol.DeliveryModeToolHook, sentMail.DeliveryMode)
+			assert.Equal(t, protocol.DeliveryModeToolHook, sentMail.Message.DeliveryMode)
+
+			// Wait for bridge to receive mail.received notification, then verify subagent checkpoint returns empty
+			// and leaves the main agent's hint pending.
+			time.Sleep(150 * time.Millisecond)
+			if profile.isCodex {
+				assert.Empty(t, callInboxCheckpointSystem(t, hooked, map[string]any{
+					"client":    "codex",
+					"event":     "PostToolUse",
+					"sessionId": profile.mainThreadID,
+				}, map[string]any{"threadId": "codex-subagent-inline"}))
+			} else {
+				assert.Empty(t, callInboxCheckpointSystem(t, hooked, map[string]any{
+					"client":  "claude",
+					"event":   "PostToolUse",
+					"agentId": "claude-subagent-1",
+				}, nil))
+			}
+
+			var mailHookJSON string
+			require.Eventually(t, func() bool {
+				mailHookJSON = mainCheckpoint(profile.failEvent)
+				return mailHookJSON != ""
+			}, 5*time.Second, 50*time.Millisecond)
+
+			var parsedMailHook struct {
+				HookSpecificOutput struct {
+					HookEventName     string `json:"hookEventName"`
+					AdditionalContext string `json:"additionalContext"`
+				} `json:"hookSpecificOutput"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(mailHookJSON), &parsedMailHook))
+			assert.Equal(t, profile.failEvent, parsedMailHook.HookSpecificOutput.HookEventName)
+			assert.Contains(t, parsedMailHook.HookSpecificOutput.AdditionalContext, "Unread mail: 1.")
+			assert.NotContains(t, mailHookJSON, privateSubject)
+			assert.NotContains(t, mailHookJSON, privateBody)
+
+			// Repeated checkpoint without new arrival returns empty text.
+			assert.Empty(t, mainCheckpoint("PostToolUse"))
+
+			// Verify sender's sent box records hintedAt, hintedVia = tool_hook, and read = false.
+			require.Eventually(t, func() bool {
+				var sentBox orchestrator.ReadMailResult
+				sender.callTool(t, "read_mail", map[string]any{"box": "sent"}, &sentBox)
+				for _, message := range sentBox.Messages {
+					if message.ID == sentMail.Message.ID {
+						return message.HintedAt != "" && message.HintedVia == protocol.HintViaToolHook && !message.Read
+					}
+				}
+				return false
+			}, 5*time.Second, 50*time.Millisecond)
+
+			// 2. Ordinary lobby chatter produces no hint.
+			var chatterPosted orchestrator.PostRoomMessageResult
+			sender.callTool(t, "post_room_message", map[string]any{
+				"threadId":       protocol.LobbyThreadID,
+				"idempotencyKey": "hook-sys-chatter-1",
+				"channel":        "main",
+				"kind":           "decision",
+				"body":           "Routine update with no mention",
+			}, &chatterPosted)
+			assert.Empty(t, chatterPosted.NotifiedMailboxes)
+			time.Sleep(150 * time.Millisecond)
+			assert.Empty(t, mainCheckpoint("PostToolUse"))
+
+			// 3. Targeted lobby mention surfaces hook JSON and reports tool_hook in notifiedMailboxes.
+			var mentionPosted orchestrator.PostRoomMessageResult
+			sender.callTool(t, "post_room_message", map[string]any{
+				"threadId":       protocol.LobbyThreadID,
+				"idempotencyKey": "hook-sys-mention-1",
+				"channel":        "main",
+				"kind":           "decision",
+				"body":           fmt.Sprintf("@%s please check the release notes", hookedMailbox.Handle),
+			}, &mentionPosted)
+			require.Equal(t, 1, mentionPosted.NotifiedMailboxesTotal)
+			require.Len(t, mentionPosted.NotifiedMailboxes, 1)
+			assert.Equal(t, hookedMailbox.Address, mentionPosted.NotifiedMailboxes[0].Address)
+			assert.Equal(t, protocol.DeliveryModeToolHook, mentionPosted.NotifiedMailboxes[0].DeliveryMode)
+
+			var mentionHookJSON string
+			require.Eventually(t, func() bool {
+				mentionHookJSON = mainCheckpoint("PostToolUse")
+				return mentionHookJSON != ""
+			}, 5*time.Second, 50*time.Millisecond)
+			assert.Contains(t, mentionHookJSON, "Lobby mentions/questions: 1.")
+			assert.Empty(t, mainCheckpoint("PostToolUse"))
+
+			// 4. wake: false mail and lobby mention produce no hook hint.
+			var passiveMail orchestrator.SendMailResult
+			sender.callTool(t, "send_mail", map[string]any{
+				"idempotencyKey": "hook-sys-passive-mail",
+				"to":             hookedMailbox.Address,
+				"body":           "Passive mail",
+				"wake":           false,
+			}, &passiveMail)
+			assert.Equal(t, protocol.DeliveryModeNotRequested, passiveMail.DeliveryMode)
+
+			var passiveMention orchestrator.PostRoomMessageResult
+			sender.callTool(t, "post_room_message", map[string]any{
+				"threadId":       protocol.LobbyThreadID,
+				"idempotencyKey": "hook-sys-passive-mention",
+				"channel":        "main",
+				"kind":           "decision",
+				"body":           fmt.Sprintf("@%s passive mention", hookedMailbox.Handle),
+				"wake":           false,
+			}, &passiveMention)
+			require.Equal(t, 1, passiveMention.NotifiedMailboxesTotal)
+			assert.Equal(t, protocol.DeliveryModeNotRequested, passiveMention.NotifiedMailboxes[0].DeliveryMode)
+
+			time.Sleep(150 * time.Millisecond)
+			assert.Empty(t, mainCheckpoint("PostToolUse"))
+
+			// For Codex, verify subagent still has created no third mailbox or extra presence entry.
+			if profile.isCodex {
+				var listed orchestrator.ListMailboxesResult
+				sender.callTool(t, "list_mailboxes", map[string]any{}, &listed)
+				assert.Len(t, listed.Mailboxes, 2, "Codex subagent must not create a mailbox")
+			}
+
+			// Verify hub logs never contain private mail subject or body.
+			hubLogs := hubProcess.logs()
+			assert.NotContains(t, hubLogs, privateSubject)
+			assert.NotContains(t, hubLogs, privateBody)
+
+			// 5. Reconnect: restart hub on the same address/data-dir; send mail across restart;
+			// hooked surfaces missed arrival once via inbox_checkpoint.
+			terminateManagedProcess(hubProcess.command, hubProcess.exited)
+			restartedHub := startManagedProcess(t, "hook-restart-"+hubSubcommand+"-"+profile.name, orchestraBinary, []string{
+				hubSubcommand,
+				"--listen", listenAddress,
+				"--data-dir", hubDataDir,
+			}, hubEnvironment)
+			waitForMasterReady(t, hubBaseURL, restartedHub)
+
+			// Send mail via CLI immediately after restart (while hooked may still be offline/reconnecting).
+			mailSendOutput, _ := invokeOrchestraCLI(
+				t,
+				orchestraBinary,
+				bridgeEnvironment,
+				"mail", "send",
+				hookedMailbox.Address,
+				"After hub restart",
+				"--idempotency-key", "hook-sys-after-restart",
+			)
+			assert.Contains(t, mailSendOutput, "Sent mail")
+			assert.Contains(t, mailSendOutput, "deliveryMode=")
+
+			// Wait for hooked to reconnect and surface the missed mail once via inbox_checkpoint.
+			require.Eventually(t, func() bool {
+				var listed orchestrator.ListMailboxesResult
+				sender.callTool(t, "list_mailboxes", map[string]any{}, &listed)
+				for _, mailbox := range listed.Mailboxes {
+					if mailbox.ID == hookedMailbox.ID && mailbox.Status == "online" {
+						return true
+					}
+				}
+				return false
+			}, 10*time.Second, 100*time.Millisecond)
+
+			var reconnectHookJSON string
+			require.Eventually(t, func() bool {
+				reconnectHookJSON = mainCheckpoint("PostToolUse")
+				return reconnectHookJSON != ""
+			}, 5*time.Second, 50*time.Millisecond)
+			assert.Contains(t, reconnectHookJSON, "Unread mail: 3.")
+			assert.Empty(t, mainCheckpoint("PostToolUse"))
 		})
 	}
 }

@@ -87,15 +87,24 @@ type PostRoomMessageInput struct {
 	NudgeTaskIDs            []string                   `json:"nudgeTaskIds,omitempty"`
 }
 
+const maximumNotifiedMailboxes = 8
+
+type NotifiedMailbox struct {
+	Address      string                `json:"address"`
+	DeliveryMode protocol.DeliveryMode `json:"deliveryMode"`
+}
+
 type PostRoomMessageResult struct {
-	InterestedConsumers []string                `json:"interestedConsumers,omitempty"`
-	ThreadID            string                  `json:"threadId"`
-	Room                protocol.ThreadRoomHead `json:"room"`
-	Message             protocol.RoomMessage    `json:"message"`
-	NudgedTaskIDs       []string                `json:"nudgedTaskIds"`
-	WokenInstanceIDs    []string                `json:"wokenInstanceIds,omitempty"`
-	WakeTaskIDs         []string                `json:"wakeTaskIds,omitempty"`
-	Replayed            bool                    `json:"replayed"`
+	InterestedConsumers    []string                `json:"interestedConsumers,omitempty"`
+	ThreadID               string                  `json:"threadId"`
+	Room                   protocol.ThreadRoomHead `json:"room"`
+	Message                protocol.RoomMessage    `json:"message"`
+	NudgedTaskIDs          []string                `json:"nudgedTaskIds"`
+	WokenInstanceIDs       []string                `json:"wokenInstanceIds,omitempty"`
+	WakeTaskIDs            []string                `json:"wakeTaskIds,omitempty"`
+	NotifiedMailboxes      []NotifiedMailbox       `json:"notifiedMailboxes,omitempty"`
+	NotifiedMailboxesTotal int                     `json:"notifiedMailboxesTotal,omitempty"`
+	Replayed               bool                    `json:"replayed"`
 }
 
 type NudgeRoomInput struct {
@@ -923,13 +932,15 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		shouldTriggerSchedule := false
 		var doorbellSessionIDs []string
 		var lobbyDoorbellSessions []*orchestratorClientSession
+		var notifiedMailboxes []NotifiedMailbox
+		notifiedMailboxesTotal := 0
 		notifyAttachedDoorbell := false
 		var releasedMentionTargets []releasedMentionTarget
 
 		if protocol.IsLobbyThreadID(threadID) {
-			if wakeEnabled && message.Kind != protocol.RoomMessageKindPresence {
+			if message.Kind != protocol.RoomMessageKindPresence {
 				allowResidentWakes := service.mode == ServiceModeOrchestrator
-				matchedResidentIDs, matchedSessions := service.resolveLobbyNotificationTargetsInState(
+				matchedResidentIDs, matchedSessions, allNotified := service.resolveLobbyNotificationTargetsInState(
 					state,
 					caller,
 					callerInstanceID,
@@ -937,23 +948,34 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 					message,
 					parsedMentions,
 					allowResidentWakes,
+					wakeEnabled,
 					service.now(),
 				)
-				lobbyDoorbellSessions = matchedSessions
-				for _, instanceID := range matchedResidentIDs {
-					instance := state.Instances[instanceID]
-					targetThreadID := instance.ThreadID
-					queuedWakeTaskID, replaceSourceLease := findQueuedRoomWakeTaskForMessageInState(state, CallerIdentity{}, targetThreadID, instance, message)
-					if queuedWakeTaskID != "" {
-						appendMessageToQueuedRoomWakeTaskInState(state, CallerIdentity{}, queuedWakeTaskID, instance, message, "", replaceSourceLease, nowText)
-						wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
-						wakeTaskIDs = append(wakeTaskIDs, queuedWakeTaskID)
-						shouldTriggerSchedule = true
+				if len(allNotified) > 0 {
+					notifiedMailboxesTotal = len(allNotified)
+					if len(allNotified) > maximumNotifiedMailboxes {
+						notifiedMailboxes = allNotified[:maximumNotifiedMailboxes]
 					} else {
-						wakeTaskID := service.createRoomWakeTaskInState(state, caller, instance, message, nowText)
-						wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
-						wakeTaskIDs = append(wakeTaskIDs, wakeTaskID)
-						shouldTriggerSchedule = true
+						notifiedMailboxes = allNotified
+					}
+				}
+				if wakeEnabled {
+					lobbyDoorbellSessions = matchedSessions
+					for _, instanceID := range matchedResidentIDs {
+						instance := state.Instances[instanceID]
+						targetThreadID := instance.ThreadID
+						queuedWakeTaskID, replaceSourceLease := findQueuedRoomWakeTaskForMessageInState(state, CallerIdentity{}, targetThreadID, instance, message)
+						if queuedWakeTaskID != "" {
+							appendMessageToQueuedRoomWakeTaskInState(state, CallerIdentity{}, queuedWakeTaskID, instance, message, "", replaceSourceLease, nowText)
+							wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
+							wakeTaskIDs = append(wakeTaskIDs, queuedWakeTaskID)
+							shouldTriggerSchedule = true
+						} else {
+							wakeTaskID := service.createRoomWakeTaskInState(state, caller, instance, message, nowText)
+							wokenInstanceIDs = append(wokenInstanceIDs, instanceID)
+							wakeTaskIDs = append(wakeTaskIDs, wakeTaskID)
+							shouldTriggerSchedule = true
+						}
 					}
 				}
 			}
@@ -1088,13 +1110,15 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 		}
 
 		result = PostRoomMessageResult{
-			ThreadID:         threadID,
-			Room:             head,
-			Message:          message,
-			NudgedTaskIDs:    nudgedTaskIDs,
-			WokenInstanceIDs: wokenInstanceIDs,
-			WakeTaskIDs:      wakeTaskIDs,
-			Replayed:         false,
+			ThreadID:               threadID,
+			Room:                   head,
+			Message:                message,
+			NudgedTaskIDs:          nudgedTaskIDs,
+			WokenInstanceIDs:       wokenInstanceIDs,
+			WakeTaskIDs:            wakeTaskIDs,
+			NotifiedMailboxes:      notifiedMailboxes,
+			NotifiedMailboxesTotal: notifiedMailboxesTotal,
+			Replayed:               false,
 		}
 
 		if protocol.IsLobbyThreadID(threadID) && message.Kind == "contract" && len(message.Blocks) > 0 {
@@ -2823,10 +2847,11 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 	message protocol.RoomMessage,
 	parsedMentions protocol.ParsedRoomMentions,
 	allowResidentWakes bool,
+	wakeEnabled bool,
 	now time.Time,
-) ([]string, []*orchestratorClientSession) {
+) ([]string, []*orchestratorClientSession, []NotifiedMailbox) {
 	if state == nil || message.Kind == protocol.RoomMessageKindPresence {
-		return nil, nil
+		return nil, nil, nil
 	}
 	callerSessionID := ""
 	callerClientID := ""
@@ -2837,6 +2862,7 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 
 	var residentInstanceIDs []string
 	var sessions []*orchestratorClientSession
+	var notified []NotifiedMailbox
 	seenSessions := map[*orchestratorClientSession]bool{}
 
 	for _, mailbox := range state.Mailboxes {
@@ -2866,17 +2892,47 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 
 		switch mailbox.Kind {
 		case "mcp-session":
-			if mailbox.Status != "online" || mailbox.SessionID == "" {
+			if mailbox.Status != "online" {
+				if !mailbox.LobbyHidden {
+					notified = append(notified, NotifiedMailbox{
+						Address:      mailbox.Address,
+						DeliveryMode: deliveryModeForMailbox(mailbox, wakeEnabled),
+					})
+				}
+				continue
+			}
+			if mailbox.SessionID == "" {
+				notified = append(notified, NotifiedMailbox{
+					Address:      mailbox.Address,
+					DeliveryMode: deliveryModeForMailbox(mailbox, wakeEnabled),
+				})
 				continue
 			}
 			authorizedSession, allowed := service.lookupAuthorizedLobbySessionInState(state, mailbox.SessionID, message.Channel, now)
-			if !allowed || seenSessions[authorizedSession] {
+			if !allowed {
+				service.clientsMutex.RLock()
+				_, liveSessionExists := service.clients[mailbox.SessionID]
+				service.clientsMutex.RUnlock()
+				if !liveSessionExists {
+					// Direct HTTP MCP sessions and unit-tested mailboxes without a live WS session
+					// still appear in notifiedMailboxes with their derived delivery mode.
+					notified = append(notified, NotifiedMailbox{
+						Address:      mailbox.Address,
+						DeliveryMode: deliveryModeForMailbox(mailbox, wakeEnabled),
+					})
+				}
 				continue
 			}
-			seenSessions[authorizedSession] = true
-			sessions = append(sessions, authorizedSession)
+			notified = append(notified, NotifiedMailbox{
+				Address:      mailbox.Address,
+				DeliveryMode: deliveryModeForMailbox(mailbox, wakeEnabled),
+			})
+			if wakeEnabled && !seenSessions[authorizedSession] {
+				seenSessions[authorizedSession] = true
+				sessions = append(sessions, authorizedSession)
+			}
 		case "instance":
-			if !allowResidentWakes || mailbox.InstanceID == "" || mailbox.Status == "released" {
+			if mailbox.InstanceID == "" || mailbox.Status == "released" {
 				continue
 			}
 			instance, exists := state.Instances[mailbox.InstanceID]
@@ -2892,8 +2948,14 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 			if _, threadExists := state.Threads[instance.ThreadID]; !threadExists {
 				continue
 			}
-			if !slices.Contains(residentInstanceIDs, instance.ID) {
-				residentInstanceIDs = append(residentInstanceIDs, instance.ID)
+			if allowResidentWakes {
+				notified = append(notified, NotifiedMailbox{
+					Address:      mailbox.Address,
+					DeliveryMode: deliveryModeForMailbox(mailbox, wakeEnabled),
+				})
+				if wakeEnabled && !slices.Contains(residentInstanceIDs, instance.ID) {
+					residentInstanceIDs = append(residentInstanceIDs, instance.ID)
+				}
 			}
 		}
 	}
@@ -2902,7 +2964,10 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 	slices.SortFunc(sessions, func(left, right *orchestratorClientSession) int {
 		return cmp.Compare(left.sessionID, right.sessionID)
 	})
-	return residentInstanceIDs, sessions
+	slices.SortFunc(notified, func(left, right NotifiedMailbox) int {
+		return cmp.Compare(left.Address, right.Address)
+	})
+	return residentInstanceIDs, sessions, notified
 }
 
 func (service *Service) pushLobbyDoorbells(

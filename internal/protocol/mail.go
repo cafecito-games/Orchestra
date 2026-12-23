@@ -19,6 +19,35 @@ const (
 	MaximumMailReadLimit         = 200
 )
 
+type DeliveryMode string
+
+const (
+	DeliveryModeToolHook      DeliveryMode = "tool_hook"
+	DeliveryModeChannel       DeliveryMode = "channel"
+	DeliveryModeOrchestraCall DeliveryMode = "orchestra_call"
+	DeliveryModeOffline       DeliveryMode = "offline"
+	DeliveryModeWakeTask      DeliveryMode = "wake_task"
+	DeliveryModeNotRequested  DeliveryMode = "not_requested"
+)
+
+const (
+	HintViaToolHook   = "tool_hook"
+	HintViaToolResult = "tool_result"
+)
+
+// FormatDeliveryMode returns a human-readable label for a delivery mode.
+// Channel delivery is always labeled as unconfirmed.
+func FormatDeliveryMode(mode DeliveryMode) string {
+	switch mode {
+	case DeliveryModeChannel:
+		return string(mode) + " (unconfirmed)"
+	case "":
+		return "unknown"
+	default:
+		return string(mode)
+	}
+}
+
 var (
 	MailboxKinds    = []string{"mcp-session", "instance", "operator"}
 	MailboxStatuses = []string{"online", "idle", "busy", "offline", "released"}
@@ -48,6 +77,7 @@ type AgentMailbox struct {
 	LobbyUnreadCount        *int     `json:"lobbyUnreadCount,omitempty"`
 	LobbyUnreadMentionCount *int     `json:"lobbyUnreadMentionCount,omitempty"`
 	PushCapable             bool     `json:"pushCapable,omitempty"`
+	CheckpointHook          bool     `json:"checkpointHook,omitempty"`
 	ClientID                string   `json:"clientId,omitempty"`
 	SessionID               string   `json:"sessionId,omitempty"`
 	InstanceID              string   `json:"instanceId,omitempty"`
@@ -81,9 +111,12 @@ type MailMessage struct {
 	WakeRequested   bool              `json:"wakeRequested"`
 	WakeDispatched  bool              `json:"wakeDispatched,omitempty"`
 	WakeTaskID      string            `json:"wakeTaskId,omitempty"`
+	DeliveryMode    DeliveryMode      `json:"deliveryMode,omitempty"`
 	Read            bool              `json:"read"`
 	ReadAt          string            `json:"readAt,omitempty"`
 	DeliveredPushAt string            `json:"deliveredPushAt,omitempty"`
+	HintedAt        string            `json:"hintedAt,omitempty"`
+	HintedVia       string            `json:"hintedVia,omitempty"`
 	CreatedAt       string            `json:"createdAt"`
 }
 
@@ -97,14 +130,15 @@ type MailReceipt struct {
 }
 
 type ClientMailRegistration struct {
-	RequestedName string `json:"requestedName,omitempty"`
-	Host          string `json:"host,omitempty"`
-	Harness       string `json:"harness,omitempty"`
-	Workspace     string `json:"workspace,omitempty"`
-	Repository    string `json:"repository,omitempty"`
-	Branch        string `json:"branch,omitempty"`
-	PushCapable   bool   `json:"pushCapable,omitempty"`
-	ProcessID     int    `json:"processId,omitempty"`
+	RequestedName  string `json:"requestedName,omitempty"`
+	Host           string `json:"host,omitempty"`
+	Harness        string `json:"harness,omitempty"`
+	Workspace      string `json:"workspace,omitempty"`
+	Repository     string `json:"repository,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	PushCapable    bool   `json:"pushCapable,omitempty"`
+	CheckpointHook bool   `json:"checkpointHook,omitempty"`
+	ProcessID      int    `json:"processId,omitempty"`
 }
 
 // IsLobbyMemberMailbox reports whether mailbox participates as a lobby member.

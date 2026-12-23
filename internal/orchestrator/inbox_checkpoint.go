@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"slices"
 
+	"github.com/cafecito-games/Orchestra/internal/activitylog"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/store"
 )
@@ -26,6 +27,9 @@ func (service *Service) inboxCheckpoint(session *orchestratorClientSession) *pro
 					if message.ToMailboxID == mailbox.ID && !message.Read {
 						checkpoint.MailCount++
 						checkpoint.MailSequence = max(checkpoint.MailSequence, message.Sequence)
+						if message.WakeRequested {
+							checkpoint.WakeMailSequence = max(checkpoint.WakeMailSequence, message.Sequence)
+						}
 					}
 				}
 			}
@@ -50,6 +54,9 @@ func (service *Service) inboxCheckpoint(session *orchestratorClientSession) *pro
 				checkpoint.FirstLobbySequence = entry.Sequence
 				checkpoint.LobbyCount++
 				checkpoint.LobbySequence = max(checkpoint.LobbySequence, entry.Sequence)
+				if entry.Wake == nil || *entry.Wake {
+					checkpoint.WakeLobbySequence = max(checkpoint.WakeLobbySequence, entry.Sequence)
+				}
 			}
 			break
 		}
@@ -59,4 +66,63 @@ func (service *Service) inboxCheckpoint(session *orchestratorClientSession) *pro
 		return nil
 	}
 	return &checkpoint
+}
+
+func (service *Service) recordInboxHint(session *orchestratorClientSession, report *protocol.InboxHintReport) error {
+	if session == nil {
+		return forbiddenError("live session is required")
+	}
+	if report == nil || report.MailboxID == "" {
+		return invalidRequest("mailboxId is required")
+	}
+	if report.Via != protocol.HintViaToolHook && report.Via != protocol.HintViaToolResult {
+		return invalidRequest("via must be tool_hook or tool_result")
+	}
+	if report.MailSequence < 0 || report.LobbySequence < 0 || (report.MailSequence == 0 && report.LobbySequence == 0) {
+		return invalidRequest("mailSequence or lobbySequence must be positive")
+	}
+
+	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
+		if !sessionCanReadInState(state, session, service.now()) {
+			return forbiddenError("session lacks read permission")
+		}
+		mailbox, exists := state.Mailboxes[report.MailboxID]
+		if !exists || mailbox.Kind != "mcp-session" ||
+			mailbox.SessionID != session.sessionID ||
+			mailbox.ClientID != session.clientID ||
+			mailbox.Status != "online" {
+			return forbiddenError("session does not own mailbox")
+		}
+
+		nowText := service.nowUTC()
+		if report.MailSequence > 0 {
+			for messageID, message := range state.MailMessages {
+				if message.ToMailboxID == mailbox.ID &&
+					!message.Read &&
+					message.Sequence <= report.MailSequence &&
+					message.HintedAt == "" {
+					message.HintedAt = nowText
+					message.HintedVia = report.Via
+					state.MailMessages[messageID] = message
+				}
+			}
+		}
+
+		mailboxID := mailbox.ID
+		mailSequence := report.MailSequence
+		lobbySequence := report.LobbySequence
+		via := report.Via
+		mutation.OnCommit(func() {
+			service.logger.Info(
+				"mail",
+				"hinted",
+				activitylog.String("mailbox", mailboxID),
+				activitylog.Int64("mailSeq", mailSequence),
+				activitylog.Int64("lobbySeq", lobbySequence),
+				activitylog.String("via", via),
+			)
+		})
+		return nil
+	})
+	return err
 }

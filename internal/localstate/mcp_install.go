@@ -28,23 +28,26 @@ var SupportedHarnessTargets = []string{
 }
 
 type HarnessMCPStatus struct {
-	Target     string   `json:"target"`
-	Label      string   `json:"label"`
-	ConfigPath string   `json:"configPath"`
-	Detected   bool     `json:"detected"`
-	Configured bool     `json:"configured"`
-	Command    string   `json:"command,omitempty"`
-	Arguments  []string `json:"args,omitempty"`
-	Action     string   `json:"action,omitempty"`
+	Target         string                `json:"target"`
+	Label          string                `json:"label"`
+	ConfigPath     string                `json:"configPath"`
+	Detected       bool                  `json:"detected"`
+	Configured     bool                  `json:"configured"`
+	Command        string                `json:"command,omitempty"`
+	Arguments      []string              `json:"args,omitempty"`
+	Action         string                `json:"action,omitempty"`
+	CheckpointHook *CheckpointHookStatus `json:"checkpointHook,omitempty"`
 }
 
 type MCPInstallOptions struct {
 	Targets           []string
 	BinaryPath        string
 	MailName          string
+	CheckpointHook    bool
 	DryRun            bool
 	LookupEnvironment func(string) (string, bool)
 	LookPath          func(string) (string, error)
+	ClientVersion     func(target string, binaryName string) (string, error)
 }
 
 func NormalizeHarnessTarget(raw string) (string, error) {
@@ -78,14 +81,25 @@ func InspectHarnessMCPConfigs(
 		if inspectErr != nil {
 			return nil, fmt.Errorf("%s (%s): %w", descriptor.label, descriptor.configPath, inspectErr)
 		}
+		var hookStatus *CheckpointHookStatus
+		if descriptor.hasHook {
+			inspectedHook, hookErr := inspectCheckpointHook(descriptor.hookSpec)
+			if hookErr != nil {
+				return nil, fmt.Errorf("%s checkpoint hook (%s): %w", descriptor.label, descriptor.hookSpec.configPath, hookErr)
+			}
+			hookStatus = inspectedHook
+		} else {
+			hookStatus = &CheckpointHookStatus{Supported: false}
+		}
 		statuses = append(statuses, HarnessMCPStatus{
-			Target:     descriptor.target,
-			Label:      descriptor.label,
-			ConfigPath: descriptor.configPath,
-			Detected:   descriptor.detected,
-			Configured: configured,
-			Command:    command,
-			Arguments:  arguments,
+			Target:         descriptor.target,
+			Label:          descriptor.label,
+			ConfigPath:     descriptor.configPath,
+			Detected:       descriptor.detected,
+			Configured:     configured,
+			Command:        command,
+			Arguments:      arguments,
+			CheckpointHook: hookStatus,
 		})
 	}
 	return statuses, nil
@@ -126,6 +140,11 @@ func InstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, er
 		return nil, err
 	}
 
+	versionProbe := options.ClientVersion
+	if versionProbe == nil {
+		versionProbe = defaultClientVersionProbe(options.LookPath)
+	}
+
 	var results []HarnessMCPStatus
 	for _, descriptor := range descriptors {
 		if explicitSelection {
@@ -148,15 +167,32 @@ func InstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, er
 				action = "configured"
 			}
 		}
+		var hookStatus *CheckpointHookStatus
+		if options.CheckpointHook {
+			if descriptor.hasHook {
+				installedHook, hookErr := installCheckpointHook(descriptor.hookSpec, descriptor.label, versionProbe, options.DryRun)
+				if hookErr != nil {
+					return nil, fmt.Errorf("configure %s checkpoint hook (%s): %w", descriptor.label, descriptor.hookSpec.configPath, hookErr)
+				}
+				hookStatus = installedHook
+			} else {
+				hookStatus = &CheckpointHookStatus{
+					Supported: false,
+					Action:    "unavailable",
+					Reason:    "checkpoint hook is not supported for " + descriptor.label,
+				}
+			}
+		}
 		results = append(results, HarnessMCPStatus{
-			Target:     descriptor.target,
-			Label:      descriptor.label,
-			ConfigPath: descriptor.configPath,
-			Detected:   descriptor.detected,
-			Configured: true,
-			Command:    binaryPath,
-			Arguments:  slices.Clone(bridgeArguments),
-			Action:     action,
+			Target:         descriptor.target,
+			Label:          descriptor.label,
+			ConfigPath:     descriptor.configPath,
+			Detected:       descriptor.detected,
+			Configured:     true,
+			Command:        binaryPath,
+			Arguments:      slices.Clone(bridgeArguments),
+			Action:         action,
+			CheckpointHook: hookStatus,
 		})
 	}
 	return results, nil
@@ -182,7 +218,15 @@ func UninstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, 
 		if inspectErr != nil {
 			return nil, fmt.Errorf("inspect %s (%s): %w", descriptor.label, descriptor.configPath, inspectErr)
 		}
-		if !explicitSelection && !configuredBefore && !descriptor.detected {
+		hookConfiguredBefore := false
+		if descriptor.hasHook {
+			inspectedHook, hookErr := inspectCheckpointHook(descriptor.hookSpec)
+			if hookErr != nil {
+				return nil, fmt.Errorf("inspect %s checkpoint hook (%s): %w", descriptor.label, descriptor.hookSpec.configPath, hookErr)
+			}
+			hookConfiguredBefore = inspectedHook.Configured
+		}
+		if !explicitSelection && !configuredBefore && !hookConfiguredBefore && !descriptor.detected {
 			continue
 		}
 
@@ -198,13 +242,22 @@ func UninstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, 
 				action = "removed"
 			}
 		}
+		var hookStatus *CheckpointHookStatus
+		if descriptor.hasHook {
+			removedHook, hookErr := uninstallCheckpointHook(descriptor.hookSpec, options.DryRun)
+			if hookErr != nil {
+				return nil, fmt.Errorf("remove %s checkpoint hook (%s): %w", descriptor.label, descriptor.hookSpec.configPath, hookErr)
+			}
+			hookStatus = removedHook
+		}
 		results = append(results, HarnessMCPStatus{
-			Target:     descriptor.target,
-			Label:      descriptor.label,
-			ConfigPath: descriptor.configPath,
-			Detected:   descriptor.detected,
-			Configured: options.DryRun && configuredBefore,
-			Action:     action,
+			Target:         descriptor.target,
+			Label:          descriptor.label,
+			ConfigPath:     descriptor.configPath,
+			Detected:       descriptor.detected,
+			Configured:     options.DryRun && configuredBefore,
+			Action:         action,
+			CheckpointHook: hookStatus,
 		})
 	}
 	return results, nil
@@ -245,6 +298,8 @@ type harnessDescriptor struct {
 	label      string
 	configPath string
 	detected   bool
+	hasHook    bool
+	hookSpec   checkpointHookSpec
 	inspect    func() (bool, string, []string, error)
 	install    func(binaryPath string, arguments []string, dryRun bool) (bool, error)
 	uninstall  func(dryRun bool) (bool, error)
@@ -287,6 +342,9 @@ func buildHarnessDescriptors(
 		return err == nil
 	}
 
+	claudeHookSpec, claudeHasHook := checkpointHookSpecForTarget(HarnessTargetClaude, homeDirectory)
+	codexHookSpec, codexHasHook := checkpointHookSpecForTarget(HarnessTargetCodex, homeDirectory)
+
 	return []harnessDescriptor{
 		{
 			target:     HarnessTargetAntigravity,
@@ -306,6 +364,8 @@ func buildHarnessDescriptors(
 			label:      "Claude Code",
 			configPath: claudePath,
 			detected:   pathExists(claudePath) || pathExists(filepath.Join(homeDirectory, ".claude")) || hasExecutable("claude"),
+			hasHook:    claudeHasHook,
+			hookSpec:   claudeHookSpec,
 			inspect:    func() (bool, string, []string, error) { return inspectStandardJSONMCP(claudePath) },
 			install: func(binaryPath string, arguments []string, dryRun bool) (bool, error) {
 				return installStandardJSONMCP(claudePath, binaryPath, arguments, dryRun)
@@ -319,6 +379,8 @@ func buildHarnessDescriptors(
 			label:      "Codex",
 			configPath: codexPath,
 			detected:   pathExists(filepath.Join(homeDirectory, ".codex")) || hasExecutable("codex"),
+			hasHook:    codexHasHook,
+			hookSpec:   codexHookSpec,
 			inspect:    func() (bool, string, []string, error) { return inspectCodexTOMLMCP(codexPath) },
 			install: func(binaryPath string, arguments []string, dryRun bool) (bool, error) {
 				return installCodexTOMLMCP(codexPath, binaryPath, arguments, dryRun)

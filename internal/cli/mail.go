@@ -198,12 +198,17 @@ func runMailSend(
 	if *connection.asJSON {
 		return writePrettyJSON(standardOutput, standardError, result)
 	}
+	mode := result.Message.DeliveryMode
+	if mode == "" {
+		mode = result.DeliveryMode
+	}
 	fmt.Fprintf(
 		standardOutput,
-		"Sent mail %s (%s -> %s, wakeDispatched=%t, pushed=%t, replayed=%t)\n",
+		"Sent mail %s (%s -> %s, deliveryMode=%s, wakeDispatched=%t, pushed=%t, replayed=%t)\n",
 		result.Message.ID,
 		result.Message.FromAddress,
 		result.Message.ToAddress,
+		protocol.FormatDeliveryMode(mode),
 		result.Message.WakeDispatched,
 		result.Message.DeliveredPushAt != "",
 		result.Replayed,

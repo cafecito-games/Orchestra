@@ -419,7 +419,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "get_mail_identity",
-			Description: "Inspect this agent session's Orchestra mail address (<handle>@<host>), aliases, status, unread mail count, lobby read cursor, and lobby unread counts.",
+			Description: "Inspect this agent session's Orchestra mail address (<handle>@<host>), aliases, status, delivery mode, unread mail count, lobby read cursor, and lobby unread counts.",
 			InputSchema: objectSchema(nil, nil),
 		},
 		{
@@ -1559,7 +1559,7 @@ func (service *Service) ExecuteOrchestratorTool(
 		if identityErr != nil {
 			return nil, identityErr
 		}
-		responseValue = map[string]any{"mailbox": mailbox}
+		responseValue = mailIdentityResultForMailbox(mailbox)
 	case "set_mail_identity":
 		if err = requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
 			return nil, err
