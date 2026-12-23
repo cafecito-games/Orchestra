@@ -1,7 +1,16 @@
 import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { api, setToken } from "./api";
-import { LiveContext, navigate, useFetch, useLive, usePolledFetch, useRoute, useTokenState } from "./hooks";
+import {
+  LiveContext,
+  navigate,
+  useAuthRejection,
+  useFetch,
+  useLive,
+  usePolledFetch,
+  useRoute,
+  useTokenState,
+} from "./hooks";
 import type { LiveControls } from "./hooks";
 import { DEFAULT_POLL_MS } from "./hooks";
 import type { ApprovalRequest, Health } from "./types";
@@ -78,8 +87,18 @@ export default function App() {
     [live, refreshNonce],
   );
 
-  if (!token) {
-    return <Login health={health} />;
+  const authRejection = useAuthRejection();
+  const tailscale = health?.authMode === "tailscale";
+
+  if (!token && !health && !healthState.error) {
+    return (
+      <div className="login-wrap">
+        <LoadingCard />
+      </div>
+    );
+  }
+  if (tailscale ? authRejection !== "" : !token) {
+    return <Login health={health} rejection={authRejection} />;
   }
 
   return (
@@ -119,7 +138,7 @@ function Shell({
   const [title, subtitle] = isRelay && effectiveRoute.name === "mail"
     ? ["Mail", "Live traffic between connected agents"]
     : (TITLES[effectiveRoute.name] ?? TITLES.overview!);
-  const connected = health?.authMode === "token";
+  const tailscale = health?.authMode === "tailscale";
   const navigation = isRelay
     ? NAV.filter((item) => item.name === "lobby" || item.name === "threads" || item.name === "mail")
     : NAV;
@@ -154,18 +173,20 @@ function Shell({
         </nav>
         <div className="sidebar-foot">
           <div className="conn">
-            <span className={`dot ${connected ? "ok" : "muted"}`} />
-            <span>{connected ? "Connected" : "Unauthenticated"}</span>
+            <span className="dot ok" />
+            <span>{tailscale ? "Connected via Tailscale" : "Connected"}</span>
           </div>
           {health ? (
             <div className="conn-meta">
               {health.hostName || "master"} · v{health.version}
             </div>
           ) : null}
-          <button className="btn-signout" onClick={() => setToken("")}>
-            <SignOutIcon />
-            <span>Sign out</span>
-          </button>
+          {tailscale ? null : (
+            <button className="btn-signout" onClick={() => setToken("")}>
+              <SignOutIcon />
+              <span>Sign out</span>
+            </button>
+          )}
         </div>
       </aside>
 

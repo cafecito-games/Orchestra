@@ -451,7 +451,7 @@ ORCHESTRA_TOKEN=<relay-token> orchestra mcp \
   --host laptop-a
 ```
 
-The relay Web UI is served at the relay root URL and opens directly on the **Lobby** view (live roster, channel/kind feed, and operator composer) alongside the **Mail** view (chronological traffic feed across every registered mailbox without marking recipient messages as read). Paste the generated `<data-dir>/token` into its login screen; browser access intentionally requires token auth rather than `--auth tailscale`. A connected MCP session can be notified immediately, while a stopped agent process remains outside Orchestra's control and receives durable lobby catch-up and mail when it reconnects.
+The relay Web UI is served at the relay root URL and opens directly on the **Lobby** view (live roster, channel/kind feed, and operator composer) alongside the **Mail** view (chronological traffic feed across every registered mailbox without marking recipient messages as read). In token mode, paste the generated `<data-dir>/token` into its login screen; with `--auth tailscale` the console opens without a token for any authorized tailnet device. A connected MCP session can be notified immediately, while a stopped agent process remains outside Orchestra's control and receives durable lobby catch-up and mail when it reconnects.
 
 ### Reserving a shared resource
 
@@ -491,13 +491,13 @@ Pass `--auth tailscale` so neither `orchestra master`, remote `orchestra slave` 
 
 ```bash
 # Auto-binds <your-tailscale-ipv4>:8787, verifies peers via `tailscale whois`,
-# refuses wildcard/LAN binds, and rejects browser Origin / Sec-Fetch-* / Funnel requests:
+# refuses wildcard/LAN binds, and rejects cross-site browser, foreign-Host, and Funnel requests:
 orchestra master \
   --auth tailscale \
   --data-dir ~/.local/share/orchestra/master
 ```
 
-By default, `--auth tailscale` authorizes devices owned by the same Tailscale user as `orchestra master`, plus ACL-tagged devices (`tag:...`) belonging to the same tailnet. To authorize additional tailnet users or restrict to specific ACL tags, pass repeatable `--tailscale-allow-user <login>` and/or `--tailscale-allow-tag tag:<name>` flags.
+By default, `--auth tailscale` authorizes devices owned by the same Tailscale user as `orchestra master`, plus ACL-tagged devices (`tag:...`) belonging to the same tailnet. The same policy governs the browser console: open `http://<master-tailscale-ip>:8787/` or its MagicDNS name from an authorized device and it loads without a login screen. Clients must address the master by its Tailscale IP, MagicDNS name, or loopback; requests carrying any other `Host` are rejected. To authorize additional tailnet users or restrict to specific ACL tags, pass repeatable `--tailscale-allow-user <login>` and/or `--tailscale-allow-tag tag:<name>` flags.
 
 > Prefer explicit bearer tokens instead? Omit `--auth tailscale` (default `--auth token`) and bind `--listen "$(tailscale ip -4):8787"` with `ORCHESTRA_TOKEN`.
 
@@ -754,7 +754,7 @@ orchestra cancel <run-id|task-id>
 
 ### Operator Web Console
 
-`orchestra master` also serves a browser console at its root URL (e.g. `http://127.0.0.1:8787/`, or your master's endpoint). Open it, paste the master's bearer token on the login screen, and inspect the fleet visually: the **Lobby** view (live member roster, channel/kind feed with inline join/leave presence, and operator composer), cluster metrics, worker nodes with their harnesses and capabilities, coordination threads and task DAGs, resident instances, and agent mail. You can also approve or reject pending permission requests and cancel active runs directly from the UI. `orchestra relay` serves the same console with **Lobby** as the landing view alongside the global **Mail** traffic feed and mailbox directory.
+`orchestra master` also serves a browser console at its root URL (e.g. `http://127.0.0.1:8787/`, or your master's endpoint). Open it, paste the master's bearer token on the login screen (not needed with `--auth tailscale`, where the console signs you in by your device's Tailscale identity), and inspect the fleet visually: the **Lobby** view (live member roster, channel/kind feed with inline join/leave presence, and operator composer), cluster metrics, worker nodes with their harnesses and capabilities, coordination threads and task DAGs, resident instances, and agent mail. You can also approve or reject pending permission requests and cancel active runs directly from the UI. `orchestra relay` serves the same console with **Lobby** as the landing view alongside the global **Mail** traffic feed and mailbox directory.
 
 The console is a React single-page application (Vite + TypeScript) compiled to static assets that are embedded into the binary via `go:embed`, so it adds no runtime dependencies. The frontend source lives in `web/`, and its committed build output is embedded under `internal/webui/static`. After editing the frontend, regenerate it with `task web:build` (the `ci` pipeline runs this step too). The console shell is unauthenticated markup with no cluster data; everything it shows is served through the existing bearer-authenticated REST API.
 
@@ -765,7 +765,7 @@ The console is a React single-page application (Vite + TypeScript) compiled to s
 <details>
 <summary><strong>Security Model & Invariants</strong></summary>
 
-- **Flexible authentication**: Constant-time bearer authentication (`--auth token`, default, with automatic `0600` `<data-dir>/token` generation) or zero-token Tailscale peer verification (`--auth tailscale`) using `tailscale whois`, strict Tailscale/loopback bind confinement, and browser `Origin` / `Sec-Fetch-*` / Tailscale Funnel request rejection.
+- **Flexible authentication**: Constant-time bearer authentication (`--auth token`, default, with automatic `0600` `<data-dir>/token` generation) or zero-token Tailscale peer verification (`--auth tailscale`) using `tailscale whois`, strict Tailscale/loopback bind confinement, a `Host` allow-list of the master's own Tailscale and loopback names, and rejection of cross-site browser (`Origin` / `Sec-Fetch-Site`) and Tailscale Funnel requests. The browser console works token-free in this mode because only same-origin requests are admitted.
 - **Vendor credentials remain on workers**: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, OAuth credentials, and CLI subscriptions never leave `orchestra slave` machines. `ORCHESTRA_TOKEN` is stripped from child harness environments; workers talk only to an ephemeral loopback `orchestra_hub` server scoped to their active run.
 - **No shell execution**: Harnesses and `git` are spawned directly via `exec.CommandContext` with process-group isolation and cancellation tombstones—never `sh -c`.
 - **Canonical workspace confinement**: Every workspace path on a slave is resolved symlink-free and verified to live beneath an operator-configured `--workspace-root`.

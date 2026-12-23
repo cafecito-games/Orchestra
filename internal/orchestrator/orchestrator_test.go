@@ -781,6 +781,34 @@ func TestTailscaleAuthModeHTTPAndWebSocketEnforcement(t *testing.T) {
 		require.Contains(t, browserRecorder.Body.String(), "browser-origin")
 	}
 
+	// The operator console's own same-origin requests are admitted for an authorized peer.
+	consoleRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://main-mac.tail999.ts.net:8787/api/status", nil)
+	consoleRequest.RemoteAddr = "100.88.1.25:51000"
+	consoleRequest.Header.Set("Origin", "http://main-mac.tail999.ts.net:8787")
+	consoleRequest.Header.Set("Sec-Fetch-Site", "same-origin")
+	consoleRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(consoleRecorder, consoleRequest)
+	require.Equal(t, http.StatusOK, consoleRecorder.Code)
+
+	// Same-origin browser requests still go through the peer policy.
+	guestConsoleRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://100.88.1.10:8787/api/status", nil)
+	guestConsoleRequest.RemoteAddr = "100.88.1.40:52000"
+	guestConsoleRequest.Header.Set("Sec-Fetch-Site", "same-origin")
+	guestConsoleRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(guestConsoleRecorder, guestConsoleRequest)
+	require.Equal(t, http.StatusUnauthorized, guestConsoleRecorder.Code)
+
+	// A DNS-rebound page reaches the listener under a foreign Host and is rejected
+	// even though it carries no browser headers.
+	for _, path := range []string{"/api/status", "/mcp", "/control-agent", "/orchestrator-client", "/api/artifacts/missing/content"} {
+		reboundRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://evil.example:8787"+path, nil)
+		reboundRequest.RemoteAddr = "100.88.1.25:51000"
+		reboundRecorder := httptest.NewRecorder()
+		handler.ServeHTTP(reboundRecorder, reboundRequest)
+		require.Equal(t, http.StatusUnauthorized, reboundRecorder.Code, "expected 401 on %s", path)
+		require.Contains(t, reboundRecorder.Body.String(), "evil.example")
+	}
+
 	// Non-Tailscale LAN IP is rejected.
 	lanRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://100.88.1.10:8787/api/status", nil)
 	lanRequest.RemoteAddr = "192.168.1.50:54000"

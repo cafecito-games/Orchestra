@@ -11,9 +11,11 @@ import type { DependencyList } from "react";
 import {
   AuthError,
   fetchThreadRoom,
+  getAuthRejection,
   getToken,
   RequestAbortedError,
   setToken,
+  subscribeAuthRejection,
   subscribeToken,
   waitThreadRoom,
 } from "./api";
@@ -187,6 +189,12 @@ export function useTokenState(): [string, (value: string) => void] {
   const [token, setLocalToken] = useState<string>(() => getToken());
   useEffect(() => subscribeToken(setLocalToken), []);
   return [token, setToken];
+}
+
+export function useAuthRejection(): string {
+  const [rejection, setLocalRejection] = useState<string>(() => getAuthRejection());
+  useEffect(() => subscribeAuthRejection(setLocalRejection), []);
+  return rejection;
 }
 
 export function mergeRoomMessages(

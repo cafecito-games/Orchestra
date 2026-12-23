@@ -63,7 +63,7 @@ func TestVerifiedPrincipalAttributionAndSpoofingRejection(t *testing.T) {
 	service, _ := newTailscalePrincipalTestService(t)
 
 	// Simulate an HTTP request arriving over Tailscale from alice@example.com with spoofed headers.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/threads", bytes.NewBufferString(`{"title":"Attributed thread"}`))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://100.64.0.1:8787/api/threads", bytes.NewBufferString(`{"title":"Attributed thread"}`))
 	req.RemoteAddr = "100.64.0.10:54321"
 	req.Header.Set("X-Orchestra-Principal-Id", "bob@evil.example")
 	req.Header.Set("X-Orchestra-Principal-Kind", "tailscale-user")
@@ -79,7 +79,7 @@ func TestVerifiedPrincipalAttributionAndSpoofingRejection(t *testing.T) {
 
 	// Post a room message as alice@example.com and verify RoomAuthor records verified principal, ignoring spoofed headers.
 	postBody := `{"idempotencyKey":"room-attr-1","kind":"finding","body":"Verified finding"}`
-	postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/threads/"+threadID+"/room/messages", bytes.NewBufferString(postBody))
+	postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://100.64.0.1:8787/api/threads/"+threadID+"/room/messages", bytes.NewBufferString(postBody))
 	postReq.RemoteAddr = "100.64.0.10:54321"
 	postReq.Header.Set("X-Orchestra-Principal-Id", "mallory@evil.example")
 	postRec := httptest.NewRecorder()
@@ -94,7 +94,7 @@ func TestVerifiedPrincipalAttributionAndSpoofingRejection(t *testing.T) {
 
 	// Submit a task via HTTP and verify TaskOrigin carries verified principal.
 	submitBody := `{"idempotencyKey":"task-attr-1","tasks":[{"title":"Check","instructions":"Verify","executionMode":"claimable"}]}`
-	submitReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/threads/"+threadID+"/tasks", bytes.NewBufferString(submitBody))
+	submitReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://100.64.0.1:8787/api/threads/"+threadID+"/tasks", bytes.NewBufferString(submitBody))
 	submitReq.RemoteAddr = "100.64.0.10:54321"
 	submitRec := httptest.NewRecorder()
 	service.Handler().ServeHTTP(submitRec, submitReq)

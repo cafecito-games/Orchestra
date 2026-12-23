@@ -38,6 +38,114 @@ func TestValidateListenAddress(t *testing.T) {
 	require.Error(t, tailscaleauth.ValidateListenAddress("100.100.100.100:8787", nil))
 }
 
+func TestValidateRequestOrigin(t *testing.T) {
+	verifier, err := tailscaleauth.NewVerifier(context.Background(), tailscaleauth.Options{
+		CommandRunner: func(_ context.Context, _ string, arguments ...string) ([]byte, error) {
+			if len(arguments) >= 1 && arguments[0] == "status" {
+				return []byte(`{
+					"BackendState": "Running",
+					"MagicDNSSuffix": "tail999.ts.net",
+					"Self": {
+						"HostName": "Studio-Mac",
+						"DNSName": "studio-mac.tail999.ts.net.",
+						"UserID": 42,
+						"TailscaleIPs": ["100.88.1.10", "fd7a:115c:a1e0::10"]
+					},
+					"User": {"42": {"ID": 42, "LoginName": "christian@example.com"}}
+				}`), nil
+			}
+			return nil, errors.New("unexpected command")
+		},
+	})
+	require.NoError(t, err)
+
+	testCases := []struct {
+		name          string
+		url           string
+		headers       map[string]string
+		errorContains string
+	}{
+		{name: "tailscale IPv4 without browser headers", url: "http://100.88.1.10:8787/api/status"},
+		{name: "tailscale IPv6", url: "http://[fd7a:115c:a1e0::10]:8787/api/status"},
+		{name: "loopback IPv4", url: "http://127.0.0.1:8787/api/status"},
+		{name: "loopback IPv6", url: "http://[::1]:8787/api/status"},
+		{name: "localhost", url: "http://localhost:8787/api/status"},
+		{name: "MagicDNS name", url: "http://studio-mac.tail999.ts.net:8787/api/status"},
+		{name: "MagicDNS name with different case and root dot", url: "http://Studio-Mac.Tail999.ts.net.:8787/api/status"},
+		{name: "short MagicDNS name", url: "http://studio-mac:8787/api/status"},
+		{name: "MagicDNS name on default port", url: "https://studio-mac.tail999.ts.net/api/status"},
+		{
+			name:    "same-origin browser fetch",
+			url:     "http://100.88.1.10:8787/api/status",
+			headers: map[string]string{"Origin": "http://100.88.1.10:8787", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "cors"},
+		},
+		{
+			name:    "same-origin browser fetch over TLS",
+			url:     "https://studio-mac.tail999.ts.net:8787/api/status",
+			headers: map[string]string{"Origin": "https://studio-mac.tail999.ts.net:8787", "Sec-Fetch-Site": "same-origin"},
+		},
+		{
+			name:    "user-initiated navigation",
+			url:     "https://studio-mac.tail999.ts.net:8787/api/status",
+			headers: map[string]string{"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
+		},
+		{name: "rebound foreign host", url: "http://evil.example:8787/api/status", errorContains: "evil.example"},
+		{name: "another tailnet node's address", url: "http://100.88.1.25:8787/api/status", errorContains: "100.88.1.25"},
+		{name: "another node on the tailnet by name", url: "http://other.tail999.ts.net:8787/api/status", errorContains: "other.tail999.ts.net"},
+		{name: "own name as a foreign subdomain", url: "http://studio-mac.evil.example:8787/api/status", errorContains: "studio-mac.evil.example"},
+		{
+			name:          "cross-site origin",
+			url:           "http://100.88.1.10:8787/api/status",
+			headers:       map[string]string{"Origin": "https://evil.example"},
+			errorContains: "browser-origin",
+		},
+		{
+			name:          "same host on a different port",
+			url:           "http://100.88.1.10:8787/api/status",
+			headers:       map[string]string{"Origin": "http://100.88.1.10:9000"},
+			errorContains: "browser-origin",
+		},
+		{
+			name:          "scheme mismatch",
+			url:           "http://100.88.1.10:8787/api/status",
+			headers:       map[string]string{"Origin": "https://100.88.1.10:8787"},
+			errorContains: "browser-origin",
+		},
+		{
+			name:          "opaque origin",
+			url:           "http://100.88.1.10:8787/api/status",
+			headers:       map[string]string{"Origin": "null"},
+			errorContains: "browser-origin",
+		},
+		{
+			name:          "cross-site fetch metadata",
+			url:           "http://100.88.1.10:8787/api/status",
+			headers:       map[string]string{"Sec-Fetch-Site": "cross-site"},
+			errorContains: "browser-origin",
+		},
+		{
+			name:          "same-site fetch metadata",
+			url:           "https://studio-mac.tail999.ts.net:8787/api/status",
+			headers:       map[string]string{"Sec-Fetch-Site": "same-site"},
+			errorContains: "browser-origin",
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, testCase.url, nil)
+			for name, value := range testCase.headers {
+				request.Header.Set(name, value)
+			}
+			validationErr := verifier.ValidateRequestOrigin(request)
+			if testCase.errorContains == "" {
+				require.NoError(t, validationErr)
+				return
+			}
+			require.ErrorContains(t, validationErr, testCase.errorContains)
+		})
+	}
+}
+
 func TestVerifierDefaultSameOwnerAndTaggedDevicesPolicy(t *testing.T) {
 	const statusJSON = `{
 		"BackendState": "Running",
