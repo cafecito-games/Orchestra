@@ -247,6 +247,7 @@ type Bridge struct {
 	codexConnectDelay time.Duration
 
 	inboxCheckpointTimeout time.Duration
+	beforeCommitCheckpoint func()
 
 	requestSequence atomic.Int64
 	pendingMutex    sync.Mutex
@@ -500,6 +501,7 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 		Meta         map[string]json.RawMessage `json:"_meta"`
 	}
 	if json.Unmarshal(rawParameters, &payload) != nil {
+		bridge.releaseHubConnectGate()
 		return
 	}
 	name := strings.TrimSpace(payload.ClientInfo.Name)
@@ -525,12 +527,10 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 	effectiveHarness := bridge.mailRegistration.Harness
 	bridge.mailMutex.Unlock()
 
-	if method == "initialize" {
-		if effectiveHarness == codexClientName {
-			bridge.scheduleCodexDelayedConnect()
-		} else {
-			bridge.releaseHubConnectGate()
-		}
+	if effectiveHarness == codexClientName {
+		bridge.scheduleCodexDelayedConnect()
+	} else {
+		bridge.releaseHubConnectGate()
 	}
 	if changed && bridge.isConnected() {
 		bridge.identifyMailbox(operationContext)
@@ -713,9 +713,8 @@ func (bridge *Bridge) invokeTool(
 			if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.Handle != "" {
 				bridge.mailMutex.Lock()
 				bridge.mailRegistration.RequestedName = updated.Mailbox.Handle
-				mailboxCopy := cloneAgentMailbox(updated.Mailbox)
-				bridge.mailbox = &mailboxCopy
 				bridge.mailMutex.Unlock()
+				bridge.storeMailbox(updated.Mailbox)
 			}
 		}
 	case "set_status":
@@ -1202,15 +1201,25 @@ func (bridge *Bridge) snapshotMailRegistration() (protocol.ClientMailRegistratio
 	return bridge.mailRegistration, bridge.mailIdentified
 }
 
-func (bridge *Bridge) identifyMailbox(operationContext context.Context) {
+func (bridge *Bridge) identifyMailbox(operationContext context.Context) bool {
+	registration, _ := bridge.snapshotMailRegistration()
+	return bridge.identifyMailboxWithRegistration(operationContext, registration)
+}
+
+func (bridge *Bridge) identifyMailboxWithRegistration(
+	operationContext context.Context,
+	registration protocol.ClientMailRegistration,
+) bool {
+	if operationContext.Err() != nil {
+		return false
+	}
 	waitContext, cancelWait := context.WithTimeout(operationContext, 2*time.Second)
 	connection, err := bridge.awaitConnection(waitContext)
 	cancelWait()
-	if err != nil {
-		return
+	if err != nil || operationContext.Err() != nil {
+		return false
 	}
 
-	registration, _ := bridge.snapshotMailRegistration()
 	requestID := fmt.Sprintf("identify-%d", bridge.requestSequence.Add(1))
 	responseChannel := make(chan protocol.OrchestratorServerMessage, 1)
 
@@ -1233,21 +1242,25 @@ func (bridge *Bridge) identifyMailbox(operationContext context.Context) {
 		At:        time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
-		return
+		return false
 	}
 
-	writeContext, cancelWrite := context.WithTimeout(operationContext, 2*time.Second)
+	// Decouple WebSocket write context from caller deadlines so an expired
+	// hook timeout cannot tear down the shared session WebSocket.
+	writeContext, cancelWrite := context.WithTimeout(context.Background(), 2*time.Second)
 	writeErr := connection.Write(writeContext, websocket.MessageText, payloadBytes)
 	cancelWrite()
 	if writeErr != nil {
-		return
+		return false
 	}
 
 	awaitContext, cancelAwait := context.WithTimeout(operationContext, 2*time.Second)
 	defer cancelAwait()
 	select {
-	case <-responseChannel:
+	case response := <-responseChannel:
+		return response.Error == nil && response.Mailbox != nil
 	case <-awaitContext.Done():
+		return false
 	}
 }
 

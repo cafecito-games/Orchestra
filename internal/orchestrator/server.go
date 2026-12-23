@@ -847,13 +847,17 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		case "inbox.checkpoint":
 			requestID := message.RequestID
 			go func() {
-				checkpoint := service.inboxCheckpoint(session)
-				_ = session.send(sessionContext, protocol.OrchestratorServerMessage{
+				checkpoint, checkpointErr := service.inboxCheckpointWithError(session)
+				response := protocol.OrchestratorServerMessage{
 					Type:       "inbox.checkpoint",
 					RequestID:  requestID,
 					Checkpoint: checkpoint,
 					At:         service.nowUTC(),
-				})
+				}
+				if checkpointErr != nil {
+					response.Error = toHubRPCError(checkpointErr)
+				}
+				_ = session.send(sessionContext, response)
 			}()
 		case "inbox.hinted":
 			hintErr := service.recordInboxHint(session, message.Hint)

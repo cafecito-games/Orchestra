@@ -18,7 +18,7 @@ const (
 	checkpointClientClaude      = "claude"
 	checkpointEventPostToolUse  = "PostToolUse"
 	checkpointEventPostToolFail = "PostToolUseFailure"
-	hintReportWriteTimeout      = 250 * time.Millisecond
+	checkpointWriteTimeout      = 2 * time.Second
 )
 
 type inboxCheckpointInput struct {
@@ -38,10 +38,14 @@ type checkpointHookSpecificOutput struct {
 }
 
 type renderedCheckpointHint struct {
-	text          string
-	mailboxID     string
-	mailSequence  int64
-	lobbySequence int64
+	text               string
+	mailboxID          string
+	mailSequence       int64
+	lobbySequence      int64
+	nextMailCursor     int64
+	nextLobbyCursor    int64
+	advanceMailCursor  bool
+	advanceLobbyCursor bool
 }
 
 func emptyCheckpointToolResult() *mcp.CallToolResult {
@@ -137,7 +141,7 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	defer cancelCheckpoint()
 
 	connection, connectErr := bridge.awaitConnection(checkpointContext)
-	if connectErr != nil {
+	if connectErr != nil || checkpointContext.Err() != nil {
 		return emptyCheckpointToolResult(), nil
 	}
 
@@ -146,16 +150,18 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		bridge.mailMutex.Unlock()
 		return emptyCheckpointToolResult(), nil
 	}
-	needIdentify := false
-	if !bridge.mailRegistration.CheckpointHook && operationContext.Err() == nil {
-		bridge.mailRegistration.CheckpointHook = true
-		needIdentify = true
-	}
+	needIdentify := bridge.mailbox == nil || !bridge.mailbox.CheckpointHook || !bridge.mailRegistration.CheckpointHook
+	registrationWithHook := bridge.mailRegistration
+	registrationWithHook.CheckpointHook = true
 	bridge.mailMutex.Unlock()
 
 	if needIdentify {
-		bridge.identifyMailbox(checkpointContext)
-		if operationContext.Err() != nil {
+		if bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook) {
+			bridge.mailMutex.Lock()
+			bridge.mailRegistration.CheckpointHook = true
+			bridge.mailMutex.Unlock()
+		}
+		if checkpointContext.Err() != nil || operationContext.Err() != nil {
 			return emptyCheckpointToolResult(), nil
 		}
 	}
@@ -178,8 +184,48 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 
 	checkpoint, ok := bridge.fetchInboxCheckpoint(checkpointContext, connection)
-	if !ok || operationContext.Err() != nil {
+	if !ok || checkpointContext.Err() != nil || operationContext.Err() != nil {
 		return emptyCheckpointToolResult(), nil
+	}
+
+	// Preview and marshal before committing cursor or pending generation so a
+	// cancellation or marshal failure cannot permanently drop a hint.
+	bridge.mailMutex.Lock()
+	currentMailboxID := ""
+	if bridge.mailbox != nil {
+		currentMailboxID = bridge.mailbox.ID
+	}
+	if currentMailboxID == "" || currentMailboxID != expectedMailboxID {
+		bridge.mailMutex.Unlock()
+		return emptyCheckpointToolResult(), nil
+	}
+	if checkpoint != nil && checkpoint.MailboxID != "" && checkpoint.MailboxID != currentMailboxID {
+		bridge.mailMutex.Unlock()
+		return emptyCheckpointToolResult(), nil
+	}
+	var preview renderedCheckpointHint
+	hasPreview := false
+	if checkpoint != nil {
+		preview, hasPreview = bridge.previewCheckpointHintLocked(*checkpoint, true)
+	}
+	bridge.mailMutex.Unlock()
+
+	var encoded []byte
+	if hasPreview {
+		var marshalErr error
+		encoded, marshalErr = json.Marshal(checkpointHookResponse{
+			HookSpecificOutput: checkpointHookSpecificOutput{
+				HookEventName:     event,
+				AdditionalContext: preview.text,
+			},
+		})
+		if marshalErr != nil {
+			return emptyCheckpointToolResult(), nil
+		}
+	}
+
+	if bridge.beforeCommitCheckpoint != nil {
+		bridge.beforeCommitCheckpoint()
 	}
 
 	bridge.mailMutex.Lock()
@@ -187,7 +233,7 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		bridge.mailMutex.Unlock()
 		return emptyCheckpointToolResult(), nil
 	}
-	currentMailboxID := ""
+	currentMailboxID = ""
 	if bridge.mailbox != nil {
 		currentMailboxID = bridge.mailbox.ID
 	}
@@ -202,39 +248,45 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	if bridge.checkpointPendingGeneration == pendingGeneration {
 		bridge.checkpointClearedGeneration = pendingGeneration
 	}
-	var hint renderedCheckpointHint
-	hasHint := false
+	var committed renderedCheckpointHint
+	hasCommitted := false
 	if checkpoint != nil {
-		hint, hasHint = bridge.renderCheckpointHintLocked(operationContext, *checkpoint, true)
+		committed, hasCommitted = bridge.renderCheckpointHintLocked(operationContext, *checkpoint, true)
 	}
 	bridge.mailMutex.Unlock()
 
-	if !hasHint || operationContext.Err() != nil {
+	if !hasCommitted {
 		return emptyCheckpointToolResult(), nil
 	}
+	if committed.text != preview.text || len(encoded) == 0 {
+		var marshalErr error
+		encoded, marshalErr = json.Marshal(checkpointHookResponse{
+			HookSpecificOutput: checkpointHookSpecificOutput{
+				HookEventName:     event,
+				AdditionalContext: committed.text,
+			},
+		})
+		if marshalErr != nil {
+			return emptyCheckpointToolResult(), nil
+		}
+	}
 
-	bridge.reportInboxHint(operationContext, protocol.InboxHintReport{
-		MailboxID:     hint.mailboxID,
-		MailSequence:  hint.mailSequence,
-		LobbySequence: hint.lobbySequence,
+	go bridge.reportInboxHint(protocol.InboxHintReport{
+		MailboxID:     committed.mailboxID,
+		MailSequence:  committed.mailSequence,
+		LobbySequence: committed.lobbySequence,
 		Via:           protocol.HintViaToolHook,
 	})
 
-	encoded, marshalErr := json.Marshal(checkpointHookResponse{
-		HookSpecificOutput: checkpointHookSpecificOutput{
-			HookEventName:     event,
-			AdditionalContext: hint.text,
-		},
-	})
-	if marshalErr != nil {
-		return emptyCheckpointToolResult(), nil
-	}
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
 	}, nil
 }
 
 func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, connection *websocket.Conn) (*protocol.InboxCheckpoint, bool) {
+	if operationContext.Err() != nil {
+		return nil, false
+	}
 	requestID := fmt.Sprintf("checkpoint-%d", bridge.requestSequence.Add(1))
 	responseChannel := make(chan protocol.OrchestratorServerMessage, 1)
 
@@ -257,7 +309,12 @@ func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, con
 		return nil, false
 	}
 
-	if writeErr := connection.Write(operationContext, websocket.MessageText, encoded); writeErr != nil {
+	// Decouple WebSocket write context from hook deadline so a short timeout
+	// cannot cause coder/websocket to close the shared connection.
+	writeContext, cancelWrite := context.WithTimeout(context.Background(), checkpointWriteTimeout)
+	writeErr := connection.Write(writeContext, websocket.MessageText, encoded)
+	cancelWrite()
+	if writeErr != nil {
 		return nil, false
 	}
 
@@ -272,11 +329,14 @@ func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, con
 	}
 }
 
-func (bridge *Bridge) reportInboxHint(operationContext context.Context, report protocol.InboxHintReport) {
-	if operationContext != nil && operationContext.Err() != nil {
+func (bridge *Bridge) reportInboxHint(report protocol.InboxHintReport) {
+	if report.MailboxID == "" || (report.MailSequence <= 0 && report.LobbySequence <= 0) {
 		return
 	}
-	if report.MailboxID == "" || (report.MailSequence <= 0 && report.LobbySequence <= 0) {
+	bridge.mailMutex.RLock()
+	supported := bridge.hubSupportsCheckpoint
+	bridge.mailMutex.RUnlock()
+	if !supported {
 		return
 	}
 	bridge.connectionMutex.Lock()
@@ -293,11 +353,7 @@ func (bridge *Bridge) reportInboxHint(operationContext context.Context, report p
 	if err != nil {
 		return
 	}
-	baseContext := operationContext
-	if baseContext == nil {
-		baseContext = context.Background()
-	}
-	writeContext, cancelWrite := context.WithTimeout(baseContext, hintReportWriteTimeout)
+	writeContext, cancelWrite := context.WithTimeout(context.Background(), checkpointWriteTimeout)
 	defer cancelWrite()
 	_ = connection.Write(writeContext, websocket.MessageText, encoded)
 }
@@ -319,7 +375,7 @@ func (bridge *Bridge) appendCheckpointHintWithContext(operationContext context.C
 	if !ok {
 		return content
 	}
-	bridge.reportInboxHint(operationContext, protocol.InboxHintReport{
+	go bridge.reportInboxHint(protocol.InboxHintReport{
 		MailboxID:     hint.mailboxID,
 		MailSequence:  hint.mailSequence,
 		LobbySequence: hint.lobbySequence,
@@ -328,21 +384,18 @@ func (bridge *Bridge) appendCheckpointHintWithContext(operationContext context.C
 	return append(content, &mcp.TextContent{Text: hint.text})
 }
 
-// renderCheckpointHintLocked renders the shared unread hint text and advances
-// bridge.lastHint. Callers must hold bridge.mailMutex.
-func (bridge *Bridge) renderCheckpointHintLocked(
-	operationContext context.Context,
+// previewCheckpointHintLocked computes the hint text and cursor updates without
+// mutating bridge.lastHint. Callers must hold bridge.mailMutex.
+func (bridge *Bridge) previewCheckpointHintLocked(
 	checkpoint protocol.InboxCheckpoint,
 	requireWake bool,
 ) (renderedCheckpointHint, bool) {
-	if operationContext != nil && operationContext.Err() != nil {
-		return renderedCheckpointHint{}, false
-	}
 	if checkpoint.MailboxID == "" || bridge.mailbox == nil || bridge.mailbox.ID != checkpoint.MailboxID {
 		return renderedCheckpointHint{}, false
 	}
-	if bridge.lastHint.MailboxID != checkpoint.MailboxID {
-		bridge.lastHint = protocol.InboxCheckpoint{MailboxID: checkpoint.MailboxID}
+	lastHint := bridge.lastHint
+	if lastHint.MailboxID != checkpoint.MailboxID {
+		lastHint = protocol.InboxCheckpoint{MailboxID: checkpoint.MailboxID}
 	}
 
 	mailTriggerSequence := checkpoint.MailSequence
@@ -355,30 +408,55 @@ func (bridge *Bridge) renderCheckpointHintLocked(
 	}
 
 	var hints []string
-	var hintedMailSequence int64
-	var hintedLobbySequence int64
-	if mailTriggerSequence > bridge.lastHint.MailSequence {
+	rendered := renderedCheckpointHint{
+		mailboxID: checkpoint.MailboxID,
+	}
+	if mailTriggerSequence > lastHint.MailSequence {
 		hint := fmt.Sprintf(`Unread mail: %d. Use read_mail({"unreadOnly":true}).`, checkpoint.MailCount)
 		if checkpoint.MailCount > 1 {
 			hint += fmt.Sprintf(` Repeat while hasMore. To jump to the latest, include "afterSequence":%d.`, checkpoint.MailSequence-1)
 		}
 		hints = append(hints, hint)
-		bridge.lastHint.MailSequence = checkpoint.MailSequence
-		hintedMailSequence = checkpoint.MailSequence
+		rendered.mailSequence = checkpoint.MailSequence
+		rendered.nextMailCursor = checkpoint.MailSequence
+		rendered.advanceMailCursor = true
 	}
-	if lobbyTriggerSequence > bridge.lastHint.LobbySequence {
+	if lobbyTriggerSequence > lastHint.LobbySequence {
 		hints = append(hints, fmt.Sprintf(`Lobby mentions/questions: %d. Use read_room({"threadId":"lobby","channel":"*","afterSequence":%d,"limit":%d}) through #%d.`,
 			checkpoint.LobbyCount, checkpoint.FirstLobbySequence-1, min(10, checkpoint.LobbyCount), checkpoint.LobbySequence))
-		bridge.lastHint.LobbySequence = checkpoint.LobbySequence
-		hintedLobbySequence = checkpoint.LobbySequence
+		rendered.lobbySequence = checkpoint.LobbySequence
+		rendered.nextLobbyCursor = checkpoint.LobbySequence
+		rendered.advanceLobbyCursor = true
 	}
 	if len(hints) == 0 {
 		return renderedCheckpointHint{}, false
 	}
-	return renderedCheckpointHint{
-		text:          "[Orchestra] " + strings.Join(hints, " "),
-		mailboxID:     checkpoint.MailboxID,
-		mailSequence:  hintedMailSequence,
-		lobbySequence: hintedLobbySequence,
-	}, true
+	rendered.text = "[Orchestra] " + strings.Join(hints, " ")
+	return rendered, true
+}
+
+// renderCheckpointHintLocked renders the shared unread hint text and atomically
+// advances bridge.lastHint. Callers must hold bridge.mailMutex.
+func (bridge *Bridge) renderCheckpointHintLocked(
+	operationContext context.Context,
+	checkpoint protocol.InboxCheckpoint,
+	requireWake bool,
+) (renderedCheckpointHint, bool) {
+	if operationContext != nil && operationContext.Err() != nil {
+		return renderedCheckpointHint{}, false
+	}
+	rendered, ok := bridge.previewCheckpointHintLocked(checkpoint, requireWake)
+	if !ok {
+		return renderedCheckpointHint{}, false
+	}
+	if bridge.lastHint.MailboxID != checkpoint.MailboxID {
+		bridge.lastHint = protocol.InboxCheckpoint{MailboxID: checkpoint.MailboxID}
+	}
+	if rendered.advanceMailCursor {
+		bridge.lastHint.MailSequence = rendered.nextMailCursor
+	}
+	if rendered.advanceLobbyCursor {
+		bridge.lastHint.LobbySequence = rendered.nextLobbyCursor
+	}
+	return rendered, true
 }

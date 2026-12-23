@@ -517,6 +517,7 @@ func TestInboxCheckpoint_ZeroHubTrafficOldHubPendingRaceAndReconnect(t *testing.
 	// 5. Reconnect marks inbox pending so dropped notification surfaces once.
 	var checkpointRequests atomic.Int32
 	var identifyWithHook atomic.Int32
+	var hintedMessages atomic.Int32
 	var advertiseCapability atomic.Bool
 	var stallNextCheckpoint atomic.Bool
 	var stallStarted chan struct{}
@@ -577,6 +578,7 @@ func TestInboxCheckpoint_ZeroHubTrafficOldHubPendingRaceAndReconnect(t *testing.
 			case "mail.identify":
 				if msg.Mail != nil && msg.Mail.CheckpointHook {
 					identifyWithHook.Add(1)
+					mailbox.CheckpointHook = true
 				}
 				respBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
 					Type:      "mail.identified",
@@ -584,6 +586,8 @@ func TestInboxCheckpoint_ZeroHubTrafficOldHubPendingRaceAndReconnect(t *testing.
 					Mailbox:   mailbox,
 				})
 				_ = conn.Write(request.Context(), websocket.MessageText, respBytes)
+			case "inbox.hinted":
+				hintedMessages.Add(1)
 			case "inbox.checkpoint":
 				checkpointRequests.Add(1)
 				if stallNextCheckpoint.CompareAndSwap(true, false) {
@@ -591,11 +595,10 @@ func TestInboxCheckpoint_ZeroHubTrafficOldHubPendingRaceAndReconnect(t *testing.
 					<-releaseStall
 				}
 				if switchMailboxOnCheckpoint.CompareAndSwap(true, false) {
-					switched := *mailbox
-					switched.ID = "mbox-switched"
+					mailbox.ID = "mbox-switched"
 					idBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
 						Type:    "mail.identified",
-						Mailbox: &switched,
+						Mailbox: mailbox,
 					})
 					_ = conn.Write(request.Context(), websocket.MessageText, idBytes)
 				}
@@ -610,14 +613,17 @@ func TestInboxCheckpoint_ZeroHubTrafficOldHubPendingRaceAndReconnect(t *testing.
 	}))
 	defer wsServer.Close()
 
-	// 1. Old hub (no inbox.checkpoint capability): returns empty text, sends 0 requests, never sets checkpointHook.
+	// 1. Old hub (no inbox.checkpoint capability): returns empty text, sends 0 requests, never sets checkpointHook, never sends inbox.hinted.
 	advertiseCapability.Store(false)
 	oldHubClient := startBridgeHarness(t, Configuration{Endpoint: wsServer.URL, ClientID: "old-hub-client"}, nil)
 	oldHubClient.initialize(t, "claude-code")
 	require.Eventually(t, func() bool { return oldHubClient.bridge.Mailbox() != nil }, 2*time.Second, 10*time.Millisecond)
 	assert.Empty(t, oldHubClient.callCheckpoint(t, map[string]any{"client": "claude", "event": "PostToolUse", "agentId": ""}, nil))
+	oldHubClient.bridge.appendCheckpointHint(nil, protocol.InboxCheckpoint{MailboxID: "mbox-main", MailCount: 1, MailSequence: 1})
+	time.Sleep(30 * time.Millisecond)
 	assert.Equal(t, int32(0), checkpointRequests.Load())
 	assert.Equal(t, int32(0), identifyWithHook.Load())
+	assert.Equal(t, int32(0), hintedMessages.Load())
 
 	// 2. Upgraded hub: first checkpoint clears welcome pending, next 100 checkpoints send ZERO hub requests.
 	advertiseCapability.Store(true)
@@ -731,4 +737,192 @@ func TestInboxCheckpoint_ZeroHubTrafficOldHubPendingRaceAndReconnect(t *testing.
 	})
 	switchedHook := client.callCheckpoint(t, map[string]any{"client": "claude", "event": "PostToolUse", "agentId": ""}, nil)
 	assert.Contains(t, switchedHook, "Unread mail: 1.")
+}
+
+func TestInboxCheckpoint_DiscoverOnlyClients(t *testing.T) {
+	openedStore, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer openedStore.Close()
+
+	service, err := orchestrator.NewService(orchestrator.ServiceOptions{Store: openedStore, Token: "tok"})
+	require.NoError(t, err)
+	defer service.Close()
+
+	server := httptest.NewServer(service.Handler())
+	defer server.Close()
+
+	// Non-Codex client sending only server/discover connects immediately without initialize.
+	claudeDiscover := startBridgeHarness(t, Configuration{
+		Endpoint: server.URL,
+		Token:    "tok",
+		ClientID: "discover-claude",
+		MailName: "discover-claude",
+		MailHost: "work",
+	}, nil)
+	encodedDiscover, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "discover-1",
+		"method":  "server/discover",
+		"params": map[string]any{
+			"_meta": map[string]any{
+				"io.modelcontextprotocol/clientInfo": map[string]string{"name": "claude-code", "version": "2.1.357"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	_, err = claudeDiscover.stdinWriter.Write(append(encodedDiscover, '\n'))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return claudeDiscover.bridge.Mailbox() != nil }, 2*time.Second, 20*time.Millisecond)
+
+	// Codex client sending only server/discover holds connection until codexConnectDelay.
+	codexDiscover := startBridgeHarness(t, Configuration{
+		Endpoint: server.URL,
+		Token:    "tok",
+		ClientID: "discover-codex",
+		MailName: "discover-codex",
+		MailHost: "work",
+	}, func(bridge *Bridge) {
+		bridge.codexConnectDelay = 150 * time.Millisecond
+	})
+	encodedCodexDiscover, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      "discover-2",
+		"method":  "server/discover",
+		"params": map[string]any{
+			"_meta": map[string]any{
+				"io.modelcontextprotocol/clientInfo": map[string]string{"name": "codex-mcp-client", "version": "0.179.0"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	_, err = codexDiscover.stdinWriter.Write(append(encodedCodexDiscover, '\n'))
+	require.NoError(t, err)
+	assert.Nil(t, codexDiscover.bridge.Mailbox(), "Codex discover-only must hold connection during delay")
+	require.Eventually(t, func() bool { return codexDiscover.bridge.Mailbox() != nil }, 2*time.Second, 20*time.Millisecond)
+}
+
+func TestInboxCheckpoint_StalledIdentifySurvivesSharedWSAndRetriesAndLateCancel(t *testing.T) {
+	var wsAcceptCount atomic.Int32
+	var identifyCalls atomic.Int32
+	var stallFirstIdentify atomic.Bool
+	stallFirstIdentify.Store(true)
+	var hintedCount atomic.Int32
+
+	wsServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "done")
+		wsAcceptCount.Add(1)
+
+		_, rawReg, err := conn.Read(request.Context())
+		if err != nil {
+			return
+		}
+		var reg protocol.OrchestratorClientMessage
+		_ = json.Unmarshal(rawReg, &reg)
+
+		mailbox := protocol.AgentMailbox{
+			ID:      "mbox-shared",
+			Address: "shared@work",
+			Handle:  "shared",
+			Host:    "work",
+			Kind:    "mcp-session",
+			Status:  "online",
+		}
+		welcomeBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+			Type:            "welcome",
+			ProtocolVersion: protocol.ProtocolVersion,
+			ClientID:        reg.ClientID,
+			SessionID:       "sess-shared",
+			Mailbox:         &mailbox,
+			Capabilities:    []string{protocol.ServerCapabilityInboxCheckpoint},
+		})
+		_ = conn.Write(request.Context(), websocket.MessageText, welcomeBytes)
+
+		for {
+			_, payload, readErr := conn.Read(request.Context())
+			if readErr != nil {
+				return
+			}
+			var msg protocol.OrchestratorClientMessage
+			if json.Unmarshal(payload, &msg) != nil {
+				continue
+			}
+			switch msg.Type {
+			case "mail.identify":
+				if msg.Mail != nil && msg.Mail.CheckpointHook {
+					identifyCalls.Add(1)
+					if stallFirstIdentify.CompareAndSwap(true, false) {
+						// Drop/ignore the first checkpointHook mail.identify so it stalls past
+						// the 120ms checkpoint timeout without blocking subsequent WS reads.
+						continue
+					}
+					mailbox.CheckpointHook = true
+				}
+				respBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+					Type:      "mail.identified",
+					RequestID: msg.RequestID,
+					Mailbox:   &mailbox,
+				})
+				_ = conn.Write(request.Context(), websocket.MessageText, respBytes)
+			case "inbox.checkpoint":
+				respBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+					Type:      "inbox.checkpoint",
+					RequestID: msg.RequestID,
+					Checkpoint: &protocol.InboxCheckpoint{
+						MailboxID:        "mbox-shared",
+						MailCount:        1,
+						MailSequence:     1,
+						WakeMailSequence: 1,
+					},
+				})
+				_ = conn.Write(request.Context(), websocket.MessageText, respBytes)
+			case "inbox.hinted":
+				hintedCount.Add(1)
+			}
+		}
+	}))
+	defer wsServer.Close()
+
+	client := startBridgeHarness(t, Configuration{
+		Endpoint: wsServer.URL,
+		ClientID: "shared-ws-client",
+	}, func(bridge *Bridge) {
+		bridge.inboxCheckpointTimeout = 120 * time.Millisecond
+	})
+	client.initialize(t, "claude-code")
+	require.Eventually(t, func() bool { return client.bridge.Mailbox() != nil }, 2*time.Second, 10*time.Millisecond)
+
+	// 1. First checkpoint hits stalled mail.identify -> returns empty text, shared WS stays open!
+	assert.Empty(t, client.callCheckpoint(t, map[string]any{"client": "claude", "event": "PostToolUse", "agentId": ""}, nil))
+	assert.Equal(t, int32(1), wsAcceptCount.Load(), "expired checkpoint timeout must not tear down shared WebSocket")
+	assert.Equal(t, int32(1), identifyCalls.Load())
+	assert.True(t, client.bridge.isConnected())
+
+	// 2. Late cancellation between preview/marshal and commit must not advance cursor or send inbox.hinted.
+	callCtx, cancelCall := context.WithCancel(t.Context())
+	client.bridge.beforeCommitCheckpoint = func() {
+		cancelCall()
+	}
+	cancelledResult, err := client.bridge.handleInboxCheckpoint(callCtx, &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{
+			Name:      "inbox_checkpoint",
+			Arguments: json.RawMessage(`{"client":"claude","event":"PostToolUse","agentId":""}`),
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, cancelledResult.Content, 1)
+	assert.Empty(t, cancelledResult.Content[0].(*mcp.TextContent).Text)
+	assert.Equal(t, int32(2), identifyCalls.Load(), "second checkpoint must retry mail.identify after first timed out")
+	assert.Equal(t, int32(0), hintedCount.Load(), "cancelled checkpoint must not emit inbox.hinted")
+	assert.Equal(t, int32(1), wsAcceptCount.Load(), "shared WebSocket must remain open across cancellation")
+
+	// 3. Subsequent live checkpoint still surfaces the un-dropped hint and emits inbox.hinted once.
+	client.bridge.beforeCommitCheckpoint = nil
+	liveText := client.callCheckpoint(t, map[string]any{"client": "claude", "event": "PostToolUse", "agentId": ""}, nil)
+	assert.Contains(t, liveText, "Unread mail: 1.")
+	require.Eventually(t, func() bool { return hintedCount.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), wsAcceptCount.Load())
 }

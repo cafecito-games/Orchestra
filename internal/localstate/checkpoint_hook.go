@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -146,6 +147,16 @@ func jsonNumberToInt(raw any) (int, bool) {
 		return value, true
 	case int64:
 		return int(value), true
+	case json.Number:
+		parsed, err := value.Int64()
+		if err == nil {
+			return int(parsed), true
+		}
+		floatVal, floatErr := value.Float64()
+		if floatErr == nil && floatVal == float64(int(floatVal)) {
+			return int(floatVal), true
+		}
+		return 0, false
 	case float64:
 		if value == float64(int(value)) {
 			return int(value), true
@@ -201,7 +212,7 @@ func defaultClientVersionProbe(lookPath func(string) (string, error)) func(targe
 		}
 		probeContext, cancel := context.WithTimeout(context.Background(), clientVersionProbeTimeout)
 		defer cancel()
-		output, runErr := exec.CommandContext(probeContext, binaryPath, "--version").CombinedOutput()
+		output, runErr := exec.CommandContext(probeContext, binaryPath, "--version").Output()
 		if runErr != nil {
 			return "", runErr
 		}
@@ -218,15 +229,26 @@ func readStrictJSONObjectFile(filePath string) (map[string]any, bool, []byte, er
 		return nil, false, nil, err
 	}
 	trimmed := bytes.TrimSpace(rawBytes)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 {
+		return map[string]any{}, true, rawBytes, nil
+	}
+	if trimmed[0] != '{' {
 		return nil, true, rawBytes, errors.New("invalid JSON: expected top-level JSON object")
 	}
+	decoder := json.NewDecoder(bytes.NewReader(rawBytes))
+	decoder.UseNumber()
 	var document map[string]any
-	if unmarshalErr := json.Unmarshal(rawBytes, &document); unmarshalErr != nil {
+	if unmarshalErr := decoder.Decode(&document); unmarshalErr != nil {
 		return nil, true, rawBytes, fmt.Errorf("invalid JSON: %w", unmarshalErr)
 	}
 	if document == nil {
 		return nil, true, rawBytes, errors.New("invalid JSON: expected top-level JSON object")
+	}
+	var trailing any
+	if trailingErr := decoder.Decode(&trailing); trailingErr == nil {
+		return nil, true, rawBytes, errors.New("invalid JSON: unexpected trailing data")
+	} else if !errors.Is(trailingErr, io.EOF) {
+		return nil, true, rawBytes, fmt.Errorf("invalid JSON: %w", trailingErr)
 	}
 	return document, true, rawBytes, nil
 }
@@ -292,6 +314,10 @@ func inspectCheckpointHook(spec checkpointHookSpec) (*CheckpointHookStatus, erro
 		foundEventHandler := false
 		for _, rawGroup := range groups {
 			group, _ := rawGroup.(map[string]any)
+			matcher, _ := group["matcher"].(string)
+			if matcher != "*" {
+				continue
+			}
 			handlers, _ := group["hooks"].([]any)
 			if slices.ContainsFunc(handlers, isOrchestraCheckpointHandler) {
 				foundEventHandler = true
@@ -305,6 +331,30 @@ func inspectCheckpointHook(spec checkpointHookSpec) (*CheckpointHookStatus, erro
 	}
 	status.Configured = allEventsConfigured
 	return status, nil
+}
+
+func validateCheckpointHookBeforeInstall(
+	spec checkpointHookSpec,
+	versionProbe func(target string, binaryName string) (string, error),
+) error {
+	minimumSemver, _ := parseClientSemver(spec.minimumVersion)
+	rawVersion, versionErr := versionProbe(spec.target, spec.binaryName)
+	if versionErr != nil {
+		return nil
+	}
+	detectedSemver, parsed := parseClientSemver(rawVersion)
+	if !parsed || detectedSemver.lessThan(minimumSemver) {
+		return nil
+	}
+	document, exists, _, err := readStrictJSONObjectFile(spec.configPath)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	_, _, err = validateHookEventArrays(document, spec.events)
+	return err
 }
 
 func installCheckpointHook(
@@ -362,6 +412,10 @@ func installCheckpointHook(
 		foundExisting := false
 		for _, rawGroup := range groups {
 			group, _ := rawGroup.(map[string]any)
+			matcher, _ := group["matcher"].(string)
+			if matcher != "*" {
+				continue
+			}
 			handlers, _ := group["hooks"].([]any)
 			for handlerIndex, handler := range handlers {
 				if !isOrchestraCheckpointHandler(handler) {
@@ -452,16 +506,26 @@ func uninstallCheckpointHook(spec checkpointHookSpec, dryRun bool) (*CheckpointH
 			group, _ := rawGroup.(map[string]any)
 			handlers, hasHandlers := group["hooks"].([]any)
 			if !hasHandlers {
+				if firstRemovedGroupIndex >= 0 && groupIndex > firstRemovedGroupIndex {
+					shiftedLaterGroups = true
+				}
 				remainingGroups = append(remainingGroups, group)
 				continue
 			}
 			filteredHandlers := make([]any, 0, len(handlers))
 			removedFromGroup := false
-			for _, handler := range handlers {
+			firstRemovedHandlerIndex := -1
+			for handlerIndex, handler := range handlers {
 				if isOrchestraCheckpointHandler(handler) {
 					removedFromGroup = true
 					changed = true
+					if firstRemovedHandlerIndex < 0 {
+						firstRemovedHandlerIndex = handlerIndex
+					}
 					continue
+				}
+				if firstRemovedHandlerIndex >= 0 && handlerIndex > firstRemovedHandlerIndex {
+					shiftedLaterGroups = true
 				}
 				filteredHandlers = append(filteredHandlers, handler)
 			}

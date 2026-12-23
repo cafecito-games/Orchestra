@@ -2914,7 +2914,7 @@ func (service *Service) resolveLobbyNotificationTargetsInState(
 				_, liveSessionExists := service.clients[mailbox.SessionID]
 				service.clientsMutex.RUnlock()
 				if !liveSessionExists {
-					// Direct HTTP MCP sessions and unit-tested mailboxes without a live WS session
+					// Mailboxes without an active WebSocket session (such as direct HTTP MCP sessions)
 					// still appear in notifiedMailboxes with their derived delivery mode.
 					notified = append(notified, NotifiedMailbox{
 						Address:      mailbox.Address,

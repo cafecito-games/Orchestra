@@ -398,3 +398,134 @@ func TestCheckpointHook_VersionChecksAndMalformedFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckpointHook_EmptyFileLargeIntMatcherAndStderrProbe(t *testing.T) {
+	home := t.TempDir()
+	lookupEnv := lookupFromMap(map[string]string{"HOME": home})
+	lookPathNone := func(string) (string, error) { return "", errors.New("not found") }
+
+	// 1. Empty hooks.json and settings.json do not fail inspect/uninstall and can be installed into.
+	codexHooksPath := filepath.Join(home, ".codex", "hooks.json")
+	claudeSettingsPath := filepath.Join(home, ".claude", "settings.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(codexHooksPath), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Dir(claudeSettingsPath), 0o755))
+	require.NoError(t, os.WriteFile(codexHooksPath, []byte(""), 0o600))
+	require.NoError(t, os.WriteFile(claudeSettingsPath, []byte("   \n"), 0o600))
+
+	statuses, err := localstate.InspectHarnessMCPConfigs(lookupEnv, lookPathNone)
+	require.NoError(t, err)
+	for _, entry := range statuses {
+		if entry.Target == localstate.HarnessTargetCodex || entry.Target == localstate.HarnessTargetClaude {
+			assert.False(t, entry.CheckpointHook.Configured)
+		}
+	}
+
+	// 2. Large integer (> 2^53) in unrelated user settings.json is preserved losslessly,
+	// and a narrowed matcher ("Bash") is NOT treated as covering "*".
+	require.NoError(t, os.WriteFile(claudeSettingsPath, []byte(`{
+  "bigId": 9007199254740993,
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{
+          "type": "mcp_tool",
+          "server": "orchestra",
+          "tool": "inbox_checkpoint",
+          "input": {"client": "claude", "event": "${hook_event_name}", "agentId": "${agent_id}"},
+          "timeout": 3
+        }]
+      }
+    ]
+  }
+}
+`), 0o600))
+
+	statuses, err = localstate.InspectHarnessMCPConfigs(lookupEnv, lookPathNone)
+	require.NoError(t, err)
+	for _, entry := range statuses {
+		if entry.Target == localstate.HarnessTargetClaude {
+			assert.False(t, entry.CheckpointHook.Configured, "narrowed matcher must not count as configured for *")
+		}
+	}
+
+	_, err = localstate.InstallHarnessMCPConfigs(localstate.MCPInstallOptions{
+		Targets:           []string{"claude"},
+		BinaryPath:        "/usr/local/bin/orchestra",
+		CheckpointHook:    true,
+		LookupEnvironment: lookupEnv,
+		LookPath:          lookPathNone,
+		ClientVersion:     func(string, string) (string, error) { return "2.1.357", nil },
+	})
+	require.NoError(t, err)
+	updatedClaudeRaw, err := os.ReadFile(claudeSettingsPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(updatedClaudeRaw), `"bigId": 9007199254740993`)
+
+	// 3. Malformed hooks.json fails BEFORE writing config.toml (no half-completed install).
+	badHome := t.TempDir()
+	badHooksPath := filepath.Join(badHome, ".codex", "hooks.json")
+	badConfigTOML := filepath.Join(badHome, ".codex", "config.toml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(badHooksPath), 0o755))
+	require.NoError(t, os.WriteFile(badHooksPath, []byte("{malformed"), 0o600))
+	_, err = localstate.InstallHarnessMCPConfigs(localstate.MCPInstallOptions{
+		Targets:           []string{"codex"},
+		BinaryPath:        "/usr/local/bin/orchestra",
+		CheckpointHook:    true,
+		LookupEnvironment: lookupFromMap(map[string]string{"HOME": badHome}),
+		LookPath:          lookPathNone,
+		ClientVersion:     func(string, string) (string, error) { return "0.179.0", nil },
+	})
+	require.Error(t, err)
+	_, err = os.Stat(badConfigTOML)
+	require.ErrorIs(t, err, os.ErrNotExist, "malformed hooks.json must fail before creating config.toml")
+
+	// 4. Uninstall in Codex warns when removing handler before a later handler in same group or later group without hooks.
+	shiftHome := t.TempDir()
+	shiftHooksPath := filepath.Join(shiftHome, ".codex", "hooks.json")
+	require.NoError(t, os.MkdirAll(filepath.Dir(shiftHooksPath), 0o755))
+	require.NoError(t, os.WriteFile(shiftHooksPath, []byte(`{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "mcp_tool", "server": "orchestra", "tool": "inbox_checkpoint", "input": {"client": "codex", "event": "${hook_event_name}", "sessionId": "${session_id}"}, "timeout": 3},
+          {"type": "command", "command": "echo after-in-group"}
+        ]
+      }
+    ]
+  }
+}
+`), 0o600))
+	removed, err := localstate.UninstallHarnessMCPConfigs(localstate.MCPInstallOptions{
+		Targets:           []string{"codex"},
+		LookupEnvironment: lookupFromMap(map[string]string{"HOME": shiftHome}),
+		LookPath:          lookPathNone,
+	})
+	require.NoError(t, err)
+	require.Len(t, removed, 1)
+	assert.True(t, removed[0].CheckpointHook.ShiftedLaterGroups)
+
+	// 5. Default version probe ignores stderr version numbers (e.g. node warning).
+	binDir := t.TempDir()
+	fakeCodex := filepath.Join(binDir, "codex")
+	require.NoError(t, os.WriteFile(fakeCodex, []byte("#!/bin/sh\necho 'node 20.10.0 warning' >&2\necho 'codex-cli 0.147.0'\n"), 0o755))
+	stderrHome := t.TempDir()
+	probeResults, err := localstate.InstallHarnessMCPConfigs(localstate.MCPInstallOptions{
+		Targets:           []string{"codex"},
+		BinaryPath:        "/usr/local/bin/orchestra",
+		CheckpointHook:    true,
+		LookupEnvironment: lookupFromMap(map[string]string{"HOME": stderrHome}),
+		LookPath: func(name string) (string, error) {
+			if name == "codex" {
+				return fakeCodex, nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, probeResults, 1)
+	assert.Equal(t, "skipped", probeResults[0].CheckpointHook.Action)
+	assert.Equal(t, "0.147.0", probeResults[0].CheckpointHook.ClientVersion)
+}

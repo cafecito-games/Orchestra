@@ -11,6 +11,14 @@ import (
 // inboxCheckpoint observes committed state after a tool runs. It does not call
 // the read tools, which can advance cursors, or depend on a live push succeeding.
 func (service *Service) inboxCheckpoint(session *orchestratorClientSession) *protocol.InboxCheckpoint {
+	checkpoint, err := service.inboxCheckpointWithError(session)
+	if err != nil {
+		return nil
+	}
+	return checkpoint
+}
+
+func (service *Service) inboxCheckpointWithError(session *orchestratorClientSession) (*protocol.InboxCheckpoint, error) {
 	var checkpoint protocol.InboxCheckpoint
 	err := service.store.Read(func(state *store.State) error {
 		if !sessionCanReadInState(state, session, service.now()) {
@@ -62,10 +70,13 @@ func (service *Service) inboxCheckpoint(session *orchestratorClientSession) *pro
 		}
 		return nil
 	})
-	if err != nil || (checkpoint.MailCount == 0 && checkpoint.LobbyCount == 0) {
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return &checkpoint
+	if checkpoint.MailCount == 0 && checkpoint.LobbyCount == 0 {
+		return nil, nil
+	}
+	return &checkpoint, nil
 }
 
 func (service *Service) recordInboxHint(session *orchestratorClientSession, report *protocol.InboxHintReport) error {

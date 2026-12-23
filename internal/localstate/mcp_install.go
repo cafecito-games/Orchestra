@@ -155,6 +155,12 @@ func InstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, er
 			continue
 		}
 
+		if options.CheckpointHook && descriptor.hasHook {
+			if validateErr := validateCheckpointHookBeforeInstall(descriptor.hookSpec, versionProbe); validateErr != nil {
+				return nil, fmt.Errorf("configure %s checkpoint hook (%s): %w", descriptor.label, descriptor.hookSpec.configPath, validateErr)
+			}
+		}
+
 		changed, applyErr := descriptor.install(binaryPath, bridgeArguments, options.DryRun)
 		if applyErr != nil {
 			return nil, fmt.Errorf("configure %s (%s): %w", descriptor.label, descriptor.configPath, applyErr)
