@@ -287,6 +287,9 @@ func validateHookEventArrays(document map[string]any, events []string) (map[stri
 }
 
 func inspectCheckpointHook(spec checkpointHookSpec) (*CheckpointHookStatus, error) {
+	if spec.target == HarnessTargetOpenCode {
+		return inspectOpenCodeCheckpointHook(spec)
+	}
 	status := &CheckpointHookStatus{
 		Supported:      true,
 		Configured:     false,
@@ -337,6 +340,9 @@ func validateCheckpointHookBeforeInstall(
 	spec checkpointHookSpec,
 	versionProbe func(target string, binaryName string) (string, error),
 ) error {
+	if spec.target == HarnessTargetOpenCode {
+		return validateOpenCodeCheckpointHookBeforeInstall(spec, versionProbe)
+	}
 	minimumSemver, _ := parseClientSemver(spec.minimumVersion)
 	rawVersion, versionErr := versionProbe(spec.target, spec.binaryName)
 	if versionErr != nil {
@@ -363,6 +369,9 @@ func installCheckpointHook(
 	versionProbe func(target string, binaryName string) (string, error),
 	dryRun bool,
 ) (*CheckpointHookStatus, error) {
+	if spec.target == HarnessTargetOpenCode {
+		return installOpenCodeCheckpointHook(spec, label, versionProbe, dryRun)
+	}
 	status := &CheckpointHookStatus{
 		Supported:      true,
 		ConfigPath:     spec.configPath,
@@ -468,6 +477,9 @@ func installCheckpointHook(
 }
 
 func uninstallCheckpointHook(spec checkpointHookSpec, dryRun bool) (*CheckpointHookStatus, error) {
+	if spec.target == HarnessTargetOpenCode {
+		return uninstallOpenCodeCheckpointHook(spec, dryRun)
+	}
 	status := &CheckpointHookStatus{
 		Supported:      true,
 		ConfigPath:     spec.configPath,
