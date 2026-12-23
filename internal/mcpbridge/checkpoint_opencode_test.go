@@ -18,16 +18,24 @@ import (
 
 func TestValidateInboxCheckpointCall_OpenCode(t *testing.T) {
 	testCases := []struct {
-		name          string
-		args          string
-		meta          mcp.Meta
-		expectedValid bool
+		name               string
+		args               string
+		meta               mcp.Meta
+		expectedIsSubagent bool
+		expectedValid      bool
 	}{
 		{
 			name:          "valid opencode session context",
 			args:          `{"client":"opencode","event":"session.context","sessionId":"ses_main_1"}`,
 			meta:          mcp.Meta{openCodeMetaSessionIDKey: "ses_main_1"},
 			expectedValid: true,
+		},
+		{
+			name:               "valid opencode subagent report",
+			args:               `{"client":"opencode","event":"session.context","sessionId":"ses_sub_1","parentSessionId":"ses_main_1"}`,
+			meta:               mcp.Meta{openCodeMetaSessionIDKey: "ses_sub_1"},
+			expectedIsSubagent: true,
+			expectedValid:      true,
 		},
 		{
 			name:          "rejects mismatched sessionId and meta",
@@ -71,7 +79,7 @@ func TestValidateInboxCheckpointCall_OpenCode(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			client, event, isSubagent, valid := validateInboxCheckpointCall(json.RawMessage(testCase.args), testCase.meta)
 			assert.Equal(t, testCase.expectedValid, valid)
-			assert.False(t, isSubagent)
+			assert.Equal(t, testCase.expectedIsSubagent, isSubagent)
 			if testCase.expectedValid {
 				assert.Equal(t, checkpointClientOpenCode, client)
 				assert.Equal(t, checkpointEventSessionContext, event)
@@ -397,15 +405,13 @@ func TestInboxCheckpoint_OpenCodeMidFlightAmbiguityDiscardsBeforeCommit(t *testi
 	})
 	harness.initialize(t, "opencode")
 
-	// Establish ses_1 as checkpoint owner before mail arrives (no beforeCommit hit since pending==cleared on first call after mail? Wait: first welcome sets pending=1, so clear first).
-	// Wait for welcome, then run a warmup checkpoint without blocking.
+	// Wait for the bridge mailbox to come online, then send mail so the first
+	// checkpoint fetches an unread item and pauses in beforeCommitCheckpoint.
 	require.Eventually(t, func() bool {
 		mb, ok := findMailboxByAddress(service, "ocmid@work")
 		return ok && mb.Status == "online"
 	}, 3*time.Second, 20*time.Millisecond)
 
-	// Allow warmup commit immediately by temporarily gating only on real mail:
-	// Instead, send mail first so the very first checkpoint fetches mail and hits beforeCommitCheckpoint!
 	_, err := service.SendMail(senderCaller, orchestrator.SendMailInput{
 		IdempotencyKey: "oc-mid-1",
 		To:             "ocmid@work",
@@ -441,4 +447,175 @@ func TestInboxCheckpoint_OpenCodeMidFlightAmbiguityDiscardsBeforeCommit(t *testi
 		return ses2Hint != ""
 	}, 3*time.Second, 25*time.Millisecond)
 	assert.Contains(t, ses2Hint, "Unread mail: 1.")
+}
+
+func TestInboxCheckpoint_OpenCodeSuccessiveSessionsAndAmbiguityRecovery(t *testing.T) {
+	service, server, _, senderCaller := startOpenCodeTestHub(t)
+
+	var clockMutex sync.Mutex
+	currentTime := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	nowFunc := func() time.Time {
+		clockMutex.Lock()
+		defer clockMutex.Unlock()
+		return currentTime
+	}
+	advanceClock := func(delta time.Duration) {
+		clockMutex.Lock()
+		currentTime = currentTime.Add(delta)
+		clockMutex.Unlock()
+	}
+
+	harness := startBridgeHarness(t, Configuration{
+		Endpoint:  server.URL,
+		ClientID:  "opencode-recovery",
+		MailName:  "ocrec",
+		MailHost:  "work",
+		Workspace: t.TempDir(),
+	}, func(bridge *Bridge) {
+		bridge.openCodeSession.nowFunc = nowFunc
+		bridge.openCodeSession.idleWindow = 2 * time.Minute
+	})
+	harness.initialize(t, "opencode")
+
+	// 1. Session A uses Orchestra tools and checkpoints cleanly.
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_a")
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_a"))
+	require.Eventually(t, func() bool {
+		mb, ok := findMailboxByAddress(service, "ocrec@work")
+		return ok && mb.CheckpointHook
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// 2. Session A finishes and the idle window elapses; successive Session B opens,
+	// calls an Orchestra tool, and gets hints and tool_hook without restarting OpenCode.
+	advanceClock(3 * time.Minute)
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_b")
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_b"))
+	require.Eventually(t, func() bool {
+		mb, ok := findMailboxByAddress(service, "ocrec@work")
+		return ok && mb.CheckpointHook
+	}, 3*time.Second, 20*time.Millisecond)
+
+	_, err := service.SendMail(senderCaller, orchestrator.SendMailInput{
+		IdempotencyKey: "oc-rec-mail-1",
+		To:             "ocrec@work",
+		Body:           "for successive session B",
+	})
+	require.NoError(t, err)
+	var sessionBHint string
+	require.Eventually(t, func() bool {
+		sessionBHint = callOpenCodeCheckpoint(t, harness, "ses_b")
+		return sessionBHint != ""
+	}, 3*time.Second, 25*time.Millisecond)
+	assert.Contains(t, sessionBHint, "Unread mail: 1.")
+
+	// 3. Concurrent ambiguity: Session C also calls an Orchestra tool within the idle window,
+	// retracting CheckpointHook and failing closed for both B and C.
+	advanceClock(30 * time.Second)
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_c")
+	require.Eventually(t, func() bool {
+		mb, ok := findMailboxByAddress(service, "ocrec@work")
+		return ok && !mb.CheckpointHook
+	}, 3*time.Second, 20*time.Millisecond)
+
+	_, err = service.SendMail(senderCaller, orchestrator.SendMailInput{
+		IdempotencyKey: "oc-rec-mail-2",
+		To:             "ocrec@work",
+		Body:           "during concurrent ambiguity",
+	})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_b"))
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_c"))
+
+	// 4. Session C goes inactive while Session B stays active past the idle window:
+	// Session B recovers sole ownership, receives the pending hint, and restores tool_hook.
+	advanceClock(90 * time.Second)
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_b")
+	advanceClock(90 * time.Second)
+
+	_, err = service.SendMail(senderCaller, orchestrator.SendMailInput{
+		IdempotencyKey: "oc-rec-mail-3",
+		To:             "ocrec@work",
+		Body:           "after session C idle",
+	})
+	require.NoError(t, err)
+
+	var recoveredHint string
+	require.Eventually(t, func() bool {
+		recoveredHint = callOpenCodeCheckpoint(t, harness, "ses_b")
+		return recoveredHint != ""
+	}, 3*time.Second, 25*time.Millisecond)
+	assert.Contains(t, recoveredHint, "Unread mail: 3.")
+	require.Eventually(t, func() bool {
+		mb, ok := findMailboxByAddress(service, "ocrec@work")
+		return ok && mb.CheckpointHook
+	}, 3*time.Second, 20*time.Millisecond)
+}
+
+func TestInboxCheckpoint_OpenCodeSubagentToolCallsDoNotPoisonParent(t *testing.T) {
+	service, server, _, senderCaller := startOpenCodeTestHub(t)
+
+	harness := startBridgeHarness(t, Configuration{
+		Endpoint:  server.URL,
+		ClientID:  "opencode-subagent",
+		MailName:  "ocsub",
+		MailHost:  "work",
+		Workspace: t.TempDir(),
+	}, nil)
+	harness.initialize(t, "opencode")
+
+	reportSubagent := func(subID string, parentID string) string {
+		t.Helper()
+		return harness.callCheckpoint(
+			t,
+			map[string]any{
+				"client":          checkpointClientOpenCode,
+				"event":           checkpointEventSessionContext,
+				"sessionId":       subID,
+				"parentSessionId": parentID,
+			},
+			map[string]any{
+				openCodeMetaSessionIDKey: subID,
+			},
+		)
+	}
+
+	// Subagent 1 reports itself and calls an Orchestra tool BEFORE parent ever runs.
+	assert.Empty(t, reportSubagent("ses_sub_before", "ses_parent"))
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_sub_before")
+
+	// Parent binds and receives tool_hook cleanly.
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_parent"))
+	require.Eventually(t, func() bool {
+		mb, ok := findMailboxByAddress(service, "ocsub@work")
+		return ok && mb.CheckpointHook
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Subagent 2 reports itself and calls an Orchestra tool AFTER parent is active.
+	assert.Empty(t, reportSubagent("ses_sub_after", "ses_parent"))
+	callOpenCodeTool(t, harness, "get_mail_identity", map[string]any{}, "ses_sub_after")
+
+	// Mail arrives: subagent checkpoints return empty and leave hint pending; parent receives hint
+	// and keeps CheckpointHook=true.
+	_, err := service.SendMail(senderCaller, orchestrator.SendMailInput{
+		IdempotencyKey: "oc-sub-mail-1",
+		To:             "ocsub@work",
+		Body:           "for parent only",
+	})
+	require.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+
+	assert.Empty(t, reportSubagent("ses_sub_after", "ses_parent"))
+	assert.Empty(t, callOpenCodeCheckpoint(t, harness, "ses_sub_after"))
+
+	var parentHint string
+	require.Eventually(t, func() bool {
+		parentHint = callOpenCodeCheckpoint(t, harness, "ses_parent")
+		return parentHint != ""
+	}, 3*time.Second, 25*time.Millisecond)
+	assert.Contains(t, parentHint, "Unread mail: 1.")
+
+	mb, ok := findMailboxByAddress(service, "ocsub@work")
+	require.True(t, ok)
+	assert.True(t, mb.CheckpointHook)
 }

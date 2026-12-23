@@ -3,24 +3,81 @@ package mcpbridge
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
-	checkpointClientOpenCode      = "opencode"
-	checkpointEventSessionContext = "session.context"
-	openCodeMetaSessionIDKey      = "ai.opencode/sessionID"
+	checkpointClientOpenCode         = "opencode"
+	checkpointEventSessionContext    = "session.context"
+	openCodeMetaSessionIDKey         = "ai.opencode/sessionID"
+	defaultOpenCodeSessionIdleWindow = 5 * time.Minute
+	maxTrackedOpenCodeSessions       = 256
 )
 
-// openCodeSessionState tracks OpenCode session ownership for a single stdio
-// bridge process. OpenCode shares one local MCP bridge per directory across
-// sessions and subagents and identifies the caller via
-// _meta["ai.opencode/sessionID"]. Guarded by bridge.mailMutex.
+// openCodeSessionState tracks active OpenCode session ownership for a single
+// stdio bridge process. OpenCode shares one local MCP bridge per directory
+// across sessions and subagents and identifies callers via
+// _meta["ai.opencode/sessionID"]. Activity entries expire after idleWindow so
+// successive sessions in a long-lived background service recover cleanly.
+// Guarded by bridge.mailMutex.
 type openCodeSessionState struct {
-	checkpointOwner string
-	toolOwner       string
-	ambiguous       bool
+	nowFunc            func() time.Time
+	idleWindow         time.Duration
+	checkpointActivity map[string]time.Time
+	toolActivity       map[string]time.Time
+	subagentSessions   map[string]time.Time
+}
+
+func (state *openCodeSessionState) now() time.Time {
+	if state.nowFunc != nil {
+		return state.nowFunc()
+	}
+	return time.Now()
+}
+
+func (state *openCodeSessionState) window() time.Duration {
+	if state.idleWindow > 0 {
+		return state.idleWindow
+	}
+	return defaultOpenCodeSessionIdleWindow
+}
+
+func pruneSessionActivityMap(entries map[string]time.Time, cutoff time.Time) {
+	for sessionID, lastSeen := range entries {
+		if lastSeen.Before(cutoff) {
+			delete(entries, sessionID)
+		}
+	}
+	for len(entries) > maxTrackedOpenCodeSessions {
+		var oldestID string
+		var oldestTime time.Time
+		for sessionID, lastSeen := range entries {
+			if oldestID == "" || lastSeen.Before(oldestTime) {
+				oldestID = sessionID
+				oldestTime = lastSeen
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(entries, oldestID)
+	}
+}
+
+func (state *openCodeSessionState) pruneLocked(now time.Time) {
+	cutoff := now.Add(-state.window())
+	pruneSessionActivityMap(state.checkpointActivity, cutoff)
+	pruneSessionActivityMap(state.toolActivity, cutoff)
+	pruneSessionActivityMap(state.subagentSessions, cutoff)
+}
+
+func (state *openCodeSessionState) recordMapEntryLocked(target *map[string]time.Time, sessionID string, now time.Time) {
+	if *target == nil {
+		*target = map[string]time.Time{}
+	}
+	(*target)[sessionID] = now
 }
 
 func openCodeMetaSessionID(meta mcp.Meta) string {
@@ -38,26 +95,46 @@ func openCodeMetaSessionID(meta mcp.Meta) string {
 	return trimmed
 }
 
-func validateOpenCodeInboxCheckpoint(input inboxCheckpointInput, meta mcp.Meta) bool {
+func validateOpenCodeInboxCheckpoint(input inboxCheckpointInput, meta mcp.Meta) (isSubagent bool, valid bool) {
 	if input.Event != checkpointEventSessionContext {
-		return false
+		return false, false
 	}
 	if input.SessionID == nil {
-		return false
+		return false, false
 	}
 	argSessionID := strings.TrimSpace(*input.SessionID)
 	if argSessionID == "" || argSessionID != *input.SessionID {
-		return false
+		return false, false
 	}
 	metaSessionID := openCodeMetaSessionID(meta)
-	if metaSessionID == "" {
-		return false
+	if metaSessionID == "" || argSessionID != metaSessionID {
+		return false, false
 	}
-	return argSessionID == metaSessionID
+	if input.ParentSessionID != nil && strings.TrimSpace(*input.ParentSessionID) != "" {
+		return true, true
+	}
+	return false, true
 }
 
-// observeOpenCodeToolSession updates OpenCode session ownership whenever an
-// ordinary Orchestra tool call carries _meta["ai.opencode/sessionID"].
+// noteOpenCodeSubagentSession records an OpenCode child session so that
+// ordinary Orchestra tool calls from that subagent never steal ownership from
+// or trigger ambiguity against its parent session.
+func (bridge *Bridge) noteOpenCodeSubagentSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	bridge.mailMutex.Lock()
+	state := &bridge.openCodeSession
+	now := state.now()
+	state.pruneLocked(now)
+	state.recordMapEntryLocked(&state.subagentSessions, sessionID, now)
+	delete(state.toolActivity, sessionID)
+	delete(state.checkpointActivity, sessionID)
+	bridge.mailMutex.Unlock()
+}
+
+// observeOpenCodeToolSession updates active OpenCode session ownership whenever
+// an ordinary Orchestra tool call carries _meta["ai.opencode/sessionID"].
 func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
 	sessionID := openCodeMetaSessionID(meta)
 	if sessionID == "" {
@@ -67,25 +144,40 @@ func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
 	clearHubHook := false
 	bridge.mailMutex.Lock()
 	state := &bridge.openCodeSession
-	switch {
-	case state.toolOwner == "":
-		state.toolOwner = sessionID
-		// If another session previously bound uncommitted checkpoints or caused
-		// checkpoint-only ambiguity, transfer exclusive ownership to the sole
-		// session actively using Orchestra tools and clear any hook claim made
-		// on behalf of the other session until this owner checkpoints itself.
-		if state.checkpointOwner != "" && state.checkpointOwner != sessionID {
-			state.checkpointOwner = ""
-			if bridge.mailRegistration.CheckpointHook || (bridge.mailbox != nil && bridge.mailbox.CheckpointHook) {
-				bridge.mailRegistration.CheckpointHook = false
-				clearHubHook = true
-			}
+	now := state.now()
+	state.pruneLocked(now)
+
+	if _, isSubagent := state.subagentSessions[sessionID]; isSubagent {
+		state.subagentSessions[sessionID] = now
+		bridge.mailMutex.Unlock()
+		return
+	}
+
+	hadOtherToolOwner := false
+	for existingID := range state.toolActivity {
+		if existingID != sessionID {
+			hadOtherToolOwner = true
+			break
 		}
-		state.ambiguous = false
-	case state.toolOwner != sessionID:
-		// Multiple OpenCode sessions are actively using the same Orchestra
-		// mailbox on one bridge process; fail closed for checkpoints.
-		state.ambiguous = true
+	}
+	hadOtherCheckpointOwner := false
+	for existingID := range state.checkpointActivity {
+		if existingID != sessionID {
+			hadOtherCheckpointOwner = true
+			break
+		}
+	}
+	hadSelfCheckpoint := false
+	if _, ok := state.checkpointActivity[sessionID]; ok {
+		hadSelfCheckpoint = true
+	}
+
+	state.recordMapEntryLocked(&state.toolActivity, sessionID, now)
+
+	// Retract any hook claim when multiple active sessions share Orchestra tools,
+	// or when an uncommitted checkpoint owner loses exclusive ownership to a
+	// different session that has not yet checkpointed itself.
+	if hadOtherToolOwner || (hadOtherCheckpointOwner && !hadSelfCheckpoint) {
 		if bridge.mailRegistration.CheckpointHook || (bridge.mailbox != nil && bridge.mailbox.CheckpointHook) {
 			bridge.mailRegistration.CheckpointHook = false
 			clearHubHook = true
@@ -99,8 +191,7 @@ func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
 }
 
 // authorizeOpenCodeCheckpointSession enforces single-session checkpoint
-// ownership on a shared OpenCode bridge. Returns allowed=false whenever another
-// session owns the mailbox or multiple uncommitted sessions share the bridge.
+// ownership within the active idle window on a shared OpenCode bridge.
 func (bridge *Bridge) authorizeOpenCodeCheckpointSession(sessionID string) (allowed bool, clearHubHook bool) {
 	if sessionID == "" {
 		return false, false
@@ -110,28 +201,43 @@ func (bridge *Bridge) authorizeOpenCodeCheckpointSession(sessionID string) (allo
 	defer bridge.mailMutex.Unlock()
 
 	state := &bridge.openCodeSession
-	if state.ambiguous {
+	now := state.now()
+	state.pruneLocked(now)
+
+	if _, isSubagent := state.subagentSessions[sessionID]; isSubagent {
+		state.subagentSessions[sessionID] = now
+		return false, false
+	}
+
+	if len(state.toolActivity) > 1 {
+		state.recordMapEntryLocked(&state.checkpointActivity, sessionID, now)
 		if bridge.mailRegistration.CheckpointHook || (bridge.mailbox != nil && bridge.mailbox.CheckpointHook) {
 			bridge.mailRegistration.CheckpointHook = false
 			return false, true
 		}
 		return false, false
 	}
-	if state.toolOwner != "" {
-		return state.toolOwner == sessionID, false
+
+	if len(state.toolActivity) == 1 {
+		if _, ownsTool := state.toolActivity[sessionID]; ownsTool {
+			// Refresh toolActivity so an active Orchestra session doing a long
+			// stretch of non-Orchestra tool calls retains sole ownership.
+			state.toolActivity[sessionID] = now
+			state.recordMapEntryLocked(&state.checkpointActivity, sessionID, now)
+			return true, false
+		}
+		// Another active top-level session exclusively owns Orchestra tools:
+		// deny checkpoints to this session without retracting the owner's hook.
+		return false, false
 	}
-	if state.checkpointOwner == "" {
-		state.checkpointOwner = sessionID
-		return true, false
-	}
-	if state.checkpointOwner == sessionID {
+
+	// No active Orchestra tool caller yet: allow only when this session is the
+	// sole active top-level checkpoint session within the idle window.
+	state.recordMapEntryLocked(&state.checkpointActivity, sessionID, now)
+	if len(state.checkpointActivity) == 1 {
 		return true, false
 	}
 
-	// Two distinct top-level sessions are calling inbox_checkpoint on the same
-	// bridge while neither has exclusively claimed the mailbox via an Orchestra
-	// tool call: fail closed and retract tool_hook mode.
-	state.ambiguous = true
 	if bridge.mailRegistration.CheckpointHook || (bridge.mailbox != nil && bridge.mailbox.CheckpointHook) {
 		bridge.mailRegistration.CheckpointHook = false
 		return false, true
@@ -146,13 +252,24 @@ func (bridge *Bridge) isOpenCodeCheckpointSessionAllowedLocked(sessionID string)
 		return false
 	}
 	state := &bridge.openCodeSession
-	if state.ambiguous {
+	now := state.now()
+	state.pruneLocked(now)
+
+	if _, isSubagent := state.subagentSessions[sessionID]; isSubagent {
 		return false
 	}
-	if state.toolOwner != "" {
-		return state.toolOwner == sessionID
+	if len(state.toolActivity) > 1 {
+		return false
 	}
-	return state.checkpointOwner == sessionID
+	if len(state.toolActivity) == 1 {
+		_, ownsTool := state.toolActivity[sessionID]
+		return ownsTool
+	}
+	if len(state.checkpointActivity) != 1 {
+		return false
+	}
+	_, ownsCheckpoint := state.checkpointActivity[sessionID]
+	return ownsCheckpoint
 }
 
 func (bridge *Bridge) clearOpenCodeCheckpointHook() {

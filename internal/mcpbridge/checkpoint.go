@@ -22,10 +22,11 @@ const (
 )
 
 type inboxCheckpointInput struct {
-	Client    string  `json:"client"`
-	Event     string  `json:"event"`
-	SessionID *string `json:"sessionId"`
-	AgentID   *string `json:"agentId"`
+	Client          string  `json:"client"`
+	Event           string  `json:"event"`
+	SessionID       *string `json:"sessionId"`
+	AgentID         *string `json:"agentId"`
+	ParentSessionID *string `json:"parentSessionId"`
 }
 
 type checkpointHookResponse struct {
@@ -63,10 +64,11 @@ func inboxCheckpointTool() *mcp.Tool {
 			"additionalProperties": false,
 			"required":             []string{"client", "event"},
 			"properties": map[string]any{
-				"client":    map[string]any{"type": "string", "enum": []string{checkpointClientCodex, checkpointClientClaude, checkpointClientOpenCode}},
-				"event":     map[string]any{"type": "string", "enum": []string{checkpointEventPostToolUse, checkpointEventPostToolFail, checkpointEventSessionContext}},
-				"sessionId": map[string]any{"type": "string"},
-				"agentId":   map[string]any{"type": "string"},
+				"client":          map[string]any{"type": "string", "enum": []string{checkpointClientCodex, checkpointClientClaude, checkpointClientOpenCode}},
+				"event":           map[string]any{"type": "string", "enum": []string{checkpointEventPostToolUse, checkpointEventPostToolFail, checkpointEventSessionContext}},
+				"sessionId":       map[string]any{"type": "string"},
+				"agentId":         map[string]any{"type": "string"},
+				"parentSessionId": map[string]any{"type": "string"},
 			},
 		},
 	}
@@ -109,10 +111,11 @@ func validateInboxCheckpointCall(rawArguments json.RawMessage, meta mcp.Meta) (c
 		}
 		return checkpointClientClaude, input.Event, false, true
 	case checkpointClientOpenCode:
-		if !validateOpenCodeInboxCheckpoint(input, meta) {
+		isSubagent, valid := validateOpenCodeInboxCheckpoint(input, meta)
+		if !valid {
 			return "", "", false, false
 		}
-		return checkpointClientOpenCode, input.Event, false, true
+		return checkpointClientOpenCode, input.Event, isSubagent, true
 	default:
 		return "", "", false, false
 	}
@@ -134,8 +137,11 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		return emptyCheckpointToolResult(), nil
 	}
 	if isSubagent {
-		if client == checkpointClientCodex {
+		switch client {
+		case checkpointClientCodex:
 			bridge.noteCodexSubagentCheckpoint()
+		case checkpointClientOpenCode:
+			bridge.noteOpenCodeSubagentSession(openCodeMetaSessionID(request.Params.Meta))
 		}
 		return emptyCheckpointToolResult(), nil
 	}
@@ -173,20 +179,19 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	bridge.mailMutex.Unlock()
 
 	if needIdentify {
-		if bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook) {
-			retractHook := false
-			bridge.mailMutex.Lock()
-			if openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID) {
-				bridge.mailRegistration.CheckpointHook = false
-				retractHook = true
-			} else {
-				bridge.mailRegistration.CheckpointHook = true
-			}
-			bridge.mailMutex.Unlock()
-			if retractHook {
-				go bridge.clearOpenCodeCheckpointHook()
-				return emptyCheckpointToolResult(), nil
-			}
+		identified := bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook)
+		retractHook := false
+		bridge.mailMutex.Lock()
+		if openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID) {
+			bridge.mailRegistration.CheckpointHook = false
+			retractHook = true
+		} else if identified {
+			bridge.mailRegistration.CheckpointHook = true
+		}
+		bridge.mailMutex.Unlock()
+		if retractHook {
+			go bridge.clearOpenCodeCheckpointHook()
+			return emptyCheckpointToolResult(), nil
 		}
 		if checkpointContext.Err() != nil || operationContext.Err() != nil {
 			return emptyCheckpointToolResult(), nil
