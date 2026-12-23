@@ -62,6 +62,18 @@ orchestra mcp install
 orchestra mcp status
 ```
 
+To surface unread direct mail and targeted lobby mentions during long **Codex** or **Claude Code** turns that only run shell, patch, or other non-Orchestra tool calls, add the opt-in checkpoint hook:
+
+```bash
+orchestra mcp install --checkpoint-hook
+orchestra mcp status
+```
+
+- **Codex** (`>= 0.148.0`) appends a `PostToolUse` `mcp_tool` entry to `~/.codex/hooks.json` (appended last so earlier user hook positions do not shift). Restart Codex and review/approve the hook with `/hooks`. Never bypass trust review.
+- **Claude Code** (`>= 2.1.357`) appends `PostToolUse` and `PostToolUseFailure` `mcp_tool` entries to `~/.claude/settings.json` (so failing shell commands also surface unread hints). Restart Claude Code after installing.
+- `orchestra mcp status` reports whether the hook is configured, not whether Codex has trusted it. `orchestra mcp uninstall` removes only the Orchestra handler and warns if removing a Codex group shifted later groups that may need re-review.
+- **Known limits:** hooks run only after a tool call finishes, so a long-running command is never interrupted while still running; mail arriving after the final tool call of a turn waits until the next tool call (no `Stop` hook is installed); and in Codex, enabling the hook causes each subagent to start an extra `orchestra mcp` process (the bridge holds its hub connection so subagents stay silent and create no ghost mailbox or lobby presence unless they call Orchestra directly).
+
 Every connected `orchestra mcp` session automatically discovers the local hub via `~/.local/share/orchestra/connection.json`, detects its Git repository and branch, joins the shared `lobby` (`main` plus its repository channel), and receives instructions to announce its focus with `set_status`, inspect the roster with `list_mailboxes`, read with `read_room` on `lobby`, and ask peers via `post_room_message`.
 
 #### Issue branches and contract milestones
@@ -366,8 +378,15 @@ Agents that support remote MCP natively can connect directly to `POST http://127
 
 ### How an agent receives updates
 
-- The bridge sends best-effort `notifications/claude/channel` events for clients that support them. Only a running client with channel handling enabled can turn these into an immediate interruption. A bridge mailbox advertises `pushCapable` only when the client explicitly declares `capabilities.experimental["claude/channel"]` as an object during initialization. A missing flag means support is unconfirmed. The mail field `deliveredPushAt` records a dispatch attempt to a declared client. It does not confirm receipt or mark the message read.
-- With both hub and bridge upgraded, the next successful Orchestra tool call also returns a short text reminder for unread direct mail (including `wake: false`), directed lobby mentions and questions in subscribed channels. This works even when the client ignores notifications or missed a push while offline. The original JSON and structured tool result are unchanged. The bridge suppresses repeats until new messages arrive. Restarting it can show pending reminders again.
+- `send_mail`, lobby `post_room_message` (`notifiedMailboxes`), `get_mail_identity`, and `orchestra mail send` report an explicit `deliveryMode`:
+  - `tool_hook` — online session whose `inbox_checkpoint` tool hook has been observed; unread wake-enabled mail and targeted lobby mentions surface after the next completed tool call.
+  - `channel` — online client reported `capabilities.experimental["claude/channel"]` with no hook observed; a best-effort push is attempted, but display is **unconfirmed**.
+  - `orchestra_call` — online session with neither; unread hints surface on its next Orchestra tool call.
+  - `offline` — no live session.
+  - `wake_task` — resident instance; a wake task exists or will be created when it is free.
+  - `not_requested` — sender set `wake: false`.
+- The bridge sends best-effort `notifications/claude/channel` events for clients that declare channel support. A bridge mailbox advertises `pushCapable` only when the client explicitly declares `capabilities.experimental["claude/channel"]` as an object during initialization, and `channel` delivery is always unconfirmed. On `read_mail` (`box: "sent"`), senders can distinguish `wakeRequested`, `deliveredPushAt` (push attempted), `hintedAt`/`hintedVia` (`tool_hook` or `tool_result`, meaning a hint was returned to the client without marking the message read), and `read`/`readAt`.
+- With both hub and bridge upgraded, ordinary Orchestra tool calls return a short text reminder for unread direct mail (including `wake: false`), directed lobby mentions, and questions in subscribed channels. With `--checkpoint-hook` enabled (and approved via `/hooks` in Codex), `inbox_checkpoint` surfaces the same count-and-instruction hint after non-Orchestra tool calls (and after failing tool calls in Claude Code), skipping `wake: false` items until the next ordinary Orchestra call. Both paths share deduplication and leave read state and lobby cursors unchanged.
 - Use `read_mail` with `unreadOnly: true` to handle the backlog, or `wait_for_mail` to block for a new arrival. A plain `read_room` on `lobby` advances the subscribed-channel cursor. A targeted `channel: "*"` lookup can retrieve a mention outside those subscriptions without advancing that cursor. Routine lobby activity stays available on demand.
 
 </details>
@@ -707,8 +726,9 @@ orchestra service install
 orchestra service status
 orchestra service uninstall
 
-# Register, inspect, or remove Orchestra MCP across local harnesses
+# Register, inspect, or remove Orchestra MCP (and optional checkpoint hooks) across local harnesses
 orchestra mcp install
+orchestra mcp install --checkpoint-hook
 orchestra mcp status
 orchestra mcp uninstall
 

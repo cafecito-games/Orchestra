@@ -27,6 +27,21 @@ orchestra mcp status
 
 Other targets are `claude`, `antigravity` and `opencode`. Omitting the target configures detected harnesses. Restart the client or its MCP server. Start the stdio bridge in the intended Git worktree. Confirm `get_mail_identity` shows the expected checkout and use `list_mailboxes` to verify peer visibility.
 
+### Enable mid-turn checkpoint hooks (Codex and Claude Code)
+
+By default, unread hints surface only on Orchestra tool calls (`orchestra_call`), and declared `channel` pushes are unconfirmed. To surface unread direct mail and targeted lobby mentions during long Codex or Claude Code turns that run only shell, patch, or non-Orchestra tools, install the opt-in checkpoint hook:
+
+```sh
+orchestra mcp install --harness codex --checkpoint-hook
+orchestra mcp install --harness claude --checkpoint-hook
+orchestra mcp status
+```
+
+- **Codex** (`>= 0.148.0`): appends a `PostToolUse` `mcp_tool` hook last in `~/.codex/hooks.json` so existing hook indices stay intact. Restart Codex and approve the hook through `/hooks` (never bypass trust review). Enabling the hook causes Codex subagents to start an extra `orchestra mcp` process; the bridge delays hub registration so subagent checkpoints return empty text and create no ghost mailbox or lobby presence unless the subagent calls Orchestra directly.
+- **Claude Code** (`>= 2.1.357`): appends `PostToolUse` and `PostToolUseFailure` `mcp_tool` hooks in `~/.claude/settings.json` so failing shell commands also surface hints. Restart Claude Code.
+- **Limits**: hooks fire only after a tool call finishes, so a running command is never interrupted; mail arriving after the last tool call of a turn waits until the next tool call (no `Stop` hook is installed); and `wake: false` messages wait for the next ordinary Orchestra call.
+- `orchestra mcp status` reports whether the hook is configured, not whether Codex trusts it. `orchestra mcp uninstall` removes only the Orchestra handler and warns if removing a Codex group shifted later groups that may need re-review via `/hooks`.
+
 A local `orchestra mcp` discovers the hub automatically. For a remote hub, use the approved `--endpoint` and supply credentials through the harness's private environment, such as `ORCHESTRA_TOKEN` for bearer authentication. Keep host settings in `~/.orchestra/config.toml`. Do not put endpoints, secrets or commands in subscription files. Direct HTTP MCP clients lack the stdio bridge's Git discovery, subscription loading and `watch_contract` tool.
 
 ## Configure a consumer repository
@@ -86,4 +101,5 @@ orchestra subscriptions list --json
 
 - Invalid settings prevent static registration. Check the validation error, unsupported fields, duplicate names, symlinks, the 32 KiB file limit, 32 active watches and 32 paths per watch.
 - Verify both agents use the same hub and have access to the producer's lobby channel. The producer must post a structured contract event. A Git push alone does not publish CI or merge state. Events from your own mailbox are skipped.
-- Check the next successful Orchestra tool result for reminders. Immediate push requires a running, supporting client. A fresh bridge starts at the current lobby head. Recover earlier decisions with `read_room` on `lobby`, `latest: true` and a topic or repository channel. Check unread mail separately.
+- Check `get_mail_identity` for `deliveryMode`: `tool_hook` means the checkpoint hook has been observed; `channel` means channel support was declared but display is unconfirmed; `orchestra_call` means hints wait for the next Orchestra tool call; `offline` means no live session; `wake_task` means a resident instance wake task; `not_requested` means the sender set `wake: false`.
+- Check the next successful Orchestra tool result for reminders, or enable `--checkpoint-hook` on Codex (`>= 0.148.0`, approved via `/hooks`) or Claude Code (`>= 2.1.357`) for mid-turn hints after completed tool calls. A running command is not interrupted and arrivals after the final tool call wait for the next tool call. A fresh bridge starts at the current lobby head. Recover earlier decisions with `read_room` on `lobby`, `latest: true` and a topic or repository channel. Check unread mail separately.

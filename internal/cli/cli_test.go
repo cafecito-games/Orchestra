@@ -319,6 +319,16 @@ func TestCLIOperatorCommandsAndSetupDoctor(t *testing.T) {
 	assert.Equal(t, 0, code, stderr)
 	assert.Contains(t, stdout, "Sent mail")
 	assert.Contains(t, stdout, "claude1234@fabrica")
+	assert.Contains(t, stdout, "deliveryMode=channel (unconfirmed)")
+
+	code, stdout, stderr = runCLI(
+		"mail", "send", "claude1234@fabrica", "Passive FYI",
+		"--from", "operator@fabrica",
+		"--no-wake",
+		"--idempotency-key", "cli-mail-send-nowake",
+	)
+	assert.Equal(t, 0, code, stderr)
+	assert.Contains(t, stdout, "deliveryMode=not_requested")
 
 	code, stdout, stderr = runCLI("mail", "inbox", "claude1234@fabrica", "--unread")
 	assert.Equal(t, 0, code, stderr)
@@ -329,7 +339,7 @@ func TestCLIOperatorCommandsAndSetupDoctor(t *testing.T) {
 	assert.Equal(t, 0, code, stderr)
 	var inboxPayload orchestrator.ReadMailResult
 	require.NoError(t, json.Unmarshal([]byte(stdout), &inboxPayload))
-	require.Len(t, inboxPayload.Messages, 1)
+	require.Len(t, inboxPayload.Messages, 2)
 	assert.True(t, inboxPayload.Messages[0].Read)
 	assert.Equal(t, 0, inboxPayload.Mailbox.UnreadCount)
 

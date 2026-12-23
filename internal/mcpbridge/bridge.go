@@ -35,9 +35,12 @@ import (
 )
 
 const (
-	maximumLineBytes     = 4 * 1024 * 1024
-	rpcCallTimeout       = 30 * time.Second
-	gitInspectionTimeout = 5 * time.Second
+	maximumLineBytes              = 4 * 1024 * 1024
+	rpcCallTimeout                = 30 * time.Second
+	gitInspectionTimeout          = 5 * time.Second
+	codexClientName               = "codex-mcp-client"
+	defaultCodexConnectDelay      = 2 * time.Second
+	defaultInboxCheckpointTimeout = 1 * time.Second
 )
 
 type Configuration struct {
@@ -236,6 +239,16 @@ type Bridge struct {
 	activeToken      string
 	activeHTTPClient *http.Client
 
+	connectGateMutex  sync.Mutex
+	connectGateReady  chan struct{}
+	connectGateClosed bool
+	codexConnectTimer *time.Timer
+	codexSubagentSeen bool
+	codexConnectDelay time.Duration
+
+	inboxCheckpointTimeout time.Duration
+	beforeCommitCheckpoint func()
+
 	requestSequence atomic.Int64
 	pendingMutex    sync.Mutex
 	pendingCalls    map[string]chan protocol.OrchestratorServerMessage
@@ -243,11 +256,14 @@ type Bridge struct {
 	attachedMutex   sync.Mutex
 	attachedThreads map[string]bool
 
-	mailMutex        sync.RWMutex
-	mailRegistration protocol.ClientMailRegistration
-	mailIdentified   bool
-	mailbox          *protocol.AgentMailbox
-	lastHint         protocol.InboxCheckpoint
+	mailMutex                   sync.RWMutex
+	mailRegistration            protocol.ClientMailRegistration
+	mailIdentified              bool
+	mailbox                     *protocol.AgentMailbox
+	lastHint                    protocol.InboxCheckpoint
+	checkpointPendingGeneration uint64
+	checkpointClearedGeneration uint64
+	hubSupportsCheckpoint       bool
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -279,11 +295,13 @@ func NewBridge(configuration Configuration) *Bridge {
 		processID = os.Getppid()
 	}
 	return &Bridge{
-		configuration:   configuration,
-		sessionID:       protocol.NewIdentifier("mcp-session"),
-		connected:       make(chan struct{}),
-		pendingCalls:    map[string]chan protocol.OrchestratorServerMessage{},
-		attachedThreads: map[string]bool{},
+		configuration:          configuration,
+		sessionID:              protocol.NewIdentifier("mcp-session"),
+		connected:              make(chan struct{}),
+		codexConnectDelay:      defaultCodexConnectDelay,
+		inboxCheckpointTimeout: defaultInboxCheckpointTimeout,
+		pendingCalls:           map[string]chan protocol.OrchestratorServerMessage{},
+		attachedThreads:        map[string]bool{},
 		mailRegistration: protocol.ClientMailRegistration{
 			RequestedName: strings.TrimSpace(configuration.MailName),
 			Host:          host,
@@ -299,9 +317,17 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 	bridgeContext, cancelBridge := context.WithCancel(operationContext)
 	defer cancelBridge()
 
+	connectGateReady := bridge.resetConnectGate()
+	defer bridge.stopCodexConnectTimer()
+
 	connectionDone := make(chan struct{})
 	go func() {
 		defer close(connectionDone)
+		select {
+		case <-bridgeContext.Done():
+			return
+		case <-connectGateReady:
+		}
 		bridge.maintainWebSocketLoop(bridgeContext)
 	}()
 
@@ -321,6 +347,84 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 		return nil
 	}
 	return runErr
+}
+
+func (bridge *Bridge) resetConnectGate() chan struct{} {
+	bridge.connectGateMutex.Lock()
+	defer bridge.connectGateMutex.Unlock()
+	if bridge.codexConnectTimer != nil {
+		bridge.codexConnectTimer.Stop()
+		bridge.codexConnectTimer = nil
+	}
+	bridge.connectGateReady = make(chan struct{})
+	bridge.connectGateClosed = false
+	bridge.codexSubagentSeen = false
+	return bridge.connectGateReady
+}
+
+func (bridge *Bridge) stopCodexConnectTimer() {
+	bridge.connectGateMutex.Lock()
+	defer bridge.connectGateMutex.Unlock()
+	if bridge.codexConnectTimer != nil {
+		bridge.codexConnectTimer.Stop()
+		bridge.codexConnectTimer = nil
+	}
+}
+
+func (bridge *Bridge) releaseHubConnectGate() {
+	bridge.connectGateMutex.Lock()
+	defer bridge.connectGateMutex.Unlock()
+	if bridge.codexConnectTimer != nil {
+		bridge.codexConnectTimer.Stop()
+		bridge.codexConnectTimer = nil
+	}
+	if bridge.connectGateReady != nil && !bridge.connectGateClosed {
+		close(bridge.connectGateReady)
+		bridge.connectGateClosed = true
+	}
+}
+
+func (bridge *Bridge) scheduleCodexDelayedConnect() {
+	bridge.connectGateMutex.Lock()
+	defer bridge.connectGateMutex.Unlock()
+	if bridge.connectGateReady == nil || bridge.connectGateClosed || bridge.codexSubagentSeen {
+		return
+	}
+	if bridge.codexConnectTimer != nil {
+		return
+	}
+	delay := bridge.codexConnectDelay
+	if delay <= 0 {
+		delay = defaultCodexConnectDelay
+	}
+	bridge.codexConnectTimer = time.AfterFunc(delay, func() {
+		bridge.connectGateMutex.Lock()
+		defer bridge.connectGateMutex.Unlock()
+		bridge.codexConnectTimer = nil
+		if bridge.codexSubagentSeen {
+			return
+		}
+		if bridge.connectGateReady != nil && !bridge.connectGateClosed {
+			close(bridge.connectGateReady)
+			bridge.connectGateClosed = true
+		}
+	})
+}
+
+func (bridge *Bridge) noteCodexSubagentCheckpoint() {
+	bridge.connectGateMutex.Lock()
+	defer bridge.connectGateMutex.Unlock()
+	bridge.codexSubagentSeen = true
+	if bridge.codexConnectTimer != nil {
+		bridge.codexConnectTimer.Stop()
+		bridge.codexConnectTimer = nil
+	}
+}
+
+func (bridge *Bridge) isConnected() bool {
+	bridge.connectionMutex.Lock()
+	defer bridge.connectionMutex.Unlock()
+	return bridge.connection != nil
 }
 
 type closingReader struct {
@@ -397,6 +501,7 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 		Meta         map[string]json.RawMessage `json:"_meta"`
 	}
 	if json.Unmarshal(rawParameters, &payload) != nil {
+		bridge.releaseHubConnectGate()
 		return
 	}
 	name := strings.TrimSpace(payload.ClientInfo.Name)
@@ -419,8 +524,15 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 		bridge.mailRegistration.PushCapable = pushCapable
 		changed = true
 	}
+	effectiveHarness := bridge.mailRegistration.Harness
 	bridge.mailMutex.Unlock()
-	if changed {
+
+	if effectiveHarness == codexClientName {
+		bridge.scheduleCodexDelayedConnect()
+	} else {
+		bridge.releaseHubConnectGate()
+	}
+	if changed && bridge.isConnected() {
 		bridge.identifyMailbox(operationContext)
 	}
 }
@@ -449,6 +561,7 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 	bridge.toolMutex.Lock()
 	bridge.protocolServer = protocolServer
 	bridge.addTool(protocolServer, contractWatchTool())
+	bridge.addInboxCheckpointTool(protocolServer)
 	definitions := orchestrator.OrchestratorToolDefinitions()
 	if bridge.toolScopesKnown {
 		definitions = toolDefinitionsForScopes(bridge.toolScopes)
@@ -470,6 +583,7 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		tool.OutputSchema = definition.OutputSchema
 	}
 	protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		bridge.releaseHubConnectGate()
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
 		if rpcErr != nil {
@@ -491,7 +605,7 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 			Content:           []mcp.Content{&mcp.TextContent{Text: string(resultBytes)}},
 			StructuredContent: structured,
 		}
-		result.Content = bridge.appendCheckpointHint(result.Content, checkpoint)
+		result.Content = bridge.appendCheckpointHintWithContext(operationContext, result.Content, checkpoint)
 		result.Content = bridge.contracts.appendHints(result.Content)
 		return result, nil
 	})
@@ -599,9 +713,8 @@ func (bridge *Bridge) invokeTool(
 			if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.Handle != "" {
 				bridge.mailMutex.Lock()
 				bridge.mailRegistration.RequestedName = updated.Mailbox.Handle
-				mailboxCopy := cloneAgentMailbox(updated.Mailbox)
-				bridge.mailbox = &mailboxCopy
 				bridge.mailMutex.Unlock()
+				bridge.storeMailbox(updated.Mailbox)
 			}
 		}
 	case "set_status":
@@ -900,9 +1013,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	if err := json.Unmarshal(welcomePayload, &welcome); err != nil || welcome.Type != "welcome" {
 		return false
 	}
-	if welcome.Mailbox != nil {
-		bridge.storeMailbox(*welcome.Mailbox)
-	}
+	bridge.recordWelcomeCheckpointState(welcome)
 	bridge.applyToolScopes(welcome.Scopes)
 	bridge.receiveContractUpdate(welcome)
 
@@ -914,7 +1025,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	close(bridge.connected)
 	bridge.connectionMutex.Unlock()
 
-	if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable || (nowIdentified && !wasIdentified) {
+	if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable ||
+		latest.CheckpointHook != initialRegistration.CheckpointHook ||
+		(nowIdentified && !wasIdentified) {
 		go bridge.identifyMailbox(operationContext)
 	}
 	if reattach {
@@ -943,7 +1056,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 			bridge.receiveContractUpdate(message)
 		}
 		switch message.Type {
-		case "tool.result", "mail.identified":
+		case "tool.result", "mail.identified", "inbox.checkpoint", "inbox.hinted":
 			if message.Mailbox != nil {
 				bridge.storeMailbox(*message.Mailbox)
 			}
@@ -960,10 +1073,14 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 			}
 		case "doorbell":
 			if message.Doorbell != nil {
+				if message.Doorbell.ThreadID == protocol.LobbyThreadID {
+					bridge.markInboxPending()
+				}
 				bridge.emitDoorbellNotification(*message.Doorbell)
 			}
 		case "mail.received":
 			if message.Mail != nil {
+				bridge.markInboxPending()
 				bridge.emitMailNotification(*message.Mail)
 			}
 		case "attachment.replaced":
@@ -986,8 +1103,31 @@ func (bridge *Bridge) Mailbox() *protocol.AgentMailbox {
 
 func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	bridge.mailMutex.Lock()
+	changed := bridge.mailbox == nil ||
+		bridge.mailbox.ID != mailbox.ID ||
+		!slices.Equal(bridge.mailbox.Channels, mailbox.Channels)
 	copyValue := cloneAgentMailbox(mailbox)
 	bridge.mailbox = &copyValue
+	if changed {
+		bridge.checkpointPendingGeneration++
+	}
+	bridge.mailMutex.Unlock()
+}
+
+func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.OrchestratorServerMessage) {
+	bridge.mailMutex.Lock()
+	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
+	if welcome.Mailbox != nil {
+		copyValue := cloneAgentMailbox(*welcome.Mailbox)
+		bridge.mailbox = &copyValue
+	}
+	bridge.checkpointPendingGeneration++
+	bridge.mailMutex.Unlock()
+}
+
+func (bridge *Bridge) markInboxPending() {
+	bridge.mailMutex.Lock()
+	bridge.checkpointPendingGeneration++
 	bridge.mailMutex.Unlock()
 }
 
@@ -1061,15 +1201,25 @@ func (bridge *Bridge) snapshotMailRegistration() (protocol.ClientMailRegistratio
 	return bridge.mailRegistration, bridge.mailIdentified
 }
 
-func (bridge *Bridge) identifyMailbox(operationContext context.Context) {
+func (bridge *Bridge) identifyMailbox(operationContext context.Context) bool {
+	registration, _ := bridge.snapshotMailRegistration()
+	return bridge.identifyMailboxWithRegistration(operationContext, registration)
+}
+
+func (bridge *Bridge) identifyMailboxWithRegistration(
+	operationContext context.Context,
+	registration protocol.ClientMailRegistration,
+) bool {
+	if operationContext.Err() != nil {
+		return false
+	}
 	waitContext, cancelWait := context.WithTimeout(operationContext, 2*time.Second)
 	connection, err := bridge.awaitConnection(waitContext)
 	cancelWait()
-	if err != nil {
-		return
+	if err != nil || operationContext.Err() != nil {
+		return false
 	}
 
-	registration, _ := bridge.snapshotMailRegistration()
 	requestID := fmt.Sprintf("identify-%d", bridge.requestSequence.Add(1))
 	responseChannel := make(chan protocol.OrchestratorServerMessage, 1)
 
@@ -1092,21 +1242,25 @@ func (bridge *Bridge) identifyMailbox(operationContext context.Context) {
 		At:        time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
-		return
+		return false
 	}
 
-	writeContext, cancelWrite := context.WithTimeout(operationContext, 2*time.Second)
+	// Decouple WebSocket write context from caller deadlines so an expired
+	// hook timeout cannot tear down the shared session WebSocket.
+	writeContext, cancelWrite := context.WithTimeout(context.Background(), 2*time.Second)
 	writeErr := connection.Write(writeContext, websocket.MessageText, payloadBytes)
 	cancelWrite()
 	if writeErr != nil {
-		return
+		return false
 	}
 
 	awaitContext, cancelAwait := context.WithTimeout(operationContext, 2*time.Second)
 	defer cancelAwait()
 	select {
-	case <-responseChannel:
+	case response := <-responseChannel:
+		return response.Error == nil && response.Mailbox != nil
 	case <-awaitContext.Done():
+		return false
 	}
 }
 

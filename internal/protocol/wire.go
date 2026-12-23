@@ -238,6 +238,10 @@ type HubRPCResponse struct {
 	Error     *HubRPCError    `json:"error,omitempty"`
 }
 
+const (
+	ServerCapabilityInboxCheckpoint = "inbox.checkpoint"
+)
+
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.
 type OrchestratorClientMessage struct {
 	Type              string                  `json:"type"`
@@ -249,8 +253,16 @@ type OrchestratorClientMessage struct {
 	Tool              string                  `json:"tool,omitempty"`
 	Arguments         json.RawMessage         `json:"arguments,omitempty"`
 	IncludeCheckpoint bool                    `json:"includeCheckpoint,omitempty"`
+	Hint              *InboxHintReport        `json:"hint,omitempty"`
 	At                string                  `json:"at,omitempty"`
 	ContractWatches   *ContractWatchState     `json:"contractWatches,omitempty"`
+}
+
+type InboxHintReport struct {
+	MailboxID     string `json:"mailboxId"`
+	MailSequence  int64  `json:"mailSequence,omitempty"`
+	LobbySequence int64  `json:"lobbySequence,omitempty"`
+	Via           string `json:"via"`
 }
 
 type DoorbellNotification struct {
@@ -269,9 +281,11 @@ type InboxCheckpoint struct {
 	MailboxID          string `json:"mailboxId"`
 	MailCount          int    `json:"mailCount,omitempty"`
 	MailSequence       int64  `json:"mailSequence,omitempty"`
+	WakeMailSequence   int64  `json:"wakeMailSequence,omitempty"`
 	LobbyCount         int    `json:"lobbyCount,omitempty"`
 	FirstLobbySequence int64  `json:"firstLobbySequence,omitempty"`
 	LobbySequence      int64  `json:"lobbySequence,omitempty"`
+	WakeLobbySequence  int64  `json:"wakeLobbySequence,omitempty"`
 }
 
 type OrchestratorServerMessage struct {
@@ -282,6 +296,7 @@ type OrchestratorServerMessage struct {
 	SessionID       string                `json:"sessionId,omitempty"`
 	Mailbox         *AgentMailbox         `json:"mailbox,omitempty"`
 	Scopes          []string              `json:"scopes,omitempty"`
+	Capabilities    []string              `json:"capabilities,omitempty"`
 	RequestID       string                `json:"requestId,omitempty"`
 	Result          json.RawMessage       `json:"result,omitempty"`
 	Checkpoint      *InboxCheckpoint      `json:"checkpoint,omitempty"`

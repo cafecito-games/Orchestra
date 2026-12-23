@@ -324,8 +324,9 @@ func NewService(options ServiceOptions) (*Service, error) {
 			if mailbox.Kind != "mcp-session" {
 				continue
 			}
-			if mailbox.PushCapable {
+			if mailbox.PushCapable || mailbox.CheckpointHook {
 				mailbox.PushCapable = false
+				mailbox.CheckpointHook = false
 				state.Mailboxes[mailboxID] = mailbox
 			}
 			if mailbox.Status == "online" {
@@ -789,6 +790,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		SessionID:       sessionID,
 		Mailbox:         mailboxPointer,
 		Scopes:          service.toolNames(),
+		Capabilities:    []string{protocol.ServerCapabilityInboxCheckpoint},
 		At:              service.nowUTC(),
 	}
 	if registration.ContractWatches != nil {
@@ -842,6 +844,34 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 				Type: "pong",
 				At:   service.nowUTC(),
 			})
+		case "inbox.checkpoint":
+			requestID := message.RequestID
+			go func() {
+				checkpoint, checkpointErr := service.inboxCheckpointWithError(session)
+				response := protocol.OrchestratorServerMessage{
+					Type:       "inbox.checkpoint",
+					RequestID:  requestID,
+					Checkpoint: checkpoint,
+					At:         service.nowUTC(),
+				}
+				if checkpointErr != nil {
+					response.Error = toHubRPCError(checkpointErr)
+				}
+				_ = session.send(sessionContext, response)
+			}()
+		case "inbox.hinted":
+			hintErr := service.recordInboxHint(session, message.Hint)
+			if message.RequestID != "" {
+				response := protocol.OrchestratorServerMessage{
+					Type:      "inbox.hinted",
+					RequestID: message.RequestID,
+					At:        service.nowUTC(),
+				}
+				if hintErr != nil {
+					response.Error = toHubRPCError(hintErr)
+				}
+				_ = session.send(sessionContext, response)
+			}
 		case "mail.identify":
 			identifiedMailbox, identifyErr := service.RegisterClientMailbox(clientID, sessionID, message.Mail)
 			response := protocol.OrchestratorServerMessage{

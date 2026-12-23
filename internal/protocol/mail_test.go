@@ -232,4 +232,26 @@ func TestMailboxAndRegistrationJSONRoundTripAndBackwardCompatibility(t *testing.
 	require.NoError(t, json.Unmarshal(encodedLegacyRegistration, &legacyRegistrationMap))
 	assert.NotContains(t, legacyRegistrationMap, "repository")
 	assert.NotContains(t, legacyRegistrationMap, "branch")
+	assert.NotContains(t, legacyRegistrationMap, "checkpointHook")
+}
+
+func TestFormatDeliveryMode(t *testing.T) {
+	testCases := []struct {
+		mode     protocol.DeliveryMode
+		expected string
+	}{
+		{mode: protocol.DeliveryModeToolHook, expected: "tool_hook"},
+		{mode: protocol.DeliveryModeChannel, expected: "channel (unconfirmed)"},
+		{mode: protocol.DeliveryModeOrchestraCall, expected: "orchestra_call"},
+		{mode: protocol.DeliveryModeOffline, expected: "offline"},
+		{mode: protocol.DeliveryModeWakeTask, expected: "wake_task"},
+		{mode: protocol.DeliveryModeNotRequested, expected: "not_requested"},
+		{mode: "", expected: "unknown"},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(string(testCase.mode), func(t *testing.T) {
+			assert.Equal(t, testCase.expected, protocol.FormatDeliveryMode(testCase.mode))
+		})
+	}
 }

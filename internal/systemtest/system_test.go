@@ -766,7 +766,7 @@ func TestMultiNodeEndToEndSystem(t *testing.T) {
 	toolsListResponse := mcpSession.callRPC(t, "tools/list", map[string]any{})
 	toolsResult, _ := toolsListResponse["result"].(map[string]any)
 	listedTools, _ := toolsResult["tools"].([]any)
-	require.Len(t, listedTools, len(protocol.OrchestratorToolNames)+1) // watch_contract is stdio-only
+	require.Len(t, listedTools, len(protocol.OrchestratorToolNames)+2) // watch_contract and inbox_checkpoint are stdio-only
 
 	if !assert.Eventually(t, func() bool {
 		var inventory struct {

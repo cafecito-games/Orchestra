@@ -54,10 +54,72 @@ type SendMailInput struct {
 	Wake           *bool                      `json:"wake,omitempty"`
 }
 
+type MailIdentityResult struct {
+	Mailbox      protocol.AgentMailbox `json:"mailbox"`
+	DeliveryMode protocol.DeliveryMode `json:"deliveryMode"`
+	DeliveryHint string                `json:"deliveryHint,omitempty"`
+}
+
+func deliveryModeForMailbox(mailbox protocol.AgentMailbox, wakeRequested bool) protocol.DeliveryMode {
+	if !wakeRequested {
+		return protocol.DeliveryModeNotRequested
+	}
+	switch mailbox.Kind {
+	case "instance":
+		if isActiveMailboxStatus(mailbox.Status) {
+			return protocol.DeliveryModeWakeTask
+		}
+		return protocol.DeliveryModeOffline
+	case "mcp-session":
+		if mailbox.Status != "online" {
+			return protocol.DeliveryModeOffline
+		}
+		if mailbox.CheckpointHook {
+			return protocol.DeliveryModeToolHook
+		}
+		if mailbox.PushCapable {
+			return protocol.DeliveryModeChannel
+		}
+		return protocol.DeliveryModeOrchestraCall
+	default:
+		return protocol.DeliveryModeOffline
+	}
+}
+
+func mailIdentityResultForMailbox(mailbox protocol.AgentMailbox) MailIdentityResult {
+	mode := deliveryModeForMailbox(mailbox, true)
+	result := MailIdentityResult{
+		Mailbox:      mailbox,
+		DeliveryMode: mode,
+	}
+	if mailbox.Kind == "mcp-session" && (mode == protocol.DeliveryModeOrchestraCall || mode == protocol.DeliveryModeChannel) {
+		switch mailbox.Harness {
+		case "codex":
+			if mode == protocol.DeliveryModeChannel {
+				result.DeliveryHint = "Channel delivery is unconfirmed; run `orchestra mcp install --harness codex --checkpoint-hook`, restart Codex, and approve the hook with `/hooks` so unread mail and lobby mentions surface during long turns."
+			} else {
+				result.DeliveryHint = "Run `orchestra mcp install --harness codex --checkpoint-hook`, restart Codex, and approve the hook with `/hooks` so unread mail and lobby mentions surface during long turns."
+			}
+		case "claude":
+			if mode == protocol.DeliveryModeChannel {
+				result.DeliveryHint = "Channel delivery is unconfirmed; run `orchestra mcp install --harness claude --checkpoint-hook` and restart Claude Code so unread mail and lobby mentions surface during long turns."
+			} else {
+				result.DeliveryHint = "Run `orchestra mcp install --harness claude --checkpoint-hook` and restart Claude Code so unread mail and lobby mentions surface during long turns."
+			}
+		default:
+			if mode == protocol.DeliveryModeChannel {
+				result.DeliveryHint = "Channel delivery is unconfirmed."
+			}
+		}
+	}
+	return result
+}
+
 type SendMailResult struct {
-	Message   protocol.MailMessage  `json:"message"`
-	Recipient protocol.AgentMailbox `json:"recipient"`
-	Replayed  bool                  `json:"replayed"`
+	Message      protocol.MailMessage  `json:"message"`
+	Recipient    protocol.AgentMailbox `json:"recipient"`
+	DeliveryMode protocol.DeliveryMode `json:"deliveryMode,omitempty"`
+	Replayed     bool                  `json:"replayed"`
 }
 
 type ReadMailInput struct {
@@ -213,6 +275,7 @@ func (service *Service) DisconnectClientMailbox(sessionID string) {
 			if mailbox.Kind == "mcp-session" && mailbox.SessionID == sessionID && mailbox.Status == "online" {
 				mailbox.Status = "offline"
 				mailbox.PushCapable = false
+				mailbox.CheckpointHook = false
 				mailbox.LobbyOfflineAt = nowText
 				mailbox.UpdatedAt = nowText
 				mailbox.LastSeenAt = nowText
@@ -633,9 +696,10 @@ func (service *Service) SendMail(
 			recipient := state.Mailboxes[existingMessage.ToMailboxID]
 			recipient.UnreadCount = countUnreadMailForMailbox(state, recipient.ID)
 			result = SendMailResult{
-				Message:   existingMessage,
-				Recipient: recipient,
-				Replayed:  true,
+				Message:      existingMessage,
+				Recipient:    recipient,
+				DeliveryMode: existingMessage.DeliveryMode,
+				Replayed:     true,
 			}
 			return nil
 		}
@@ -695,6 +759,7 @@ func (service *Service) SendMail(
 			return conversationErr
 		}
 
+		deliveryMode := deliveryModeForMailbox(recipientMailbox, wakeRequested)
 		message := protocol.MailMessage{
 			ConversationID: conversationID,
 			ID:             protocol.NewIdentifier("mail"),
@@ -715,6 +780,7 @@ func (service *Service) SendMail(
 			Blocks:         normalizedBlocks,
 			ArtifactIDs:    slices.Clone(input.ArtifactIDs),
 			WakeRequested:  wakeRequested,
+			DeliveryMode:   deliveryMode,
 			Read:           false,
 			CreatedAt:      nowText,
 		}
@@ -761,9 +827,10 @@ func (service *Service) SendMail(
 		state.Mailboxes[recipientMailbox.ID] = recipientMailbox
 
 		result = SendMailResult{
-			Message:   message,
-			Recipient: recipientMailbox,
-			Replayed:  false,
+			Message:      message,
+			Recipient:    recipientMailbox,
+			DeliveryMode: deliveryMode,
+			Replayed:     false,
 		}
 
 		committedMessage := message
@@ -790,7 +857,7 @@ func (service *Service) SendMail(
 				activitylog.String("id", committedMessage.ID),
 				activitylog.String("from", committedMessage.FromAddress),
 				activitylog.String("to", committedMessage.ToAddress),
-				activitylog.String("subject", committedMessage.Subject),
+				activitylog.String("deliveryMode", string(committedMessage.DeliveryMode)),
 			)
 		})
 		return nil
@@ -1071,6 +1138,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 	repository := ""
 	branch := ""
 	pushCapable := false
+	checkpointHook := false
 	processID := 0
 	var droppedFields []string
 
@@ -1096,6 +1164,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 			droppedFields = append(droppedFields, "branch")
 		}
 		pushCapable = registration.PushCapable
+		checkpointHook = registration.CheckpointHook
 		processID = registration.ProcessID
 	}
 	if harnessSlug == "" && clientID != "" {
@@ -1181,6 +1250,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 		// lookups pass no registration and must preserve it.
 		if registration != nil || mutation != nil {
 			mailbox.PushCapable = pushCapable
+			mailbox.CheckpointHook = checkpointHook
 		}
 		if requestedName != "" && !mailbox.CustomHandle {
 			if targetHandle, targetHost, _, err := protocol.NormalizeRenameTarget(requestedName, mailbox.Host); err == nil {
@@ -1247,24 +1317,25 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 	}
 
 	mailbox := protocol.AgentMailbox{
-		ID:           mailboxID,
-		Address:      chosenHandle + "@" + chosenHost,
-		Handle:       chosenHandle,
-		Host:         chosenHost,
-		CustomHandle: customHandle,
-		Kind:         "mcp-session",
-		Status:       "online",
-		Harness:      harnessSlug,
-		Workspace:    workspace,
-		Repository:   repository,
-		Branch:       branch,
-		PushCapable:  pushCapable,
-		ClientID:     clientID,
-		SessionID:    sessionID,
-		UnreadCount:  0,
-		CreatedAt:    nowText,
-		UpdatedAt:    nowText,
-		LastSeenAt:   nowText,
+		ID:             mailboxID,
+		Address:        chosenHandle + "@" + chosenHost,
+		Handle:         chosenHandle,
+		Host:           chosenHost,
+		CustomHandle:   customHandle,
+		Kind:           "mcp-session",
+		Status:         "online",
+		Harness:        harnessSlug,
+		Workspace:      workspace,
+		Repository:     repository,
+		Branch:         branch,
+		PushCapable:    pushCapable,
+		CheckpointHook: checkpointHook,
+		ClientID:       clientID,
+		SessionID:      sessionID,
+		UnreadCount:    0,
+		CreatedAt:      nowText,
+		UpdatedAt:      nowText,
+		LastSeenAt:     nowText,
 	}
 	if protocol.IsLobbyMemberMailbox(mailbox) {
 		mailbox.Channels = buildLobbyChannels(repository)
