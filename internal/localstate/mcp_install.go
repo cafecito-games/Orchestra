@@ -176,7 +176,7 @@ func InstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, er
 		var hookStatus *CheckpointHookStatus
 		if options.CheckpointHook {
 			if descriptor.hasHook {
-				installedHook, hookErr := installCheckpointHook(descriptor.hookSpec, descriptor.label, versionProbe, options.DryRun)
+				installedHook, hookErr := installCheckpointHook(descriptor.hookSpec, descriptor.label, binaryPath, versionProbe, options.DryRun)
 				if hookErr != nil {
 					return nil, fmt.Errorf("configure %s checkpoint hook (%s): %w", descriptor.label, descriptor.hookSpec.configPath, hookErr)
 				}
@@ -348,6 +348,7 @@ func buildHarnessDescriptors(
 		return err == nil
 	}
 
+	antigravityHookSpec, antigravityHasHook := checkpointHookSpecForTarget(HarnessTargetAntigravity, homeDirectory)
 	claudeHookSpec, claudeHasHook := checkpointHookSpecForTarget(HarnessTargetClaude, homeDirectory)
 	codexHookSpec, codexHasHook := checkpointHookSpecForTarget(HarnessTargetCodex, homeDirectory)
 	openCodeHookSpec := openCodeCheckpointHookSpec(openCodeDirectory)
@@ -358,6 +359,8 @@ func buildHarnessDescriptors(
 			label:      "Antigravity",
 			configPath: antigravityPath,
 			detected:   pathExists(filepath.Join(homeDirectory, ".gemini")) || hasExecutable("agy"),
+			hasHook:    antigravityHasHook,
+			hookSpec:   antigravityHookSpec,
 			inspect:    func() (bool, string, []string, error) { return inspectStandardJSONMCP(antigravityPath) },
 			install: func(binaryPath string, arguments []string, dryRun bool) (bool, error) {
 				return installStandardJSONMCP(antigravityPath, binaryPath, arguments, dryRun)

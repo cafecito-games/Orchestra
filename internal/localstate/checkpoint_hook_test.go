@@ -58,7 +58,7 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 	}
 	assert.Equal(t, "would-configure", byTarget["codex"].CheckpointHook.Action)
 	assert.Equal(t, "would-configure", byTarget["claude"].CheckpointHook.Action)
-	assert.Equal(t, "unavailable", byTarget["antigravity"].CheckpointHook.Action)
+	assert.Equal(t, "skipped", byTarget["antigravity"].CheckpointHook.Action)
 	assert.Equal(t, "would-configure", byTarget["opencode"].CheckpointHook.Action)
 
 	// 2. Real install with no existing hook files creates exact hook JSON for both clients.
@@ -80,8 +80,8 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 	assert.Contains(t, byTarget["claude"].CheckpointHook.Notice, "Restart Claude Code")
 	assert.Equal(t, "configured", byTarget["opencode"].CheckpointHook.Action)
 	assert.Contains(t, byTarget["opencode"].CheckpointHook.Notice, "Restart OpenCode")
-	assert.Equal(t, "unavailable", byTarget["antigravity"].CheckpointHook.Action)
-	assert.True(t, byTarget["antigravity"].Configured, "unsupported harness keeps normal MCP entry")
+	assert.Equal(t, "skipped", byTarget["antigravity"].CheckpointHook.Action)
+	assert.True(t, byTarget["antigravity"].Configured, "harness with skipped hook keeps normal MCP entry")
 
 	// Verify exact Codex hooks.json content.
 	var codexDoc map[string]any
@@ -144,6 +144,10 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 			require.NotNil(t, entry.CheckpointHook)
 			assert.True(t, entry.CheckpointHook.Supported)
 			assert.True(t, entry.CheckpointHook.Configured)
+		case localstate.HarnessTargetAntigravity:
+			require.NotNil(t, entry.CheckpointHook)
+			assert.True(t, entry.CheckpointHook.Supported)
+			assert.False(t, entry.CheckpointHook.Configured)
 		default:
 			require.NotNil(t, entry.CheckpointHook)
 			assert.False(t, entry.CheckpointHook.Supported)

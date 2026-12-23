@@ -62,13 +62,14 @@ orchestra mcp install
 orchestra mcp status
 ```
 
-To surface unread direct mail and targeted lobby mentions during long **Codex**, **Claude Code**, or **OpenCode** turns that only run shell, patch, or other non-Orchestra tool calls, add the opt-in checkpoint hook/plugin:
+To surface unread direct mail and targeted lobby mentions during long **Antigravity**, **Codex**, **Claude Code**, or **OpenCode** turns that only run shell, patch, or other non-Orchestra tool calls, add the opt-in checkpoint hook/plugin:
 
 ```bash
 orchestra mcp install --checkpoint-hook
 orchestra mcp status
 ```
 
+- **Antigravity** (`>= 1.6.3`) writes an `"orchestra-checkpoint"` `PreInvocation` command entry to `~/.gemini/config/hooks.json` (preserving unrelated hooks). Restart Antigravity after installing. Each dedicated `agy` CLI bridge exposes an authenticated loopback IPC endpoint matched by host PID (`<= 2` hops) and `conversationId == rootConversationId`; subagents stay silent, and shared multi-conversation hosts (such as `agy server`, Agent View `/new`, or Antigravity App/IDE when multiple root conversations share one bridge) fail closed to `orchestra_call` until the bridge restarts.
 - **Codex** (`>= 0.148.0`) appends a `PostToolUse` `mcp_tool` entry to `~/.codex/hooks.json` (appended last so earlier user hook positions do not shift). Restart Codex and review/approve the hook with `/hooks`. Never bypass trust review.
 - **Claude Code** (`>= 2.1.357`) appends `PostToolUse` and `PostToolUseFailure` `mcp_tool` entries to `~/.claude/settings.json` (so failing shell commands also surface unread hints). Restart Claude Code after installing.
 - **OpenCode** (`>= 2.2.5`) writes a zero-dependency managed plugin at `~/.config/opencode/plugins/orchestra-inbox-checkpoint.js` (respecting `XDG_CONFIG_HOME`, preserving all other plugins and `opencode.json`). It listens to `tool.execute.after` and injects pending hints at the next `session.context` step boundary (including after failed tools), skips subagents (`session.parentID`), and fails closed when multiple top-level OpenCode sessions share one per-directory MCP bridge ambiguously. Restart OpenCode (or run `opencode service restart`) after installing.
@@ -380,7 +381,7 @@ Agents that support remote MCP natively can connect directly to `POST http://127
 ### How an agent receives updates
 
 - `send_mail`, lobby `post_room_message` (`notifiedMailboxes`), `get_mail_identity`, and `orchestra mail send` report an explicit `deliveryMode`:
-  - `tool_hook` — online session whose `inbox_checkpoint` tool hook has been observed; unread wake-enabled mail and targeted lobby mentions surface after the next completed tool call.
+  - `tool_hook` — online session whose checkpoint hook has been observed; unread wake-enabled mail and targeted lobby mentions surface after the next completed tool call (or before the next model call in Antigravity).
   - `channel` — online client reported `capabilities.experimental["claude/channel"]` with no hook observed; a best-effort push is attempted, but display is **unconfirmed**.
   - `orchestra_call` — online session with neither; unread hints surface on its next Orchestra tool call.
   - `offline` — no live session.

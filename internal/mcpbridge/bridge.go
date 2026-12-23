@@ -54,6 +54,8 @@ type Configuration struct {
 	MailHost                 string
 	Workspace                string
 	ProcessID                int
+	AntigravityBridgePID     int
+	AntigravityHookDir       string
 	HTTPClient               *http.Client
 	ConnectionFilePath       string
 	LegacyConnectionFilePath string
@@ -93,7 +95,14 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet := flag.NewFlagSet("orchestra mcp", flag.ContinueOnError)
 	flagSet.SetOutput(io.Discard)
 
-	configuration := Configuration{SubscriptionHome: localstate.HomeDirectory(rawLookupEnvironment)}
+	antigravityHookDir := localstate.ResolveAntigravityBridgeRegistryDir(rawLookupEnvironment)
+	if explicitHookDir, hasExplicit := lookupEnvironment(localstate.AntigravityHookDirEnvironmentVariable); hasExplicit && localstate.IsDisabledConnectionFilePath(explicitHookDir) {
+		antigravityHookDir = "none"
+	}
+	configuration := Configuration{
+		SubscriptionHome:   localstate.HomeDirectory(rawLookupEnvironment),
+		AntigravityHookDir: antigravityHookDir,
+	}
 	var configFileFlag string
 	var profileFlag string
 	var tlsCACert string
@@ -248,6 +257,8 @@ type Bridge struct {
 
 	inboxCheckpointTimeout time.Duration
 	beforeCommitCheckpoint func()
+	parentPIDFunc          func() int
+	antigravityHook        antigravityHookState
 
 	requestSequence atomic.Int64
 	pendingMutex    sync.Mutex
@@ -256,15 +267,18 @@ type Bridge struct {
 	attachedMutex   sync.Mutex
 	attachedThreads map[string]bool
 
-	mailMutex                   sync.RWMutex
-	mailRegistration            protocol.ClientMailRegistration
-	mailIdentified              bool
-	mailbox                     *protocol.AgentMailbox
-	lastHint                    protocol.InboxCheckpoint
-	checkpointPendingGeneration uint64
-	checkpointClearedGeneration uint64
-	hubSupportsCheckpoint       bool
-	openCodeSession             openCodeSessionState
+	mailMutex                     sync.RWMutex
+	mailRegistration              protocol.ClientMailRegistration
+	mailIdentified                bool
+	mailbox                       *protocol.AgentMailbox
+	lastHint                      protocol.InboxCheckpoint
+	checkpointPendingGeneration   uint64
+	checkpointClearedGeneration   uint64
+	hubSupportsCheckpoint         bool
+	openCodeSession               openCodeSessionState
+	antigravityRootConversationID string
+	antigravityMultiRoot          bool
+	antigravityRetractAttempts    int
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -320,6 +334,8 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 
 	connectGateReady := bridge.resetConnectGate()
 	defer bridge.stopCodexConnectTimer()
+	bridge.resetAntigravityHookState()
+	defer bridge.stopAntigravityCheckpointServer()
 
 	connectionDone := make(chan struct{})
 	go func() {
@@ -533,6 +549,9 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 	} else {
 		bridge.releaseHubConnectGate()
 	}
+	if protocol.NormalizeHarnessMailSlug(effectiveHarness) == "antigravity" {
+		bridge.ensureAntigravityCheckpointServer()
+	}
 	if changed && bridge.isConnected() {
 		bridge.identifyMailbox(operationContext)
 	}
@@ -587,6 +606,7 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		bridge.releaseHubConnectGate()
 		if request != nil && request.Params != nil {
 			bridge.observeOpenCodeToolSession(request.Params.Meta)
+			bridge.noteAntigravityToolMeta(request.Params.Meta)
 		}
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
@@ -655,9 +675,20 @@ func (bridge *Bridge) applyToolScopes(scopes []string) {
 	if bridge.protocolServer == nil {
 		return
 	}
-	bridge.protocolServer.RemoveTools(protocol.OrchestratorToolNames...)
-	for _, definition := range toolDefinitionsForScopes(scopes) {
+	definitions := toolDefinitionsForScopes(scopes)
+	allowed := make(map[string]bool, len(definitions))
+	for _, definition := range definitions {
+		allowed[definition.Name] = true
 		bridge.addTool(bridge.protocolServer, definition)
+	}
+	var disallowed []string
+	for _, name := range protocol.OrchestratorToolNames {
+		if !allowed[name] {
+			disallowed = append(disallowed, name)
+		}
+	}
+	if len(disallowed) > 0 {
+		bridge.protocolServer.RemoveTools(disallowed...)
 	}
 }
 
@@ -1106,6 +1137,7 @@ func (bridge *Bridge) Mailbox() *protocol.AgentMailbox {
 }
 
 func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
+	var clearRegistration *protocol.ClientMailRegistration
 	bridge.mailMutex.Lock()
 	changed := bridge.mailbox == nil ||
 		bridge.mailbox.ID != mailbox.ID ||
@@ -1115,7 +1147,16 @@ func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	if changed {
 		bridge.checkpointPendingGeneration++
 	}
+	if bridge.antigravityMultiRoot && mailbox.CheckpointHook && bridge.antigravityRetractAttempts < 2 {
+		bridge.antigravityRetractAttempts++
+		bridge.mailRegistration.CheckpointHook = false
+		copyReg := bridge.mailRegistration
+		clearRegistration = &copyReg
+	}
 	bridge.mailMutex.Unlock()
+	if clearRegistration != nil {
+		go bridge.clearAntigravityCheckpointHookOnHub(*clearRegistration)
+	}
 }
 
 func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.OrchestratorServerMessage) {

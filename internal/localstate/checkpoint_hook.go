@@ -57,6 +57,14 @@ type checkpointHookSpec struct {
 // definitions used by install, status, and uninstall.
 func checkpointHookSpecForTarget(target string, homeDirectory string) (checkpointHookSpec, bool) {
 	switch target {
+	case HarnessTargetAntigravity:
+		return checkpointHookSpec{
+			target:         HarnessTargetAntigravity,
+			binaryName:     "agy",
+			minimumVersion: CheckpointHookMinAntigravityVersion,
+			events:         []string{antigravityPreInvocationEvent},
+			configPath:     filepath.Join(homeDirectory, ".gemini", "config", "hooks.json"),
+		}, true
 	case HarnessTargetCodex:
 		return checkpointHookSpec{
 			target:         HarnessTargetCodex,
@@ -287,7 +295,10 @@ func validateHookEventArrays(document map[string]any, events []string) (map[stri
 }
 
 func inspectCheckpointHook(spec checkpointHookSpec) (*CheckpointHookStatus, error) {
-	if spec.target == HarnessTargetOpenCode {
+	switch spec.target {
+	case HarnessTargetAntigravity:
+		return inspectAntigravityCheckpointHook(spec)
+	case HarnessTargetOpenCode:
 		return inspectOpenCodeCheckpointHook(spec)
 	}
 	status := &CheckpointHookStatus{
@@ -340,7 +351,10 @@ func validateCheckpointHookBeforeInstall(
 	spec checkpointHookSpec,
 	versionProbe func(target string, binaryName string) (string, error),
 ) error {
-	if spec.target == HarnessTargetOpenCode {
+	switch spec.target {
+	case HarnessTargetAntigravity:
+		return validateAntigravityCheckpointHookBeforeInstall(spec, versionProbe)
+	case HarnessTargetOpenCode:
 		return validateOpenCodeCheckpointHookBeforeInstall(spec, versionProbe)
 	}
 	minimumSemver, _ := parseClientSemver(spec.minimumVersion)
@@ -366,10 +380,14 @@ func validateCheckpointHookBeforeInstall(
 func installCheckpointHook(
 	spec checkpointHookSpec,
 	label string,
+	binaryPath string,
 	versionProbe func(target string, binaryName string) (string, error),
 	dryRun bool,
 ) (*CheckpointHookStatus, error) {
-	if spec.target == HarnessTargetOpenCode {
+	switch spec.target {
+	case HarnessTargetAntigravity:
+		return installAntigravityCheckpointHook(spec, label, binaryPath, versionProbe, dryRun)
+	case HarnessTargetOpenCode:
 		return installOpenCodeCheckpointHook(spec, label, versionProbe, dryRun)
 	}
 	status := &CheckpointHookStatus{
@@ -477,7 +495,10 @@ func installCheckpointHook(
 }
 
 func uninstallCheckpointHook(spec checkpointHookSpec, dryRun bool) (*CheckpointHookStatus, error) {
-	if spec.target == HarnessTargetOpenCode {
+	switch spec.target {
+	case HarnessTargetAntigravity:
+		return uninstallAntigravityCheckpointHook(spec, dryRun)
+	case HarnessTargetOpenCode:
 		return uninstallOpenCodeCheckpointHook(spec, dryRun)
 	}
 	status := &CheckpointHookStatus{

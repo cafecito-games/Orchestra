@@ -43,7 +43,7 @@ func runMCPInstall(
 	flagSet.Var(&harnessTargets, "harness", "Target harness: all, antigravity, claude, codex, or opencode (repeatable)")
 	binaryPath := flagSet.String("binary", "", "Explicit path to the orchestra binary (defaults to current executable)")
 	mailName := flagSet.String("name", "", "Optional fixed agent mail handle passed to `orchestra mcp --name`")
-	checkpointHook := flagSet.Bool("checkpoint-hook", false, "Install opt-in inbox_checkpoint hooks or plugins for supported harnesses")
+	checkpointHook := flagSet.Bool("checkpoint-hook", false, "Install opt-in inbox checkpoint hooks or plugins for supported harnesses (Antigravity, Codex, Claude Code, and OpenCode)")
 	dryRun := flagSet.Bool("dry-run", false, "Preview configuration changes without modifying files")
 	asJSON := flagSet.Bool("json", false, "Format result as JSON")
 
