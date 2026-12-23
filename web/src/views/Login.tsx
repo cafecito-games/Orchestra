@@ -1,10 +1,10 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { setToken } from "../api";
+import { setAuthRejection, setToken } from "../api";
 import type { Health } from "../types";
 import { SparkIcon } from "../components/Icons";
 
-export function Login({ health }: { health: Health | null }) {
+export function Login({ health, rejection = "" }: { health: Health | null; rejection?: string }) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -44,9 +44,16 @@ export function Login({ health }: { health: Health | null }) {
         </div>
 
         {tailscale ? (
-          <div className="login-error">
-            This {relay ? "relay" : "master"} runs in Tailscale auth mode. The browser console requires token auth — restart
-            with <code>--auth token</code> to use it.
+          <div className="login-body">
+            <div className="login-error">{rejection}</div>
+            <div className="login-hint">
+              This {relay ? "relay" : "master"} admits devices by their Tailscale identity. Open the console from a
+              device allowed by <code>--tailscale-allow-user</code> or <code>--tailscale-allow-tag</code>, using the{" "}
+              {relay ? "relay" : "master"}'s own Tailscale address.
+            </div>
+            <button className="btn primary" type="button" onClick={() => setAuthRejection("")} style={{ justifyContent: "center" }}>
+              Retry
+            </button>
           </div>
         ) : (
           <form className="login-body" onSubmit={submit}>

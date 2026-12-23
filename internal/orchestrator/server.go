@@ -528,8 +528,8 @@ func (service *Service) authorizeRequest(request *http.Request) (AuthContext, bo
 	}
 
 	if service.tailscaleVerifier != nil {
-		if tailscaleauth.IsBrowserRequest(request) {
-			return AuthContext{}, false, "browser-origin requests are not permitted in tailscale auth mode"
+		if err := service.tailscaleVerifier.ValidateRequestOrigin(request); err != nil {
+			return AuthContext{}, false, err.Error()
 		}
 		if tailscaleauth.IsProxiedOrFunnelRequest(request) {
 			return AuthContext{}, false, "proxied or Tailscale Funnel requests are not permitted in tailscale auth mode"
@@ -1767,8 +1767,8 @@ func (service *Service) handleAPIArtifactSubroutes(writer http.ResponseWriter, r
 		return
 	}
 	if service.tailscaleVerifier != nil {
-		if tailscaleauth.IsBrowserRequest(request) {
-			writeJSONError(writer, http.StatusUnauthorized, "unauthorized", "browser-origin requests are not permitted in tailscale auth mode")
+		if err := service.tailscaleVerifier.ValidateRequestOrigin(request); err != nil {
+			writeJSONError(writer, http.StatusUnauthorized, "unauthorized", err.Error())
 			return
 		}
 		if tailscaleauth.IsProxiedOrFunnelRequest(request) {

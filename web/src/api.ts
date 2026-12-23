@@ -43,6 +43,41 @@ export function subscribeToken(listener: (value: string) => void): () => void {
   };
 }
 
+// The reason the server gave for its most recent 401. Tokenless auth modes
+// have no token to clear, so this is what tells the App that access was denied.
+let authRejection = "";
+const rejectionListeners = new Set<(value: string) => void>();
+
+export function getAuthRejection(): string {
+  return authRejection;
+}
+
+export function setAuthRejection(value: string): void {
+  if (authRejection === value) return;
+  authRejection = value;
+  rejectionListeners.forEach((listener) => listener(authRejection));
+}
+
+export function subscribeAuthRejection(listener: (value: string) => void): () => void {
+  rejectionListeners.add(listener);
+  return () => {
+    rejectionListeners.delete(listener);
+  };
+}
+
+async function rejectUnauthorized(response: Response): Promise<never> {
+  let reason = "";
+  try {
+    const parsed = (await response.json()) as { error?: { message?: string } };
+    reason = parsed?.error?.message ?? "";
+  } catch {
+    // Fall back to the generic reason below.
+  }
+  setToken("");
+  setAuthRejection(reason || "The server rejected this request as unauthorized.");
+  throw new AuthError();
+}
+
 export function authHeaders(): HeadersInit {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
@@ -76,8 +111,7 @@ export async function api<T>(path: string, options: ApiOptions = {}): Promise<T>
   }
 
   if (response.status === 401) {
-    setToken("");
-    throw new AuthError();
+    await rejectUnauthorized(response);
   }
 
   const text = await response.text();
@@ -160,8 +194,7 @@ export async function fetchArtifactBlob(
     throw new Error("Network error — is Orchestra reachable?");
   }
   if (response.status === 401) {
-    setToken("");
-    throw new AuthError();
+    await rejectUnauthorized(response);
   }
   if (!response.ok) {
     throw new Error(await extractErrorMessage(response));

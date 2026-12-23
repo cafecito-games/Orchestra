@@ -1,7 +1,8 @@
 // Package tailscaleauth verifies Tailscale peer identities via the local
 // Tailscale daemon (`tailscale status --json` and `tailscale whois --json`),
-// enforces Tailscale/loopback bind confinement, and blocks browser-origin
-// requests to prevent cross-site request forgery and DNS rebinding.
+// enforces Tailscale/loopback bind confinement, and admits browser requests
+// only from pages the listener itself served, to prevent cross-site request
+// forgery and DNS rebinding.
 package tailscaleauth
 
 import (
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -92,23 +94,75 @@ func ValidateListenAddress(listenAddress string, selfIPs []netip.Addr) error {
 	return nil
 }
 
-// IsBrowserRequest detects browser-originated HTTP or WebSocket requests via
-// Origin and Sec-Fetch-* headers so web pages cannot issue cross-site or
-// DNS-rebound requests against a tokenless Tailscale listener.
-func IsBrowserRequest(request *http.Request) bool {
+// ValidateRequestOrigin admits a request only when it is addressed to one of
+// this machine's own Tailscale or loopback names and, if it carries browser
+// headers, was issued by a page served from that same origin. The Host check
+// defeats DNS rebinding, which a browser cannot distinguish from a same-origin
+// request; the Origin and Sec-Fetch-Site checks defeat cross-site forgery.
+func (verifier *Verifier) ValidateRequestOrigin(request *http.Request) error {
+	if verifier == nil {
+		return errors.New("tailscale verifier is not initialized")
+	}
 	if request == nil {
+		return errors.New("missing request")
+	}
+	if !verifier.isOwnHost(request.Host) {
+		return fmt.Errorf("request host %q is not one of this machine's Tailscale or loopback addresses", request.Host)
+	}
+	if origin := strings.TrimSpace(request.Header.Get("Origin")); origin != "" && !originMatchesRequest(origin, request) {
+		return errors.New("cross-site browser-origin requests are not permitted in tailscale auth mode")
+	}
+	switch strings.ToLower(strings.TrimSpace(request.Header.Get("Sec-Fetch-Site"))) {
+	case "", "same-origin", "none":
+		return nil
+	default:
+		return errors.New("cross-site browser-origin requests are not permitted in tailscale auth mode")
+	}
+}
+
+func (verifier *Verifier) isOwnHost(hostHeader string) bool {
+	host := hostWithoutPort(hostHeader)
+	if host == "" {
 		return false
 	}
-	if strings.TrimSpace(request.Header.Get("Origin")) != "" {
+	if address, err := netip.ParseAddr(host); err == nil {
+		unmapped := address.Unmap()
+		return unmapped.IsLoopback() || slices.Contains(verifier.self.TailscaleIPs, unmapped)
+	}
+	if host == "localhost" {
 		return true
 	}
-	if strings.TrimSpace(request.Header.Get("Sec-Fetch-Site")) != "" {
-		return true
-	}
-	if strings.TrimSpace(request.Header.Get("Sec-Fetch-Mode")) != "" {
-		return true
+	dnsName := strings.ToLower(strings.TrimSuffix(verifier.self.DNSName, "."))
+	shortName, _, _ := strings.Cut(dnsName, ".")
+	for _, ownName := range []string{dnsName, shortName, strings.ToLower(verifier.self.HostName)} {
+		if ownName != "" && host == ownName {
+			return true
+		}
 	}
 	return false
+}
+
+// hostWithoutPort lowercases a Host header value and strips its port, IPv6
+// brackets, and trailing root dot.
+func hostWithoutPort(hostHeader string) string {
+	host := strings.ToLower(strings.TrimSpace(hostHeader))
+	if splitHost, _, err := net.SplitHostPort(host); err == nil {
+		host = splitHost
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return strings.TrimSuffix(host, ".")
+}
+
+func originMatchesRequest(origin string, request *http.Request) bool {
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	expectedScheme := "http"
+	if request.TLS != nil {
+		expectedScheme = "https"
+	}
+	return strings.EqualFold(parsed.Scheme, expectedScheme) && strings.EqualFold(parsed.Host, strings.TrimSpace(request.Host))
 }
 
 // IsProxiedOrFunnelRequest detects HTTP reverse-proxy or Tailscale Funnel
@@ -279,8 +333,8 @@ func (verifier *Verifier) AuthorizeHTTPRequest(request *http.Request) (PeerIdent
 	if verifier == nil {
 		return PeerIdentity{}, errors.New("tailscale verifier is not initialized")
 	}
-	if IsBrowserRequest(request) {
-		return PeerIdentity{}, errors.New("browser-origin requests are not permitted in tailscale auth mode")
+	if err := verifier.ValidateRequestOrigin(request); err != nil {
+		return PeerIdentity{}, err
 	}
 	if IsProxiedOrFunnelRequest(request) {
 		return PeerIdentity{}, errors.New("proxied or Tailscale Funnel requests are not permitted in tailscale auth mode")
