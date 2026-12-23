@@ -106,6 +106,12 @@ func mailIdentityResultForMailbox(mailbox protocol.AgentMailbox) MailIdentityRes
 			} else {
 				result.DeliveryHint = "Run `orchestra mcp install --harness claude --checkpoint-hook` and restart Claude Code so unread mail and lobby mentions surface during long turns."
 			}
+		case "opencode":
+			if mode == protocol.DeliveryModeChannel {
+				result.DeliveryHint = "Channel delivery is unconfirmed; run `orchestra mcp install --harness opencode --checkpoint-hook` and restart OpenCode so unread mail and lobby mentions surface during long turns."
+			} else {
+				result.DeliveryHint = "Run `orchestra mcp install --harness opencode --checkpoint-hook` and restart OpenCode so unread mail and lobby mentions surface during long turns."
+			}
 		default:
 			if mode == protocol.DeliveryModeChannel {
 				result.DeliveryHint = "Channel delivery is unconfirmed."

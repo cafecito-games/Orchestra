@@ -350,6 +350,7 @@ func buildHarnessDescriptors(
 
 	claudeHookSpec, claudeHasHook := checkpointHookSpecForTarget(HarnessTargetClaude, homeDirectory)
 	codexHookSpec, codexHasHook := checkpointHookSpecForTarget(HarnessTargetCodex, homeDirectory)
+	openCodeHookSpec := openCodeCheckpointHookSpec(openCodeDirectory)
 
 	return []harnessDescriptor{
 		{
@@ -400,6 +401,8 @@ func buildHarnessDescriptors(
 			label:      "OpenCode",
 			configPath: openCodePath,
 			detected:   pathExists(openCodeDirectory) || hasExecutable("opencode"),
+			hasHook:    true,
+			hookSpec:   openCodeHookSpec,
 			inspect:    func() (bool, string, []string, error) { return inspectOpenCodeJSONMCP(openCodePath) },
 			install: func(binaryPath string, arguments []string, dryRun bool) (bool, error) {
 				return installOpenCodeJSONMCP(openCodePath, binaryPath, arguments, dryRun)

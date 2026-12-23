@@ -404,6 +404,39 @@ func TestDeliveryMode_SendMailLobbyReplayAndIdentityHints(t *testing.T) {
 	assert.Equal(t, protocol.DeliveryModeChannel, claudeChanID.DeliveryMode)
 	assert.Contains(t, claudeChanID.DeliveryHint, "unconfirmed")
 	assert.Contains(t, claudeChanID.DeliveryHint, "orchestra mcp install --harness claude --checkpoint-hook")
+
+	_, err = service.RegisterClientMailbox("client-opencode-orch", "sess-opencode-orch", &protocol.ClientMailRegistration{
+		RequestedName: "ocor",
+		Host:          "work",
+		Harness:       "opencode",
+	})
+	require.NoError(t, err)
+	openCodeOrchID := checkIdentity(CallerIdentity{Kind: "orchestrator-client", ClientID: "client-opencode-orch", SessionID: "sess-opencode-orch"})
+	assert.Equal(t, protocol.DeliveryModeOrchestraCall, openCodeOrchID.DeliveryMode)
+	assert.Contains(t, openCodeOrchID.DeliveryHint, "orchestra mcp install --harness opencode --checkpoint-hook")
+
+	_, err = service.RegisterClientMailbox("client-opencode-chan", "sess-opencode-chan", &protocol.ClientMailRegistration{
+		RequestedName: "occh",
+		Host:          "work",
+		Harness:       "opencode",
+		PushCapable:   true,
+	})
+	require.NoError(t, err)
+	openCodeChanID := checkIdentity(CallerIdentity{Kind: "orchestrator-client", ClientID: "client-opencode-chan", SessionID: "sess-opencode-chan"})
+	assert.Equal(t, protocol.DeliveryModeChannel, openCodeChanID.DeliveryMode)
+	assert.Contains(t, openCodeChanID.DeliveryHint, "unconfirmed")
+	assert.Contains(t, openCodeChanID.DeliveryHint, "orchestra mcp install --harness opencode --checkpoint-hook")
+
+	_, err = service.RegisterClientMailbox("client-opencode-hook", "sess-opencode-hook", &protocol.ClientMailRegistration{
+		RequestedName:  "ochk",
+		Host:           "work",
+		Harness:        "opencode",
+		CheckpointHook: true,
+	})
+	require.NoError(t, err)
+	openCodeHookID := checkIdentity(CallerIdentity{Kind: "orchestrator-client", ClientID: "client-opencode-hook", SessionID: "sess-opencode-hook"})
+	assert.Equal(t, protocol.DeliveryModeToolHook, openCodeHookID.DeliveryMode)
+	assert.Empty(t, openCodeHookID.DeliveryHint)
 }
 
 func TestRecordInboxHint_OwnershipOnceOnlyAndNoSubjectOrBodyLogged(t *testing.T) {

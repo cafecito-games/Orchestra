@@ -25,6 +25,8 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 			return "codex-cli 0.148.0", nil
 		case localstate.HarnessTargetClaude:
 			return "2.1.357 (Claude Code)", nil
+		case localstate.HarnessTargetOpenCode:
+			return "opencode v2.2.5", nil
 		default:
 			return "", errors.New("unsupported")
 		}
@@ -57,7 +59,7 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 	assert.Equal(t, "would-configure", byTarget["codex"].CheckpointHook.Action)
 	assert.Equal(t, "would-configure", byTarget["claude"].CheckpointHook.Action)
 	assert.Equal(t, "unavailable", byTarget["antigravity"].CheckpointHook.Action)
-	assert.Equal(t, "unavailable", byTarget["opencode"].CheckpointHook.Action)
+	assert.Equal(t, "would-configure", byTarget["opencode"].CheckpointHook.Action)
 
 	// 2. Real install with no existing hook files creates exact hook JSON for both clients.
 	installed, err := localstate.InstallHarnessMCPConfigs(localstate.MCPInstallOptions{
@@ -76,6 +78,8 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 	assert.Contains(t, byTarget["codex"].CheckpointHook.Notice, "/hooks")
 	assert.Equal(t, "configured", byTarget["claude"].CheckpointHook.Action)
 	assert.Contains(t, byTarget["claude"].CheckpointHook.Notice, "Restart Claude Code")
+	assert.Equal(t, "configured", byTarget["opencode"].CheckpointHook.Action)
+	assert.Contains(t, byTarget["opencode"].CheckpointHook.Notice, "Restart OpenCode")
 	assert.Equal(t, "unavailable", byTarget["antigravity"].CheckpointHook.Action)
 	assert.True(t, byTarget["antigravity"].Configured, "unsupported harness keeps normal MCP entry")
 
@@ -136,7 +140,7 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 	require.NoError(t, err)
 	for _, entry := range statuses {
 		switch entry.Target {
-		case localstate.HarnessTargetCodex, localstate.HarnessTargetClaude:
+		case localstate.HarnessTargetCodex, localstate.HarnessTargetClaude, localstate.HarnessTargetOpenCode:
 			require.NotNil(t, entry.CheckpointHook)
 			assert.True(t, entry.CheckpointHook.Supported)
 			assert.True(t, entry.CheckpointHook.Configured)

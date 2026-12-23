@@ -27,20 +27,22 @@ orchestra mcp status
 
 Other targets are `claude`, `antigravity` and `opencode`. Omitting the target configures detected harnesses. Restart the client or its MCP server. Start the stdio bridge in the intended Git worktree. Confirm `get_mail_identity` shows the expected checkout and use `list_mailboxes` to verify peer visibility.
 
-### Enable mid-turn checkpoint hooks (Codex and Claude Code)
+### Enable mid-turn checkpoint hooks (Codex, Claude Code, and OpenCode)
 
-By default, unread hints surface only on Orchestra tool calls (`orchestra_call`), and declared `channel` pushes are unconfirmed. To surface unread direct mail and targeted lobby mentions during long Codex or Claude Code turns that run only shell, patch, or non-Orchestra tools, install the opt-in checkpoint hook:
+By default, unread hints surface only on Orchestra tool calls (`orchestra_call`), and declared `channel` pushes are unconfirmed. To surface unread direct mail and targeted lobby mentions during long Codex, Claude Code, or OpenCode turns that run only shell, patch, or non-Orchestra tools, install the opt-in checkpoint hook/plugin:
 
 ```sh
 orchestra mcp install --harness codex --checkpoint-hook
 orchestra mcp install --harness claude --checkpoint-hook
+orchestra mcp install --harness opencode --checkpoint-hook
 orchestra mcp status
 ```
 
 - **Codex** (`>= 0.148.0`): appends a `PostToolUse` `mcp_tool` hook last in `~/.codex/hooks.json` so existing hook indices stay intact. Restart Codex and approve the hook through `/hooks` (never bypass trust review). Enabling the hook causes Codex subagents to start an extra `orchestra mcp` process; the bridge delays hub registration so subagent checkpoints return empty text and create no ghost mailbox or lobby presence unless the subagent calls Orchestra directly.
 - **Claude Code** (`>= 2.1.357`): appends `PostToolUse` and `PostToolUseFailure` `mcp_tool` hooks in `~/.claude/settings.json` so failing shell commands also surface hints. Restart Claude Code.
-- **Limits**: hooks fire only after a tool call finishes, so a running command is never interrupted; mail arriving after the last tool call of a turn waits until the next tool call (no `Stop` hook is installed); and `wake: false` messages wait for the next ordinary Orchestra call.
-- `orchestra mcp status` reports whether the hook is configured, not whether Codex trusts it. `orchestra mcp uninstall` removes only the Orchestra handler and warns if removing a Codex group shifted later groups that may need re-review via `/hooks`.
+- **OpenCode** (`>= 2.2.5`): installs a managed zero-dependency plugin at `~/.config/opencode/plugins/orchestra-inbox-checkpoint.js` (respecting `XDG_CONFIG_HOME`, preserving all other plugins). It injects pending hints at the next `session.context` step boundary after any completed or failed tool call, skips subagents (`parentID`), and fails closed (reverting to `orchestra_call`) when multiple top-level sessions share one per-directory bridge ambiguously. Restart OpenCode (or run `opencode service restart`).
+- **Limits**: hooks/plugins fire only after a tool call finishes, so a running command is never interrupted; mail arriving after the last tool call of a turn waits until the next tool call (no `Stop` hook is installed); and `wake: false` messages wait for the next ordinary Orchestra call.
+- `orchestra mcp status` reports whether the hook/plugin is configured, not whether Codex trusts it. `orchestra mcp uninstall` removes only the Orchestra handler or managed plugin file and warns if removing a Codex group shifted later groups that may need re-review via `/hooks`.
 
 A local `orchestra mcp` discovers the hub automatically. For a remote hub, use the approved `--endpoint` and supply credentials through the harness's private environment, such as `ORCHESTRA_TOKEN` for bearer authentication. Keep host settings in `~/.orchestra/config.toml`. Do not put endpoints, secrets or commands in subscription files. Direct HTTP MCP clients lack the stdio bridge's Git discovery, subscription loading and `watch_contract` tool.
 

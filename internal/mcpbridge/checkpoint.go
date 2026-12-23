@@ -22,10 +22,11 @@ const (
 )
 
 type inboxCheckpointInput struct {
-	Client    string  `json:"client"`
-	Event     string  `json:"event"`
-	SessionID *string `json:"sessionId"`
-	AgentID   *string `json:"agentId"`
+	Client          string  `json:"client"`
+	Event           string  `json:"event"`
+	SessionID       *string `json:"sessionId"`
+	AgentID         *string `json:"agentId"`
+	ParentSessionID *string `json:"parentSessionId"`
 }
 
 type checkpointHookResponse struct {
@@ -57,16 +58,17 @@ func emptyCheckpointToolResult() *mcp.CallToolResult {
 func inboxCheckpointTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name:        "inbox_checkpoint",
-		Description: "Internal hook checkpoint for Codex and Claude Code tool hooks. Returns unread mail or targeted lobby hint JSON when pending, or empty text otherwise.",
+		Description: "Internal hook checkpoint for Codex, Claude Code, and OpenCode tool hooks/plugins. Returns unread mail or targeted lobby hint JSON when pending, or empty text otherwise.",
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
 			"required":             []string{"client", "event"},
 			"properties": map[string]any{
-				"client":    map[string]any{"type": "string", "enum": []string{checkpointClientCodex, checkpointClientClaude}},
-				"event":     map[string]any{"type": "string", "enum": []string{checkpointEventPostToolUse, checkpointEventPostToolFail}},
-				"sessionId": map[string]any{"type": "string"},
-				"agentId":   map[string]any{"type": "string"},
+				"client":          map[string]any{"type": "string", "enum": []string{checkpointClientCodex, checkpointClientClaude, checkpointClientOpenCode}},
+				"event":           map[string]any{"type": "string", "enum": []string{checkpointEventPostToolUse, checkpointEventPostToolFail, checkpointEventSessionContext}},
+				"sessionId":       map[string]any{"type": "string"},
+				"agentId":         map[string]any{"type": "string"},
+				"parentSessionId": map[string]any{"type": "string"},
 			},
 		},
 	}
@@ -108,6 +110,12 @@ func validateInboxCheckpointCall(rawArguments json.RawMessage, meta mcp.Meta) (c
 			return checkpointClientClaude, input.Event, true, true
 		}
 		return checkpointClientClaude, input.Event, false, true
+	case checkpointClientOpenCode:
+		isSubagent, valid := validateOpenCodeInboxCheckpoint(input, meta)
+		if !valid {
+			return "", "", false, false
+		}
+		return checkpointClientOpenCode, input.Event, isSubagent, true
 	default:
 		return "", "", false, false
 	}
@@ -129,10 +137,25 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		return emptyCheckpointToolResult(), nil
 	}
 	if isSubagent {
-		if client == checkpointClientCodex {
+		switch client {
+		case checkpointClientCodex:
 			bridge.noteCodexSubagentCheckpoint()
+		case checkpointClientOpenCode:
+			bridge.noteOpenCodeSubagentSession(openCodeMetaSessionID(request.Params.Meta))
 		}
 		return emptyCheckpointToolResult(), nil
+	}
+
+	openCodeSessionID := ""
+	if client == checkpointClientOpenCode {
+		openCodeSessionID = openCodeMetaSessionID(request.Params.Meta)
+		allowed, clearHubHook := bridge.authorizeOpenCodeCheckpointSession(openCodeSessionID)
+		if clearHubHook {
+			go bridge.clearOpenCodeCheckpointHook()
+		}
+		if !allowed {
+			return emptyCheckpointToolResult(), nil
+		}
 	}
 
 	bridge.releaseHubConnectGate()
@@ -156,10 +179,19 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	bridge.mailMutex.Unlock()
 
 	if needIdentify {
-		if bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook) {
-			bridge.mailMutex.Lock()
+		identified := bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook)
+		retractHook := false
+		bridge.mailMutex.Lock()
+		if openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID) {
+			bridge.mailRegistration.CheckpointHook = false
+			retractHook = true
+		} else if identified {
 			bridge.mailRegistration.CheckpointHook = true
-			bridge.mailMutex.Unlock()
+		}
+		bridge.mailMutex.Unlock()
+		if retractHook {
+			go bridge.clearOpenCodeCheckpointHook()
+			return emptyCheckpointToolResult(), nil
 		}
 		if checkpointContext.Err() != nil || operationContext.Err() != nil {
 			return emptyCheckpointToolResult(), nil
@@ -167,7 +199,7 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 
 	bridge.mailMutex.Lock()
-	if !bridge.hubSupportsCheckpoint {
+	if !bridge.hubSupportsCheckpoint || (openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID)) {
 		bridge.mailMutex.Unlock()
 		return emptyCheckpointToolResult(), nil
 	}
@@ -191,6 +223,10 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	// Preview and marshal before committing cursor or pending generation so a
 	// cancellation or marshal failure cannot permanently drop a hint.
 	bridge.mailMutex.Lock()
+	if openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID) {
+		bridge.mailMutex.Unlock()
+		return emptyCheckpointToolResult(), nil
+	}
 	currentMailboxID := ""
 	if bridge.mailbox != nil {
 		currentMailboxID = bridge.mailbox.ID
@@ -229,7 +265,7 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 	}
 
 	bridge.mailMutex.Lock()
-	if operationContext.Err() != nil {
+	if operationContext.Err() != nil || (openCodeSessionID != "" && !bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID)) {
 		bridge.mailMutex.Unlock()
 		return emptyCheckpointToolResult(), nil
 	}

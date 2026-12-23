@@ -264,6 +264,7 @@ type Bridge struct {
 	checkpointPendingGeneration uint64
 	checkpointClearedGeneration uint64
 	hubSupportsCheckpoint       bool
+	openCodeSession             openCodeSessionState
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -584,6 +585,9 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 	}
 	protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		bridge.releaseHubConnectGate()
+		if request != nil && request.Params != nil {
+			bridge.observeOpenCodeToolSession(request.Params.Meta)
+		}
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
 		if rpcErr != nil {
