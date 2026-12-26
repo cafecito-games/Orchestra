@@ -273,6 +273,12 @@ func (connection operatorConnectionFlags) requestJSONWithTimeout(
 		return err
 	}
 
+	// A custom TLS client owns a private transport. Followers issue one request
+	// per poll, so release its connection instead of leaving one behind each time.
+	if httpClient.Transport != nil {
+		defer httpClient.CloseIdleConnections()
+	}
+
 	request, err := http.NewRequestWithContext(operationContext, method, targetURL, bodyReader)
 	if err != nil {
 		return err

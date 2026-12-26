@@ -149,6 +149,9 @@ type ReadMailResult struct {
 	Mailbox  protocol.AgentMailbox  `json:"mailbox"`
 	Messages []protocol.MailMessage `json:"messages"`
 	HasMore  bool                   `json:"hasMore"`
+	// HeadSequence is the highest inbox sequence the mailbox has received,
+	// whatever the filters returned. A follower resumes from it.
+	HeadSequence int64 `json:"headSequence"`
 }
 
 type ListMailTrafficInput struct {
@@ -960,9 +963,10 @@ func (service *Service) ReadMail(
 		state.Mailboxes[targetMailbox.ID] = targetMailbox
 
 		result = ReadMailResult{
-			Mailbox:  targetMailbox,
-			Messages: matched,
-			HasMore:  hasMore,
+			Mailbox:      targetMailbox,
+			Messages:     matched,
+			HasMore:      hasMore,
+			HeadSequence: nextMailSequenceForMailbox(state, targetMailbox.ID) - 1,
 		}
 		return nil
 	})

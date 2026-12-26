@@ -240,3 +240,139 @@ func TestCLIMailInboxFollowPacesPollsAgainstHubWithoutLongPoll(t *testing.T) {
 	assert.Equal(t, int64(2), requests.Load(), "one backlog read and one follow read before the retry delay")
 	assert.Empty(t, command.stop(t))
 }
+
+func TestCLIMailTailWithAfterResumesAcrossReadMail(t *testing.T) {
+	service, runCLI, lookupEnvironment := startLobbyCLITestHub(t)
+	listener := registerMailFollowListener(t, service)
+	sendTestMail(t, service, listener.Address, "resume-1", "First handled")
+	handled := sendTestMail(t, service, listener.Address, "resume-2", "Second handled")
+	code, _, stderr := runCLI(t.Context(), "mail", "inbox", listener.Address, "--mark-read")
+	require.Equal(t, 0, code, stderr)
+	pending := sendTestMail(t, service, listener.Address, "resume-3", "Third pending")
+
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "tail", listener.Address, "--after", "1", "--json")
+	command.requireOutput(t, "Third pending")
+	lines := command.stop(t)
+	require.Len(t, lines, 2, "an explicit cursor resumes the whole stream, read or not")
+	var first, second protocol.MailMessage
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &first))
+	require.NoError(t, json.Unmarshal([]byte(lines[1]), &second))
+	assert.Equal(t, handled.ID, first.ID)
+	assert.Equal(t, pending.ID, second.ID)
+}
+
+func TestCLIMailTailSkipsReadHistoryAfterTheLastUnreadMessage(t *testing.T) {
+	service, runCLI, lookupEnvironment := startLobbyCLITestHub(t)
+	listener := registerMailFollowListener(t, service)
+	sendTestMail(t, service, listener.Address, "history-1", "Old handled one")
+	sendTestMail(t, service, listener.Address, "history-2", "Old handled two")
+	code, _, stderr := runCLI(t.Context(), "mail", "inbox", listener.Address, "--mark-read")
+	require.Equal(t, 0, code, stderr)
+
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "tail", listener.Address, "--json")
+	live := sendTestMail(t, service, listener.Address, "history-3", "Live arrival")
+	command.requireOutput(t, "Live arrival")
+	lines := command.stop(t)
+	require.Len(t, lines, 1, "read history is not replayed once the unread filter is lifted")
+	var message protocol.MailMessage
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &message))
+	assert.Equal(t, live.ID, message.ID)
+}
+
+func TestCLIMailWatchEmitsArrivalsTheHubAlreadyMarkedRead(t *testing.T) {
+	var mailRequests atomic.Int64
+	followQueries := make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(request.URL.Path, "/room") || strings.HasSuffix(request.URL.Path, "/room/wait") {
+			if strings.HasSuffix(request.URL.Path, "/room/wait") {
+				<-request.Context().Done()
+				return
+			}
+			_, _ = writer.Write([]byte(`{"threadId":"lobby","messages":[],"headSequence":0}`))
+			return
+		}
+		const mailbox = `"mailbox":{"id":"mbox-1","address":"worker@node","handle":"worker"}`
+		switch mailRequests.Add(1) {
+		case 1:
+			_, _ = writer.Write([]byte(`{` + mailbox + `,"messages":[],"hasMore":false,"headSequence":2}`))
+		case 2:
+			followQueries <- request.URL.RawQuery
+			_, _ = writer.Write([]byte(`{` + mailbox + `,"messages":[{"id":"mail-3","sequence":3,"from":"ops@node","to":"worker@node","body":"Woken by task","read":true,"wakeDispatched":true}],"hasMore":false,"headSequence":3}`))
+		default:
+			<-request.Context().Done()
+		}
+	}))
+	t.Cleanup(server.Close)
+	environment := map[string]string{"ORCHESTRA_ENDPOINT": server.URL, "ORCHESTRA_TOKEN": "watch-read-token"}
+	lookupEnvironment := func(name string) (string, bool) {
+		value, exists := environment[name]
+		return value, exists
+	}
+
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "watch", "worker@node", "--json")
+	command.requireOutput(t, "Woken by task")
+	followQuery := <-followQueries
+	assert.Contains(t, followQuery, "afterSequence=2", "the follow resumes from the frozen inbox head")
+	assert.NotContains(t, followQuery, "unreadOnly", "live arrivals are not filtered by read state")
+	lines := command.stop(t)
+	require.Len(t, lines, 1)
+}
+
+func TestCLIMailWatchMatchesAliasesAndSameHandlePeers(t *testing.T) {
+	service, runCLI, lookupEnvironment := startLobbyCLITestHub(t)
+	listener := registerMailFollowListener(t, service)
+	code, _, stderr := runCLI(t.Context(), "mail", "rename", listener.Address, "listener-renamed")
+	require.Equal(t, 0, code, stderr)
+	_, err := service.RegisterClientMailbox("client-twin", "sess-twin", &protocol.ClientMailRegistration{
+		RequestedName: "listener-renamed",
+		Host:          "bunker",
+		Harness:       "claude",
+	})
+	require.NoError(t, err)
+
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "watch", "listener-renamed@workstation", "--json")
+	// The watch is following once it reports mail that arrived after it started.
+	sendTestMail(t, service, "listener-renamed@workstation", "alias-ready", "Watch is ready")
+	command.requireOutput(t, "Watch is ready")
+
+	_, err = service.PostRoomMessage(orchestrator.CallerIdentity{Kind: "operator", OperatorID: "poster"}, orchestrator.PostRoomMessageInput{
+		ThreadID: protocol.LobbyThreadID, IdempotencyKey: "alias-mention", Channel: "main", Kind: "question",
+		Body: "Looping in @listener on the old name",
+	})
+	require.NoError(t, err)
+	command.requireOutput(t, "on the old name")
+
+	twinCaller := orchestrator.CallerIdentity{Kind: "orchestrator-client", ClientID: "client-twin", SessionID: "sess-twin"}
+	_, err = service.PostRoomMessage(twinCaller, orchestrator.PostRoomMessageInput{
+		ThreadID: protocol.LobbyThreadID, IdempotencyKey: "twin-mention", Channel: "main", Kind: "question",
+		Body: "@listener-renamed please confirm from workstation",
+	})
+	require.NoError(t, err)
+	command.requireOutput(t, "please confirm from workstation")
+	require.Len(t, command.stop(t), 3)
+}
+
+func TestCLIMailFollowStopsWhenTheAddressMovesToAnotherMailbox(t *testing.T) {
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if requests.Add(1) == 1 {
+			_, _ = writer.Write([]byte(`{"mailbox":{"id":"mbox-1","address":"renamed@node"},"messages":[],"hasMore":false,"headSequence":0}`))
+			return
+		}
+		_, _ = writer.Write([]byte(`{"mailbox":{"id":"mbox-2","address":"old@node"},"messages":[{"id":"mail-9","sequence":9,"body":"For someone else"}],"hasMore":false,"headSequence":9}`))
+	}))
+	t.Cleanup(server.Close)
+	environment := map[string]string{"ORCHESTRA_ENDPOINT": server.URL, "ORCHESTRA_TOKEN": "moved-token"}
+	lookupEnvironment := func(name string) (string, bool) {
+		value, exists := environment[name]
+		return value, exists
+	}
+
+	var stdout, stderr synchronizedBuffer
+	code := cli.Run(t.Context(), []string{"mail", "inbox", "old@node", "--follow", "--json"}, nil, &stdout, &stderr, lookupEnvironment)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "now resolves to a different mailbox")
+	assert.NotContains(t, stdout.String(), "For someone else")
+}

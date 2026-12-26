@@ -181,3 +181,29 @@ func TestSendMail_ReportsWhenAnIdleRecipientWillNotBeWoken(t *testing.T) {
 	assert.Equal(t, protocol.DeliveryModeNotRequested, sentPassive.DeliveryMode)
 	assert.Empty(t, sentPassive.DeliveryHint)
 }
+
+func TestReadMail_ReportsInboxHeadSequenceRegardlessOfFilters(t *testing.T) {
+	service, _, _ := openTestLobbyNotifyHarness(t, ServiceModeRelay)
+	operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+	listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
+		Host: "work", RequestedName: "listener",
+	})
+	require.NoError(t, err)
+
+	empty, err := service.ReadMail(operator, ReadMailInput{Address: listener.Address})
+	require.NoError(t, err)
+	assert.Zero(t, empty.HeadSequence)
+
+	for _, key := range []string{"head-1", "head-2"} {
+		_, err = service.SendMail(operator, SendMailInput{IdempotencyKey: key, To: listener.Address, Body: "Hello"})
+		require.NoError(t, err)
+	}
+	markRead := true
+	_, err = service.ReadMail(operator, ReadMailInput{Address: listener.Address, MarkRead: &markRead})
+	require.NoError(t, err)
+
+	unread, err := service.ReadMail(operator, ReadMailInput{Address: listener.Address, UnreadOnly: true})
+	require.NoError(t, err)
+	assert.Empty(t, unread.Messages)
+	assert.Equal(t, int64(2), unread.HeadSequence)
+}

@@ -44,7 +44,7 @@ func SenderDeliveryHint(mode DeliveryMode) string {
 	case DeliveryModeToolHook:
 		return "The recipient sees this mail after its next tool call. An idle session is not woken unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
 	case DeliveryModeChannel:
-		return "A channel push was attempted but its display is unconfirmed. An idle session may not see this mail until its next Orchestra call unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
+		return "Channel delivery to the recipient is unconfirmed. An idle session may not see this mail until its next Orchestra call unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
 	case DeliveryModeOrchestraCall:
 		return "The recipient sees this mail on its next Orchestra tool call. An idle session is not woken unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
 	case DeliveryModeOffline:
