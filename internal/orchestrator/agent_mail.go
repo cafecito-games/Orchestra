@@ -138,11 +138,14 @@ type SendMailResult struct {
 type ReadMailInput struct {
 	ConversationID string `json:"conversationId,omitempty"`
 	Address        string `json:"address,omitempty"`
-	Box            string `json:"box,omitempty"`
-	UnreadOnly     bool   `json:"unreadOnly,omitempty"`
-	AfterSequence  int64  `json:"afterSequence,omitempty"`
-	Limit          int    `json:"limit,omitempty"`
-	MarkRead       *bool  `json:"markRead,omitempty"`
+	// ExpectedMailboxID rejects the read, before anything is marked read, when
+	// Address has come to resolve to a different mailbox.
+	ExpectedMailboxID string `json:"expectedMailboxId,omitempty"`
+	Box               string `json:"box,omitempty"`
+	UnreadOnly        bool   `json:"unreadOnly,omitempty"`
+	AfterSequence     int64  `json:"afterSequence,omitempty"`
+	Limit             int    `json:"limit,omitempty"`
+	MarkRead          *bool  `json:"markRead,omitempty"`
 }
 
 type ReadMailResult struct {
@@ -939,6 +942,10 @@ func (service *Service) ReadMail(
 				return resolveErr
 			}
 			targetMailbox = resolved
+		}
+
+		if expected := strings.TrimSpace(input.ExpectedMailboxID); expected != "" && expected != targetMailbox.ID {
+			return conflictError("mailbox_changed", fmt.Sprintf("address now resolves to a different mailbox (%s)", targetMailbox.Address))
 		}
 
 		matched := collectMailMessages(state, targetMailbox.ID, box, input)

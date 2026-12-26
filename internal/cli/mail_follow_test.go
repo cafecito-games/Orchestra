@@ -3,6 +3,7 @@ package cli_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -315,6 +316,8 @@ func TestCLIMailWatchEmitsArrivalsTheHubAlreadyMarkedRead(t *testing.T) {
 	followQuery := <-followQueries
 	assert.Contains(t, followQuery, "afterSequence=2", "the follow resumes from the frozen inbox head")
 	assert.NotContains(t, followQuery, "unreadOnly", "live arrivals are not filtered by read state")
+	assert.Contains(t, followQuery, "limit=10", "follow pages stay inside the response limit")
+	assert.Contains(t, followQuery, "mailboxId=mbox-1", "later reads are pinned to the resolved mailbox")
 	lines := command.stop(t)
 	require.Len(t, lines, 1)
 }
@@ -375,4 +378,96 @@ func TestCLIMailFollowStopsWhenTheAddressMovesToAnotherMailbox(t *testing.T) {
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "now resolves to a different mailbox")
 	assert.NotContains(t, stdout.String(), "For someone else")
+}
+
+func TestCLIMailTailLeavesArrivalsPastTheFrozenHeadToTheUnfilteredFollow(t *testing.T) {
+	var requests atomic.Int64
+	queries := make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		const mailbox = `"mailbox":{"id":"mbox-1","address":"worker@node","handle":"worker"}`
+		message := func(sequence int, read bool) string {
+			return fmt.Sprintf(`{"id":"mail-%d","sequence":%d,"body":"Message %d","read":%t}`, sequence, sequence, sequence, read)
+		}
+		switch requests.Add(1) {
+		case 1:
+			_, _ = writer.Write([]byte(`{` + mailbox + `,"messages":[` + message(1, false) + `,` + message(2, false) + `],"hasMore":true,"headSequence":3}`))
+		case 2:
+			// Message 4 arrived read during the drain, so the unread page jumps from 3 to 5.
+			_, _ = writer.Write([]byte(`{` + mailbox + `,"messages":[` + message(3, false) + `,` + message(5, false) + `],"hasMore":false,"headSequence":5}`))
+		case 3:
+			queries <- request.URL.RawQuery
+			_, _ = writer.Write([]byte(`{` + mailbox + `,"messages":[` + message(4, true) + `,` + message(5, false) + `],"hasMore":false,"headSequence":5}`))
+		default:
+			<-request.Context().Done()
+		}
+	}))
+	t.Cleanup(server.Close)
+	environment := map[string]string{"ORCHESTRA_ENDPOINT": server.URL, "ORCHESTRA_TOKEN": "frozen-head-token"}
+	lookupEnvironment := func(name string) (string, bool) {
+		value, exists := environment[name]
+		return value, exists
+	}
+
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "tail", "worker@node", "--limit", "2", "--json")
+	command.requireOutput(t, "Message 5")
+	followQuery := <-queries
+	assert.Contains(t, followQuery, "afterSequence=3")
+	assert.NotContains(t, followQuery, "unreadOnly")
+	lines := command.stop(t)
+	require.Len(t, lines, 5)
+	for index, line := range lines {
+		var message protocol.MailMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &message))
+		assert.Equal(t, int64(index+1), message.Sequence, "every sequence appears once and in order")
+	}
+}
+
+func TestCLIMailInboxJSONReportsHeadSequence(t *testing.T) {
+	service, runCLI, _ := startLobbyCLITestHub(t)
+	listener := registerMailFollowListener(t, service)
+	sendTestMail(t, service, listener.Address, "head-json-1", "One")
+	sendTestMail(t, service, listener.Address, "head-json-2", "Two")
+
+	code, stdout, stderr := runCLI(t.Context(), "mail", "inbox", listener.Address, "--limit", "1", "--json")
+	require.Equal(t, 0, code, stderr)
+	var result orchestrator.ReadMailResult
+	require.NoError(t, json.Unmarshal([]byte(stdout), &result))
+	require.Len(t, result.Messages, 1)
+	assert.Equal(t, int64(2), result.HeadSequence)
+}
+
+func TestCLIMailWatchStopsMatchingAnAliasOnceItIsReassigned(t *testing.T) {
+	service, runCLI, lookupEnvironment := startLobbyCLITestHub(t)
+	listener := registerMailFollowListener(t, service)
+	code, _, stderr := runCLI(t.Context(), "mail", "rename", listener.Address, "listener-renamed")
+	require.Equal(t, 0, code, stderr)
+	other, err := service.RegisterClientMailbox("client-other", "sess-other", &protocol.ClientMailRegistration{
+		RequestedName: "other",
+		Host:          "workstation",
+		Harness:       "claude",
+	})
+	require.NoError(t, err)
+
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "watch", "listener-renamed@workstation", "--json")
+	sendTestMail(t, service, "listener-renamed@workstation", "reassign-ready", "Watch is ready")
+	command.requireOutput(t, "Watch is ready")
+
+	code, _, stderr = runCLI(t.Context(), "mail", "rename", other.Address, "listener")
+	require.Equal(t, 0, code, stderr)
+	// The next inbox response carries the mailbox without its lost alias.
+	sendTestMail(t, service, "listener-renamed@workstation", "reassign-refresh", "Aliases refreshed")
+	command.requireOutput(t, "Aliases refreshed")
+
+	post := func(key string, body string) {
+		t.Helper()
+		_, postErr := service.PostRoomMessage(orchestrator.CallerIdentity{Kind: "operator", OperatorID: "poster"}, orchestrator.PostRoomMessageInput{
+			ThreadID: protocol.LobbyThreadID, IdempotencyKey: key, Channel: "main", Kind: "question", Body: body,
+		})
+		require.NoError(t, postErr)
+	}
+	post("reassign-old", "@listener this is for the new owner")
+	post("reassign-current", "@listener-renamed this one is yours")
+	command.requireOutput(t, "this one is yours")
+	assert.NotContains(t, strings.Join(command.stop(t), "\n"), "for the new owner")
 }

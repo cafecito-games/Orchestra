@@ -207,3 +207,40 @@ func TestReadMail_ReportsInboxHeadSequenceRegardlessOfFilters(t *testing.T) {
 	assert.Empty(t, unread.Messages)
 	assert.Equal(t, int64(2), unread.HeadSequence)
 }
+
+func TestReadMail_ExpectedMailboxRejectsAReassignedAddressBeforeMarkingRead(t *testing.T) {
+	service, _, _ := openTestLobbyNotifyHarness(t, ServiceModeRelay)
+	operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+	original, err := service.RegisterClientMailbox("client-original", "sess-original", &protocol.ClientMailRegistration{
+		Host: "work", RequestedName: "old",
+	})
+	require.NoError(t, err)
+	replacement, err := service.RegisterClientMailbox("client-replacement", "sess-replacement", &protocol.ClientMailRegistration{
+		Host: "work", RequestedName: "replacement",
+	})
+	require.NoError(t, err)
+
+	markRead := true
+	pinned := ReadMailInput{Address: "old@work", ExpectedMailboxID: original.ID, MarkRead: &markRead}
+	matching, err := service.ReadMail(operator, pinned)
+	require.NoError(t, err)
+	assert.Equal(t, original.ID, matching.Mailbox.ID)
+
+	_, err = service.SetMailIdentity(operator, SetMailIdentityInput{Address: original.Address, Name: "renamed"})
+	require.NoError(t, err)
+	_, err = service.SetMailIdentity(operator, SetMailIdentityInput{Address: replacement.Address, Name: "old"})
+	require.NoError(t, err)
+	_, err = service.SendMail(operator, SendMailInput{IdempotencyKey: "for-replacement", To: "old@work", Body: "Not for the follower"})
+	require.NoError(t, err)
+
+	_, err = service.ReadMail(operator, pinned)
+	assertOperationErrorCode(t, err, "mailbox_changed")
+	_, err = service.ReadMailWaiting(t.Context(), operator, pinned, 30)
+	assertOperationErrorCode(t, err, "mailbox_changed")
+
+	keepUnread := false
+	untouched, err := service.ReadMail(operator, ReadMailInput{Address: "old@work", UnreadOnly: true, MarkRead: &keepUnread})
+	require.NoError(t, err)
+	assert.Equal(t, replacement.ID, untouched.Mailbox.ID)
+	require.Len(t, untouched.Messages, 1, "the rejected reads left the new owner's mail unread")
+}
