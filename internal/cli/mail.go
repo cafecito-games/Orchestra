@@ -326,6 +326,8 @@ func (feed mailFeed) stream(
 	}
 
 	var headSequence *int64
+	// Sequences past the frozen head that the drain already emitted.
+	emittedPastHead := map[int64]bool{}
 	for first := true; ; first = false {
 		page, err := feed.read(operationContext, afterSequence, 0)
 		if err != nil {
@@ -343,15 +345,17 @@ func (feed mailFeed) stream(
 			if message.Sequence <= afterSequence {
 				continue
 			}
-			// Mail past the frozen head arrived during the drain. Leave it to
-			// the unfiltered follow so read arrivals between two unread ones
-			// are not skipped.
+			// Mail past the frozen head arrived during the drain. The hub may
+			// already have marked it read, so emit it now, but resume the
+			// unfiltered follow from the head: a read arrival between two
+			// unread ones is still to come.
 			if headSequence != nil && message.Sequence > *headSequence {
 				reachedHead = true
-				break
+				emittedPastHead[message.Sequence] = true
+			} else {
+				afterSequence = message.Sequence
+				advanced = true
 			}
-			afterSequence = message.Sequence
-			advanced = true
 			if err := emit(message); err != nil {
 				return err
 			}
@@ -387,6 +391,10 @@ func (feed mailFeed) stream(
 				continue
 			}
 			afterSequence = message.Sequence
+			if emittedPastHead[message.Sequence] {
+				delete(emittedPastHead, message.Sequence)
+				continue
+			}
 			if err := emit(message); err != nil {
 				return err
 			}

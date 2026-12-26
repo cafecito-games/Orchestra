@@ -380,7 +380,7 @@ func TestCLIMailFollowStopsWhenTheAddressMovesToAnotherMailbox(t *testing.T) {
 	assert.NotContains(t, stdout.String(), "For someone else")
 }
 
-func TestCLIMailTailLeavesArrivalsPastTheFrozenHeadToTheUnfilteredFollow(t *testing.T) {
+func TestCLIMailTailEmitsEachArrivalOnceWhenTheDrainCrossesTheFrozenHead(t *testing.T) {
 	var requests atomic.Int64
 	queries := make(chan string, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -414,12 +414,16 @@ func TestCLIMailTailLeavesArrivalsPastTheFrozenHeadToTheUnfilteredFollow(t *test
 	followQuery := <-queries
 	assert.Contains(t, followQuery, "afterSequence=3")
 	assert.NotContains(t, followQuery, "unreadOnly")
+	command.requireOutput(t, "Message 4")
 	lines := command.stop(t)
-	require.Len(t, lines, 5)
+	// Message 5 came back from a drain read that may have marked it read, so
+	// it is emitted then rather than held for a follow that might never run.
+	expectedSequences := []int64{1, 2, 3, 5, 4}
+	require.Len(t, lines, len(expectedSequences), "every sequence appears exactly once")
 	for index, line := range lines {
 		var message protocol.MailMessage
 		require.NoError(t, json.Unmarshal([]byte(line), &message))
-		assert.Equal(t, int64(index+1), message.Sequence, "every sequence appears once and in order")
+		assert.Equal(t, expectedSequences[index], message.Sequence)
 	}
 }
 
