@@ -254,8 +254,7 @@ func runTaskRun(
 	summary := "Command exited with code 0"
 	if runErr != nil {
 		finalStatus = "failed"
-		var exitError *exec.ExitError
-		if errors.As(runErr, &exitError) {
+		if exitError, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			exitCode = exitError.ExitCode()
 			summary = fmt.Sprintf("Command exited with code %d", exitCode)
 		} else {

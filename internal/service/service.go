@@ -325,8 +325,7 @@ func defaultRunCommand(ctx context.Context, name string, arguments ...string) (C
 		Stderr: stderrBuffer.String(),
 	}
 	if err != nil {
-		var exitError *exec.ExitError
-		if errors.As(err, &exitError) {
+		if exitError, ok := errors.AsType[*exec.ExitError](err); ok {
 			result.ExitCode = exitError.ExitCode()
 		} else {
 			result.ExitCode = -1
