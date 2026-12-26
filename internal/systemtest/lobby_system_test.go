@@ -340,7 +340,7 @@ func TestSystemLobbyEndToEnd(t *testing.T) {
 				"to":             identityB.Mailbox.Address,
 				"body":           "Does your integration need v1 support?",
 			}, &sent)
-			assert.Empty(t, sent.Message.DeliveredPushAt)
+			assert.Empty(t, sent.Message.PushAttemptedAt)
 			hints := checkpointHints(t, agentB)
 			assert.Contains(t, hints, "read_mail")
 			assert.Contains(t, hints, "read_room")

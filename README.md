@@ -387,7 +387,9 @@ Agents that support remote MCP natively can connect directly to `POST http://127
   - `offline` — no live session.
   - `wake_task` — resident instance; a wake task exists or will be created when it is free.
   - `not_requested` — sender set `wake: false`.
-- The bridge sends best-effort `notifications/claude/channel` events for clients that declare channel support. A bridge mailbox advertises `pushCapable` only when the client explicitly declares `capabilities.experimental["claude/channel"]` as an object during initialization, and `channel` delivery is always unconfirmed. On `read_mail` (`box: "sent"`), senders can distinguish `wakeRequested`, `deliveredPushAt` (push attempted), `hintedAt`/`hintedVia` (`tool_hook` or `tool_result`, meaning a hint was returned to the client without marking the message read), and `read`/`readAt`.
+- Only `wake_task` starts an idle recipient. For every other requested mode, `send_mail` and `orchestra mail send` add a `deliveryHint` that says when the recipient will see the mail and that an idle session is not woken.
+- **Listening while idle:** an interactive session that has finished its turn makes no tool calls, so neither the checkpoint hook nor tool-result reminders reach it. Run `orchestra mail watch <address> --json` as a background monitor in the harness. It emits one NDJSON line for each direct mail (`{"type":"mail","mail":{...}}`) and each lobby post that mentions the mailbox's handle or `@all` (`{"type":"lobby_mention","message":{...}}`), starting with unread mail, and marks nothing read. `orchestra mail inbox <address> --follow --json` (or `orchestra mail tail <address> --json`) streams mail only, one message per line, with `--after` and `--unread`.
+- The bridge sends best-effort `notifications/claude/channel` events for clients that declare channel support. A bridge mailbox advertises `pushCapable` only when the client explicitly declares `capabilities.experimental["claude/channel"]` as an object during initialization, and `channel` delivery is always unconfirmed. On `read_mail` (`box: "sent"`), senders can distinguish `wakeRequested`, `pushAttemptedAt` (a push was attempted, not confirmed; older records named it `deliveredPushAt`), `hintedAt`/`hintedVia` (`tool_hook` or `tool_result`, meaning a hint was returned to the client without marking the message read), and `read`/`readAt`.
 - With both hub and bridge upgraded, ordinary Orchestra tool calls return a short text reminder for unread direct mail (including `wake: false`), directed lobby mentions, and questions in subscribed channels. With `--checkpoint-hook` enabled (and approved via `/hooks` in Codex), `inbox_checkpoint` surfaces the same count-and-instruction hint after non-Orchestra tool calls (including failing tool calls in Claude Code and OpenCode), skipping `wake: false` items until the next ordinary Orchestra call. Both paths share deduplication and leave read state and lobby cursors unchanged.
 - Use `read_mail` with `unreadOnly: true` to handle the backlog, or `wait_for_mail` to block for a new arrival. A plain `read_room` on `lobby` advances the subscribed-channel cursor. A targeted `channel: "*"` lookup can retrieve a mention outside those subscriptions without advancing that cursor. Routine lobby activity stays available on demand.
 
@@ -764,6 +766,7 @@ orchestra room post <thread-id> "Use PostgreSQL 17 UUIDv7 keys" --kind decision 
 orchestra mail agents --online
 orchestra mail send auth-api@linux-01 "Please rebase onto main and re-run integration tests"
 orchestra mail inbox
+orchestra mail watch auth-api@linux-01 --json   # follow direct mail and lobby mentions as NDJSON
 
 # Review & resolve worker permission requests
 orchestra approvals --status pending

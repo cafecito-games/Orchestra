@@ -131,6 +131,7 @@ type SendMailResult struct {
 	Message      protocol.MailMessage  `json:"message"`
 	Recipient    protocol.AgentMailbox `json:"recipient"`
 	DeliveryMode protocol.DeliveryMode `json:"deliveryMode,omitempty"`
+	DeliveryHint string                `json:"deliveryHint,omitempty"`
 	Replayed     bool                  `json:"replayed"`
 }
 
@@ -711,6 +712,7 @@ func (service *Service) SendMail(
 				Message:      existingMessage,
 				Recipient:    recipient,
 				DeliveryMode: existingMessage.DeliveryMode,
+				DeliveryHint: protocol.SenderDeliveryHint(existingMessage.DeliveryMode),
 				Replayed:     true,
 			}
 			return nil
@@ -807,7 +809,7 @@ func (service *Service) SendMail(
 				// Keep best-effort channel notifications for older clients, but
 				// only report a push attempt for a declared channel capability.
 				if targetSession != nil && recipientMailbox.PushCapable {
-					message.DeliveredPushAt = nowText
+					message.PushAttemptedAt = nowText
 				}
 			case "instance":
 				if recipientMailbox.InstanceID != "" {
@@ -842,6 +844,7 @@ func (service *Service) SendMail(
 			Message:      message,
 			Recipient:    recipientMailbox,
 			DeliveryMode: deliveryMode,
+			DeliveryHint: protocol.SenderDeliveryHint(deliveryMode),
 			Replayed:     false,
 		}
 
@@ -1041,39 +1044,44 @@ func (service *Service) WaitForMail(
 		markRead = *input.MarkRead
 	}
 
-	mailChannel, unsubscribe := service.subscribeMail()
-	defer unsubscribe()
-
-	targetMailbox, err := service.GetMailIdentity(caller)
+	readResult, err := service.ReadMailWaiting(operationContext, caller, ReadMailInput{
+		Box:           "inbox",
+		UnreadOnly:    input.AfterSequence == 0,
+		AfterSequence: input.AfterSequence,
+		Limit:         limit,
+		MarkRead:      &markRead,
+	}, waitMilliseconds)
 	if err != nil {
 		return WaitForMailResult{}, err
 	}
+	return WaitForMailResult{
+		Mailbox:  readResult.Mailbox,
+		Messages: readResult.Messages,
+		TimedOut: len(readResult.Messages) == 0,
+	}, nil
+}
 
-	collectPending := func() (WaitForMailResult, error) {
-		readResult, readErr := service.ReadMail(caller, ReadMailInput{
-			Box:           "inbox",
-			UnreadOnly:    input.AfterSequence == 0,
-			AfterSequence: input.AfterSequence,
-			Limit:         limit,
-			MarkRead:      &markRead,
-		})
-		if readErr != nil {
-			return WaitForMailResult{}, readErr
-		}
-		return WaitForMailResult{
-			Mailbox:  readResult.Mailbox,
-			Messages: readResult.Messages,
-			TimedOut: false,
-		}, nil
-	}
+// ReadMailWaiting behaves like ReadMail, but when no inbox message matches it
+// blocks up to waitMilliseconds for mail to arrive in the target mailbox.
+func (service *Service) ReadMailWaiting(
+	operationContext context.Context,
+	caller CallerIdentity,
+	input ReadMailInput,
+	waitMilliseconds int,
+) (ReadMailResult, error) {
+	waitMilliseconds = min(max(waitMilliseconds, 0), protocol.MaximumWaitMilliseconds)
 
-	initial, err := collectPending()
-	if err != nil || len(initial.Messages) > 0 || waitMilliseconds == 0 {
-		if err == nil && len(initial.Messages) == 0 {
-			initial.TimedOut = true
-		}
-		return initial, err
+	// Subscribe before the first read so mail committed between that read and
+	// the wait loop still wakes it.
+	mailChannel, unsubscribe := service.subscribeMail()
+	defer unsubscribe()
+
+	result, err := service.ReadMail(caller, input)
+	if err != nil || len(result.Messages) > 0 || waitMilliseconds == 0 ||
+		strings.EqualFold(strings.TrimSpace(input.Box), "sent") {
+		return result, err
 	}
+	targetMailboxID := result.Mailbox.ID
 
 	waitTimer := time.NewTimer(time.Duration(waitMilliseconds) * time.Millisecond)
 	defer waitTimer.Stop()
@@ -1081,31 +1089,19 @@ func (service *Service) WaitForMail(
 	for {
 		select {
 		case <-operationContext.Done():
-			polled, pollErr := collectPending()
-			if pollErr == nil && len(polled.Messages) == 0 {
-				polled.TimedOut = true
-			}
-			return polled, pollErr
+			return service.ReadMail(caller, input)
 		case <-waitTimer.C:
-			polled, pollErr := collectPending()
-			if pollErr == nil && len(polled.Messages) == 0 {
-				polled.TimedOut = true
-			}
-			return polled, pollErr
+			return service.ReadMail(caller, input)
 		case incoming, open := <-mailChannel:
 			if !open {
-				polled, pollErr := collectPending()
-				if pollErr == nil && len(polled.Messages) == 0 {
-					polled.TimedOut = true
-				}
-				return polled, pollErr
+				return service.ReadMail(caller, input)
 			}
-			if incoming.ToMailboxID != targetMailbox.ID {
+			if incoming.ToMailboxID != targetMailboxID {
 				continue
 			}
-			polled, pollErr := collectPending()
-			if pollErr != nil || len(polled.Messages) > 0 {
-				return polled, pollErr
+			result, err = service.ReadMail(caller, input)
+			if err != nil || len(result.Messages) > 0 {
+				return result, err
 			}
 		}
 	}

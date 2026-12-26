@@ -48,7 +48,7 @@ func TestInboxCheckpoint_OfflineReclaimAndScope(t *testing.T) {
 			To: mailbox.Address, IdempotencyKey: strconv.Itoa(index), Body: "Offline question",
 		})
 		require.NoError(t, err)
-		assert.Empty(t, message.Message.DeliveredPushAt)
+		assert.Empty(t, message.Message.PushAttemptedAt)
 		assert.Equal(t, protocol.DeliveryModeOffline, message.Message.DeliveryMode)
 	}
 	identity.PushCapable = false
@@ -253,7 +253,7 @@ func TestDeliveryMode_SendMailLobbyReplayAndIdentityHints(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Send mail to hookAndChannel: deliveryMode is tool_hook, AND push is still attempted (DeliveredPushAt set).
+	// Send mail to hookAndChannel: deliveryMode is tool_hook, AND push is still attempted (PushAttemptedAt set).
 	sentHook, err := service.SendMail(operator, SendMailInput{
 		IdempotencyKey: "send-hook",
 		To:             hookAndChannel.Address,
@@ -262,7 +262,7 @@ func TestDeliveryMode_SendMailLobbyReplayAndIdentityHints(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, protocol.DeliveryModeToolHook, sentHook.DeliveryMode)
 	assert.Equal(t, protocol.DeliveryModeToolHook, sentHook.Message.DeliveryMode)
-	assert.NotEmpty(t, sentHook.Message.DeliveredPushAt, "tool_hook session with channel still receives push attempt")
+	assert.NotEmpty(t, sentHook.Message.PushAttemptedAt, "tool_hook session with channel still receives push attempt")
 
 	select {
 	case pushed := <-hookSession.incoming:

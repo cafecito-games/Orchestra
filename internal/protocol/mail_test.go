@@ -255,3 +255,55 @@ func TestFormatDeliveryMode(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderDeliveryHint(t *testing.T) {
+	testCases := []struct {
+		mode     protocol.DeliveryMode
+		expected string
+	}{
+		{mode: protocol.DeliveryModeToolHook, expected: "after its next tool call"},
+		{mode: protocol.DeliveryModeChannel, expected: "unconfirmed"},
+		{mode: protocol.DeliveryModeOrchestraCall, expected: "next Orchestra tool call"},
+		{mode: protocol.DeliveryModeOffline, expected: "no live session"},
+		{mode: protocol.DeliveryModeWakeTask},
+		{mode: protocol.DeliveryModeNotRequested},
+		{mode: ""},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(string(testCase.mode), func(t *testing.T) {
+			hint := protocol.SenderDeliveryHint(testCase.mode)
+			if testCase.expected == "" {
+				assert.Empty(t, hint)
+				return
+			}
+			assert.Contains(t, hint, testCase.expected)
+		})
+	}
+}
+
+func TestMailMessage_PushAttemptedAtReadsLegacyKey(t *testing.T) {
+	testCases := []struct {
+		name     string
+		encoded  string
+		expected string
+	}{
+		{name: "current key", encoded: `{"id":"mail-1","pushAttemptedAt":"2026-01-02T03:04:05Z"}`, expected: "2026-01-02T03:04:05Z"},
+		{name: "legacy key", encoded: `{"id":"mail-1","deliveredPushAt":"2026-01-02T03:04:05Z"}`, expected: "2026-01-02T03:04:05Z"},
+		{name: "current key wins", encoded: `{"id":"mail-1","deliveredPushAt":"old","pushAttemptedAt":"new"}`, expected: "new"},
+		{name: "absent", encoded: `{"id":"mail-1"}`},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var message protocol.MailMessage
+			require.NoError(t, json.Unmarshal([]byte(testCase.encoded), &message))
+			assert.Equal(t, "mail-1", message.ID)
+			assert.Equal(t, testCase.expected, message.PushAttemptedAt)
+
+			encoded, err := json.Marshal(message)
+			require.NoError(t, err)
+			assert.NotContains(t, string(encoded), "deliveredPushAt")
+		})
+	}
+}

@@ -458,7 +458,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "send_mail",
-			Description: "Send a peer-to-peer mail prompt or reply to another agent by <handle>@<host> (pushing/waking the target agent immediately when supported).",
+			Description: "Send a peer-to-peer mail prompt or reply to another agent by <handle>@<host>. Resident instances are woken; an interactive session sees it at its next tool call, and the result carries a deliveryHint when an idle recipient will not be woken.",
 			InputSchema: objectSchema(map[string]any{
 				"conversationId": map[string]any{"type": "string", "pattern": protocol.ConversationIDPattern, "description": "Copy a conversationId from a related lobby post or mail. Replies inherit the parent key."},
 				"idempotencyKey": map[string]any{"type": "string"},
