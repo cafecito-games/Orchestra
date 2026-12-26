@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -34,6 +35,24 @@ const (
 	HintViaToolHook   = "tool_hook"
 	HintViaToolResult = "tool_result"
 )
+
+// SenderDeliveryHint tells a sender when the recipient will actually see mail
+// sent with mode. Only a wake task starts an idle recipient, so every other
+// requested mode carries a hint.
+func SenderDeliveryHint(mode DeliveryMode) string {
+	switch mode {
+	case DeliveryModeToolHook:
+		return "The recipient sees this mail after its next tool call. An idle session is not woken unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
+	case DeliveryModeChannel:
+		return "Channel delivery to the recipient is unconfirmed. An idle session may not see this mail until its next Orchestra call unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
+	case DeliveryModeOrchestraCall:
+		return "The recipient sees this mail on its next Orchestra tool call. An idle session is not woken unless it follows its inbox (`orchestra mail watch`); follow up in the lobby if it is urgent."
+	case DeliveryModeOffline:
+		return "The recipient has no live session. The mail waits unread in its inbox."
+	default:
+		return ""
+	}
+}
 
 // FormatDeliveryMode returns a human-readable label for a delivery mode.
 // Channel delivery is always labeled as unconfirmed.
@@ -114,10 +133,27 @@ type MailMessage struct {
 	DeliveryMode    DeliveryMode      `json:"deliveryMode,omitempty"`
 	Read            bool              `json:"read"`
 	ReadAt          string            `json:"readAt,omitempty"`
-	DeliveredPushAt string            `json:"deliveredPushAt,omitempty"`
+	PushAttemptedAt string            `json:"pushAttemptedAt,omitempty"`
 	HintedAt        string            `json:"hintedAt,omitempty"`
 	HintedVia       string            `json:"hintedVia,omitempty"`
 	CreatedAt       string            `json:"createdAt"`
+}
+
+// UnmarshalJSON accepts the legacy deliveredPushAt key, which recorded the same
+// unconfirmed push attempt under a name that implied confirmed delivery.
+func (message *MailMessage) UnmarshalJSON(data []byte) error {
+	type plainMailMessage MailMessage
+	decoded := struct {
+		*plainMailMessage
+		LegacyPushAttemptedAt string `json:"deliveredPushAt,omitempty"`
+	}{plainMailMessage: (*plainMailMessage)(message)}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	if message.PushAttemptedAt == "" {
+		message.PushAttemptedAt = decoded.LegacyPushAttemptedAt
+	}
+	return nil
 }
 
 type MailReceipt struct {

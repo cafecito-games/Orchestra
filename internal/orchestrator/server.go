@@ -2007,14 +2007,24 @@ func (service *Service) handleAPIMailMessages(writer http.ResponseWriter, reques
 			defaultNoMark := false
 			markRead = &defaultNoMark
 		}
-		result, err := service.ReadMail(operatorCaller, ReadMailInput{
-			Address:       query.Get("address"),
-			Box:           query.Get("box"),
-			UnreadOnly:    unreadOnly,
-			AfterSequence: afterSequence,
-			Limit:         limit,
-			MarkRead:      markRead,
-		})
+		var waitMilliseconds int
+		if rawWait := strings.TrimSpace(query.Get("waitMs")); rawWait != "" {
+			parsedWait, parseErr := strconv.Atoi(rawWait)
+			if parseErr != nil {
+				writeOperationError(writer, invalidRequest("waitMs must be an integer"))
+				return
+			}
+			waitMilliseconds = parsedWait
+		}
+		result, err := service.ReadMailWaiting(request.Context(), operatorCaller, ReadMailInput{
+			Address:           query.Get("address"),
+			ExpectedMailboxID: query.Get("mailboxId"),
+			Box:               query.Get("box"),
+			UnreadOnly:        unreadOnly,
+			AfterSequence:     afterSequence,
+			Limit:             limit,
+			MarkRead:          markRead,
+		}, waitMilliseconds)
 		if err != nil {
 			writeOperationError(writer, err)
 			return

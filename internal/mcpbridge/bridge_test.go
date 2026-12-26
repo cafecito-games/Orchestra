@@ -389,7 +389,7 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 	sendResult := sendResponse["result"].(map[string]any)
 	assert.NotEqual(t, true, sendResult["isError"])
 	sent := sendResult["structuredContent"].(map[string]any)["message"].(map[string]any)
-	assert.NotEmpty(t, sent["deliveredPushAt"])
+	assert.NotEmpty(t, sent["pushAttemptedAt"])
 	assert.Equal(t, false, sent["read"])
 
 	checkMailNotification := func(candidate map[string]any) bool {
@@ -450,7 +450,7 @@ func TestStdioBridgeAgentMailIdentityRenameAndLiveChannelPush(t *testing.T) {
 		IdempotencyKey: "missed", To: "codex345@bunker", Body: "Private question",
 	})
 	require.NoError(t, err)
-	assert.Empty(t, direct.Message.DeliveredPushAt)
+	assert.Empty(t, direct.Message.PushAttemptedAt)
 	_, err = service.PostRoomMessage(operator, orchestrator.PostRoomMessageInput{
 		ThreadID: protocol.LobbyThreadID, IdempotencyKey: "question", Kind: "question", Body: "Who owns this?",
 	})
