@@ -439,8 +439,7 @@ func hasUnacknowledgedReleasedMentionEvent(
 	acknowledgedSequence int64,
 ) bool {
 	events := state.ThreadEvents[threadID]
-	for index := len(events) - 1; index >= 0; index-- {
-		entry := events[index]
+	for _, entry := range slices.Backward(events) {
 		if entry.Type != "room.mention_target_released" || entry.Detail == nil {
 			continue
 		}
@@ -718,9 +717,9 @@ func findTerminalWakeAttemptForMention(
 
 func lastNonStallEventSequence(state *store.State, threadID string) int64 {
 	events := state.ThreadEvents[threadID]
-	for index := len(events) - 1; index >= 0; index-- {
-		if events[index].Type != "thread.stalled" {
-			return events[index].Sequence
+	for _, event := range slices.Backward(events) {
+		if event.Type != "thread.stalled" {
+			return event.Sequence
 		}
 	}
 	return 0
@@ -778,14 +777,14 @@ func computeThreadStallFingerprint(state *store.State, threadID string) string {
 
 func hasMatchingLastStallEvent(state *store.State, threadID string, fingerprint string) bool {
 	events := state.ThreadEvents[threadID]
-	for index := len(events) - 1; index >= 0; index-- {
-		if events[index].Type != "thread.stalled" {
+	for _, event := range slices.Backward(events) {
+		if event.Type != "thread.stalled" {
 			continue
 		}
-		if events[index].Detail == nil {
+		if event.Detail == nil {
 			return false
 		}
-		previousFingerprint, ok := events[index].Detail["fingerprint"].(string)
+		previousFingerprint, ok := event.Detail["fingerprint"].(string)
 		return ok && previousFingerprint == fingerprint
 	}
 	return false

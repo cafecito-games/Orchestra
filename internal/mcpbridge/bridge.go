@@ -58,6 +58,7 @@ type Configuration struct {
 	AntigravityHookDir       string
 	HTTPClient               *http.Client
 	ConnectionFilePath       string
+	TaskClaimsDirectory      string
 	LegacyConnectionFilePath string
 	EndpointExplicit         bool
 	TokenExplicit            bool
@@ -164,6 +165,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	if !connectionFileExplicit {
 		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
 	}
+	configuration.TaskClaimsDirectory = localstate.TaskClaimRecordsDirForConnectionFile(configuration.ConnectionFilePath)
 
 	if configuration.ConnectionFilePath != "" && (!configuration.EndpointExplicit || !configuration.TokenExplicit || !configuration.TLSExplicit) {
 		var discoveredState localstate.ConnectionState
@@ -267,6 +269,8 @@ type Bridge struct {
 	attachedMutex   sync.Mutex
 	attachedThreads map[string]bool
 
+	taskClaims taskClaimVault
+
 	mailMutex                     sync.RWMutex
 	mailRegistration              protocol.ClientMailRegistration
 	mailIdentified                bool
@@ -317,6 +321,7 @@ func NewBridge(configuration Configuration) *Bridge {
 		inboxCheckpointTimeout: defaultInboxCheckpointTimeout,
 		pendingCalls:           map[string]chan protocol.OrchestratorServerMessage{},
 		attachedThreads:        map[string]bool{},
+		taskClaims:             newTaskClaimVault(configuration.TaskClaimsDirectory, workspaceDirectory),
 		mailRegistration: protocol.ClientMailRegistration{
 			RequestedName: strings.TrimSpace(configuration.MailName),
 			Host:          host,
@@ -594,6 +599,7 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 }
 
 func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrator.MCPToolDefinition) {
+	definition = bridgeTaskClaimToolDefinition(definition)
 	tool := &mcp.Tool{
 		Name:        definition.Name,
 		Description: definition.Description,
@@ -705,10 +711,22 @@ func (bridge *Bridge) invokeTool(
 	if toolName == "post_room_message" {
 		rawArguments = bridge.withContractPaths(operationContext, rawArguments)
 	}
-	resultBytes, rpcErr := bridge.callOverWebSocket(operationContext, toolName, rawArguments, checkpoint)
+	// Fencing is added only once the outgoing connection is known, so a claim
+	// is never sent to a hub other than the one that issued it.
+	sentArguments := rawArguments
+	suppliedHeldClaim := false
+	resultBytes, target, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, toolName, rawArguments, checkpoint,
+		func(target connectionTarget, arguments json.RawMessage) json.RawMessage {
+			sentArguments, suppliedHeldClaim = bridge.taskClaims.withHeldClaim(toolName, arguments, target.endpoint)
+			return sentArguments
+		})
 	if rpcErr != nil {
+		if suppliedHeldClaim {
+			bridge.taskClaims.observeError(sentArguments, rpcErr)
+		}
 		return nil, rpcErr
 	}
+	resultBytes = bridge.taskClaims.observeResult(toolName, sentArguments, resultBytes, target.endpoint)
 
 	switch toolName {
 	case "attach_thread":
@@ -815,7 +833,7 @@ func (bridge *Bridge) invokePostArtifact(
 		return nil, &protocol.HubRPCError{Code: "internal_error", Message: err.Error()}
 	}
 
-	grantPayload, target, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, "post_artifact", forwardedArguments, checkpoint)
+	grantPayload, target, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, "post_artifact", forwardedArguments, checkpoint, nil)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -870,7 +888,7 @@ func (bridge *Bridge) callOverWebSocket(
 	rawArguments json.RawMessage,
 	checkpoint *protocol.InboxCheckpoint,
 ) (json.RawMessage, *protocol.HubRPCError) {
-	result, _, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, toolName, rawArguments, checkpoint)
+	result, _, rpcErr := bridge.callOverWebSocketWithTarget(operationContext, toolName, rawArguments, checkpoint, nil)
 	return result, rpcErr
 }
 
@@ -879,6 +897,7 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 	toolName string,
 	rawArguments json.RawMessage,
 	checkpoint *protocol.InboxCheckpoint,
+	completeArguments func(target connectionTarget, arguments json.RawMessage) json.RawMessage,
 ) (json.RawMessage, connectionTarget, *protocol.HubRPCError) {
 	waitConnectContext, cancelWait := context.WithTimeout(operationContext, 10*time.Second)
 	connection, target, waitErr := bridge.awaitConnectionWithTarget(waitConnectContext)
@@ -904,6 +923,9 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 		bridge.pendingMutex.Unlock()
 	}()
 
+	if completeArguments != nil {
+		rawArguments = completeArguments(target, rawArguments)
+	}
 	if len(rawArguments) == 0 {
 		rawArguments = json.RawMessage(`{}`)
 	}
@@ -1194,6 +1216,25 @@ func (bridge *Bridge) refreshGitRegistration(operationContext context.Context) {
 	bridge.mailRegistration.Repository = repository
 	bridge.mailRegistration.Branch = branch
 	bridge.mailMutex.Unlock()
+}
+
+// newTaskClaimVault keys persisted claims by the Git worktree root so bridges
+// started from different directories of one checkout share them. Outside Git
+// the workspace directory is the key.
+func newTaskClaimVault(recordsDirectory string, workspaceDirectory string) taskClaimVault {
+	worktreeDirectory := workspaceDirectory
+	if strings.TrimSpace(recordsDirectory) != "" && strings.TrimSpace(workspaceDirectory) != "" {
+		if git, err := workspace.FindGit(); err == nil {
+			toplevelBytes, toplevelErr := git.RunWithTimeout(context.Background(), gitInspectionTimeout, workspaceDirectory, "rev-parse", "--show-toplevel")
+			if toplevel := strings.TrimSpace(string(toplevelBytes)); toplevelErr == nil && toplevel != "" {
+				worktreeDirectory = toplevel
+			}
+		}
+	}
+	return taskClaimVault{
+		recordsPath:       localstate.TaskClaimRecordsPath(recordsDirectory, worktreeDirectory),
+		worktreeDirectory: worktreeDirectory,
+	}
 }
 
 func detectGitRepositoryAndBranch(operationContext context.Context, directory string) (string, string) {
