@@ -47,6 +47,8 @@ func runMail(
 		return runMailInbox(operationContext, remaining, true, standardOutput, standardError, lookupEnvironment)
 	case "watch":
 		return runMailWatch(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
+	case "wait":
+		return runMailWait(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	case "rename":
 		return runMailRename(operationContext, remaining, standardOutput, standardError, lookupEnvironment)
 	default:
@@ -65,6 +67,7 @@ Subcommands:
   inbox  [address]               Read messages in an agent or operator mailbox (alias: read); --follow streams new mail
   tail   [address]               Follow an inbox, starting with unread mail
   watch  <address>               Follow direct mail and lobby mentions for one mailbox in a single stream
+  wait   <address>               Block until mail or a lobby mention is ready, print it, and exit
   rename <address> <new-name>    Rename an agent mailbox handle while keeping its previous address as an alias
 `)
 }
@@ -302,6 +305,20 @@ func (feed mailFeed) read(
 	return page, err
 }
 
+// pin ties later reads to the first mailbox the address resolved to, and fails
+// once the address belongs to another one.
+func (feed *mailFeed) pin(mailbox protocol.AgentMailbox) error {
+	if feed.mailboxID == "" {
+		feed.mailboxID = mailbox.ID
+	}
+	// An older hub ignores the pinned mailbox id and answers for whichever
+	// mailbox now owns the address.
+	if mailbox.ID != feed.mailboxID {
+		return fmt.Errorf("address %s now resolves to a different mailbox (%s)", feed.address, mailbox.Address)
+	}
+	return nil
+}
+
 // stream emits the stored messages after afterSequence that match the feed,
 // then every message that arrives until the context ends. The unread filter
 // selects the backlog only: mail that arrives while following is emitted even
@@ -317,10 +334,8 @@ func (feed mailFeed) stream(
 		feed.limit = mailFollowPageLimit
 	}
 	accept := func(page mailPage) error {
-		// An older hub ignores the pinned mailbox id and answers for
-		// whichever mailbox now owns the address.
-		if feed.mailboxID != "" && page.Mailbox.ID != feed.mailboxID {
-			return fmt.Errorf("address %s now resolves to a different mailbox (%s)", feed.address, page.Mailbox.Address)
+		if err := feed.pin(page.Mailbox); err != nil {
+			return err
 		}
 		return onMailbox(page.Mailbox)
 	}
@@ -335,7 +350,7 @@ func (feed mailFeed) stream(
 		}
 		if first {
 			// Freeze the head so the backlog ends where live traffic begins.
-			feed.mailboxID, headSequence = page.Mailbox.ID, page.HeadSequence
+			headSequence = page.HeadSequence
 		}
 		if err := accept(page); err != nil {
 			return err
@@ -542,7 +557,8 @@ func runMailInbox(
 	return 0
 }
 
-// mailWatchItem is one line of "orchestra mail watch --json".
+// mailWatchItem is one line of "orchestra mail watch --json" and one item of
+// "orchestra mail wait --json".
 type mailWatchItem struct {
 	Type    string                `json:"type"`
 	Address string                `json:"address"`
@@ -589,62 +605,126 @@ func runMailWatch(
 	flagSet := flag.NewFlagSet("orchestra mail watch", flag.ContinueOnError)
 	flagSet.SetOutput(standardError)
 	flagSet.Usage = func() { printMailWatchUsage(standardError) }
-	connection := registerOperatorFlags(flagSet, lookupEnvironment)
-	afterSequence := flagSet.Int64("after", 0, "Start with mail after this sequence number")
-	lobbyAfterSequence := flagSet.Int64("lobby-after", 0, "Start with lobby mentions after this lobby sequence number")
+	options, exitCode := parseMailWatchOptions(flagSet, arguments, standardError, lookupEnvironment)
+	if options == nil {
+		return exitCode
+	}
+	return streamMailWatch(operationContext, *options, standardOutput, standardError)
+}
+
+// mailWatchOptions selects what "mail watch" and "mail wait" report.
+type mailWatchOptions struct {
+	commandName        string
+	connection         operatorConnectionFlags
+	address            string
+	afterSequence      int64
+	afterExplicit      bool
+	lobbyAfterSequence int64
+	lobbyAfterExplicit bool
+}
+
+// parseMailWatchOptions adds the flags both commands share to flagSet and
+// parses arguments. Without options, the command exits with the returned code.
+func parseMailWatchOptions(
+	flagSet *flag.FlagSet,
+	arguments []string,
+	standardError io.Writer,
+	lookupEnvironment func(string) (string, bool),
+) (*mailWatchOptions, int) {
+	options := &mailWatchOptions{commandName: flagSet.Name()}
+	options.connection = registerOperatorFlags(flagSet, lookupEnvironment)
+	flagSet.Int64Var(&options.afterSequence, "after", 0, "Start with mail after this sequence number")
+	flagSet.Int64Var(&options.lobbyAfterSequence, "lobby-after", 0, "Start with lobby mentions after this lobby sequence number")
 
 	if err := flagSet.Parse(normalizeFlagOrder(flagSet, arguments)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return 0
+			return nil, 0
 		}
-		return 2
+		return nil, 2
 	}
 	if flagSet.NArg() != 1 {
-		fmt.Fprintln(standardError, "orchestra mail watch: expected exactly one <address> argument")
-		return 2
+		fmt.Fprintf(standardError, "%s: expected exactly one <address> argument\n", options.commandName)
+		return nil, 2
 	}
-	if *afterSequence < 0 || *lobbyAfterSequence < 0 {
-		fmt.Fprintln(standardError, "orchestra mail watch: --after and --lobby-after must be greater than or equal to 0")
-		return 2
+	if options.afterSequence < 0 || options.lobbyAfterSequence < 0 {
+		fmt.Fprintf(standardError, "%s: --after and --lobby-after must be greater than or equal to 0\n", options.commandName)
+		return nil, 2
 	}
-	explicit := map[string]bool{}
-	flagSet.Visit(func(visited *flag.Flag) { explicit[visited.Name] = true })
+	options.address = flagSet.Arg(0)
+	flagSet.Visit(func(visited *flag.Flag) {
+		switch visited.Name {
+		case "after":
+			options.afterExplicit = true
+		case "lobby-after":
+			options.lobbyAfterExplicit = true
+		}
+	})
+	return options, 0
+}
 
+func (options mailWatchOptions) mailFeed() mailFeed {
+	return mailFeed{
+		connection: options.connection,
+		address:    options.address,
+		box:        "inbox",
+		unreadOnly: !options.afterExplicit,
+		limit:      mailFollowPageLimit,
+	}
+}
+
+// initialLobbyCursor returns the requested lobby cursor, or the current lobby
+// head. Fix it before reading the mail backlog so a mention posted meanwhile
+// is still reported.
+func (options mailWatchOptions) initialLobbyCursor(operationContext context.Context) (int64, error) {
+	if options.lobbyAfterExplicit {
+		return options.lobbyAfterSequence, nil
+	}
+	head, err := fetchRoomMessages(
+		operationContext, options.connection, protocol.LobbyThreadID,
+		roomReadRequestOptions{Channel: protocol.AllRoomChannels, Limit: 1},
+	)
+	return head.HeadSequence, err
+}
+
+func writeMailWatchItem(output io.Writer, item mailWatchItem) error {
+	if item.Mail != nil {
+		return writeMailMessage(output, *item.Mail)
+	}
+	return writeLobbyEntry(output, *item.Message, false)
+}
+
+func streamMailWatch(
+	operationContext context.Context,
+	options mailWatchOptions,
+	standardOutput io.Writer,
+	standardError io.Writer,
+) int {
 	var outputMutex sync.Mutex
-	address := flagSet.Arg(0)
+	address := options.address
 	write := func(item mailWatchItem) error {
 		outputMutex.Lock()
 		defer outputMutex.Unlock()
 		item.Address = address
-		if *connection.asJSON {
+		if *options.connection.asJSON {
 			return writeCompactJSONLine(standardOutput, item)
 		}
-		if item.Mail != nil {
-			return writeMailMessage(standardOutput, *item.Mail)
-		}
-		return writeLobbyEntry(standardOutput, *item.Message, false)
+		return writeMailWatchItem(standardOutput, item)
 	}
 	fail := func(err error) int {
 		if err == nil || operationContext.Err() != nil {
 			return 0
 		}
-		fmt.Fprintf(standardError, "orchestra mail watch: %v\n", err)
+		fmt.Fprintf(standardError, "%s: %v\n", options.commandName, err)
 		return 1
 	}
 
-	// Fix the lobby cursor before draining the mail backlog so a mention
-	// posted during the drain is still reported.
-	lobby := lobbyFeed{
-		connection: connection,
-		options:    roomReadRequestOptions{Channel: protocol.AllRoomChannels, Limit: 1},
+	lobbyCursor, err := options.initialLobbyCursor(operationContext)
+	if err != nil {
+		return fail(err)
 	}
-	lobbyCursor := *lobbyAfterSequence
-	if !explicit["lobby-after"] {
-		head, err := fetchRoomMessages(operationContext, connection, protocol.LobbyThreadID, lobby.options)
-		if err != nil {
-			return fail(err)
-		}
-		lobbyCursor = head.HeadSequence
+	lobby := lobbyFeed{
+		connection: options.connection,
+		options:    roomReadRequestOptions{Channel: protocol.AllRoomChannels},
 	}
 
 	watchContext, cancelWatch := context.WithCancel(operationContext)
@@ -693,13 +773,7 @@ func runMailWatch(
 		return nil
 	}
 
-	mail := mailFeed{
-		connection: connection,
-		address:    address,
-		box:        "inbox",
-		unreadOnly: !explicit["after"],
-	}
-	mailFailure := mail.stream(watchContext, *afterSequence, followLobby, func(message protocol.MailMessage) error {
+	mailFailure := options.mailFeed().stream(watchContext, options.afterSequence, followLobby, func(message protocol.MailMessage) error {
 		return write(mailWatchItem{Type: mailWatchItemMail, Mail: &message})
 	})
 	cancelWatch()
