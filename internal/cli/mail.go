@@ -362,7 +362,14 @@ func (feed mailFeed) readBacklog(operationContext context.Context, afterSequence
 				return page, nil
 			}
 			feed.limit = requested
-			return feed.read(operationContext, 0, 0)
+			page, err = feed.read(operationContext, 0, 0)
+			if err == nil {
+				err = feed.pin(page.Mailbox)
+			}
+			if err != nil {
+				return mailPage{}, err
+			}
+			return page, nil
 		}
 		// A hub that reports no head also ignores the pinned mailbox id. Follow the
 		// mailbox's own address there, so a reassigned alias cannot mark another

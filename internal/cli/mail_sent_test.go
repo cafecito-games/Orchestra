@@ -131,3 +131,17 @@ func TestCLIMailInboxSentTextNumbersResumeTheFolder(t *testing.T) {
 	assert.NotContains(t, stdout, "For the listener")
 	assert.Contains(t, stdout, "For the second mailbox")
 }
+
+func TestCLIMailInboxRejectsAMovedAddressWhenRereadingAnOlderHub(t *testing.T) {
+	hub := &sentMailHub{count: 35, older: true, smallMail: true}
+	exitCode, stdout, stderr := runAgainstStub(t, func(writer http.ResponseWriter, request *http.Request) {
+		if hub.requests > 0 {
+			_, _ = writer.Write([]byte(`{"mailbox":{"id":"mbox-2","address":"other@node"},"messages":[{"sequence":1,"body":"not yours"}]}`))
+			return
+		}
+		hub.handle(writer, request)
+	}, "mail", "inbox", "worker@node", "--box", "sent", "--limit", "30")
+	assert.Equal(t, 1, exitCode)
+	assert.Empty(t, stdout)
+	assert.Contains(t, stderr, "different mailbox")
+}
