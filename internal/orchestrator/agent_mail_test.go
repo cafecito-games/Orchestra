@@ -38,7 +38,8 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 		ProcessID:   1234,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "claude1234@fabrica", claudeMailbox.Address)
+	require.True(t, protocol.IsAgentPoolName(claudeMailbox.Handle), "handle %q must come from the pool", claudeMailbox.Handle)
+	require.Equal(t, claudeMailbox.Handle+"@fabrica", claudeMailbox.Address)
 	require.Equal(t, "online", claudeMailbox.Status)
 	require.Equal(t, "claude", claudeMailbox.Harness)
 	require.True(t, claudeMailbox.PushCapable)
@@ -51,7 +52,8 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 		ProcessID:   1234,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "claude1234-2@fabrica", secondClaudeMailbox.Address)
+	require.True(t, protocol.IsAgentPoolName(secondClaudeMailbox.Handle))
+	require.NotEqual(t, claudeMailbox.Handle, secondClaudeMailbox.Handle, "a second session on the same host needs its own name")
 	require.NotEqual(t, claudeMailbox.ID, secondClaudeMailbox.ID)
 
 	codexMailbox, err := service.RegisterClientMailbox("codex-client", "sess-codex-1", &protocol.ClientMailRegistration{
@@ -62,7 +64,9 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 		ProcessID:   345,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "codex345@bunker", codexMailbox.Address)
+	require.True(t, protocol.IsAgentPoolName(codexMailbox.Handle))
+	require.NotEqual(t, claudeMailbox.Handle, codexMailbox.Handle, "names are unique hub-wide, not per host")
+	require.Equal(t, codexMailbox.Handle+"@bunker", codexMailbox.Address)
 
 	claudeCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "claude-desktop", SessionID: "sess-claude-1"}
 	codexCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "codex-client", SessionID: "sess-codex-1"}
@@ -74,7 +78,7 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "auth-api@fabrica", renamedClaude.Address)
 	require.True(t, renamedClaude.CustomHandle)
-	require.Contains(t, renamedClaude.Aliases, "claude1234@fabrica")
+	require.Contains(t, renamedClaude.Aliases, claudeMailbox.Address)
 
 	_, err = service.SetMailIdentity(claudeCaller, SetMailIdentityInput{
 		Name: "auth-api@otherhost",
@@ -87,7 +91,7 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = service.SetMailIdentity(claudeCaller, SetMailIdentityInput{
-		Name: "claude1234-2",
+		Name: secondClaudeMailbox.Handle,
 	})
 	assertOperationErrorCode(t, err, "address_in_use")
 
@@ -101,9 +105,9 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 
 	sentViaAlias, err := service.SendMail(codexCaller, SendMailInput{
 		IdempotencyKey: "alias-send-1",
-		To:             "claude1234@fabrica",
+		To:             claudeMailbox.Address,
 		Subject:        "Checking old alias routing",
-		Body:           "Does mail to claude1234@fabrica still arrive at auth-api@fabrica?",
+		Body:           "Does mail to " + claudeMailbox.Address + " still arrive at auth-api@fabrica?",
 	})
 	require.NoError(t, err)
 	require.Equal(t, "reviewer@bunker", sentViaAlias.Message.FromAddress)

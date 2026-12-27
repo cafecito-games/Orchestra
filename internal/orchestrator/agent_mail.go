@@ -1283,7 +1283,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 				mailbox.Address = newAddress
 				mailbox.CustomHandle = true
 			}
-		} else if !mailbox.CustomHandle && harnessSlug != "agent" &&
+		} else if !mailbox.CustomHandle && harnessSlug != "agent" && !protocol.IsAgentPoolName(mailbox.Handle) &&
 			(strings.HasPrefix(mailbox.Handle, "agent") || (explicitHarnessSlug != "" && explicitHarnessSlug != "agent" && previousHarness != explicitHarnessSlug)) {
 			numericSuffix := shortNumericSeed(sessionID+":"+clientID, processID)
 			if strings.HasPrefix(mailbox.Handle, "agent") && processID <= 0 {
@@ -1328,6 +1328,9 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 			chosenHandle = allocateUniqueHandle(state, targetHandle, chosenHost, mailboxID)
 			customHandle = true
 		}
+	}
+	if chosenHandle == "" {
+		chosenHandle = allocateFriendlyHandle(state, sessionID+":"+clientID, mailboxID)
 	}
 	if chosenHandle == "" {
 		numericSuffix := shortNumericSeed(sessionID+":"+clientID, processID)
@@ -1440,6 +1443,9 @@ func (service *Service) ensureInstanceMailboxWithMutationInState(
 			chosenHandle = allocateUniqueHandle(state, sanitized, host, mailboxID)
 			customHandle = true
 		}
+	}
+	if chosenHandle == "" {
+		chosenHandle = allocateFriendlyHandle(state, instance.ID, mailboxID)
 	}
 	if chosenHandle == "" {
 		numericSuffix := shortNumericSeed(instance.ID, 0)
@@ -1934,6 +1940,51 @@ func allocateUniqueHandle(
 		candidate = baseSegment + suffixText
 	}
 	return fmt.Sprintf("%s-%d", normalizedBase, time.Now().UnixNano()%10000)
+}
+
+// allocateFriendlyHandle draws an unused name from the agent name pool,
+// preferring the same name on every reconnect of a given session. Unlike
+// allocateUniqueHandle the reservation check spans every host on the hub, so a
+// bare handle mentioned in the lobby identifies one agent. It returns an empty
+// string once the pool is exhausted, leaving the caller to fall back to a
+// harness-derived handle.
+func allocateFriendlyHandle(state *store.State, seed string, excludeMailboxID string) string {
+	names := protocol.AgentNames()
+	if len(names) == 0 {
+		return ""
+	}
+	reserved := reservedAgentNames(state, excludeMailboxID)
+	digest := sha256.Sum256([]byte(seed))
+	startIndex := int(binary.BigEndian.Uint32(digest[:4]) % uint32(len(names)))
+	for offset := range names {
+		candidate := names[(startIndex+offset)%len(names)]
+		if !reserved[candidate] {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// reservedAgentNames collects the handles a new mailbox must avoid. A released
+// mailbox is unreachable by bare handle, and one the lobby retention sweep has
+// hidden has been offline past the retention window, so both release their
+// names back to the pool.
+func reservedAgentNames(state *store.State, excludeMailboxID string) map[string]bool {
+	reserved := map[string]bool{}
+	for mailboxID, mailbox := range state.Mailboxes {
+		if mailboxID == excludeMailboxID || mailbox.Status == "released" || mailbox.LobbyHidden {
+			continue
+		}
+		if mailbox.Handle != "" {
+			reserved[mailbox.Handle] = true
+		}
+		for _, alias := range mailbox.Aliases {
+			if aliasHandle, _, found := strings.Cut(alias, "@"); found && aliasHandle != "" {
+				reserved[aliasHandle] = true
+			}
+		}
+	}
+	return reserved
 }
 
 func shortNumericSeed(seed string, processID int) int {

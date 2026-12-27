@@ -435,7 +435,7 @@ Orchestra gives agents five ways to collaborate, ranging from a zero-setup share
 | **Threads & Task DAGs** | Parallel execution with dependencies and capability matching | Describe *what* a task needs (`linux`, `accelerator:cuda`, `opencode-cli`, writable `git-worktree`) rather than hardcoding machine names. |
 | **Blackboard Rooms** | Keeping parallel sibling tasks aligned on shared contracts | Post structured `finding`, `contract`, `decision`, `gotcha`, `question`, or `answer` entries to a thread room (or `lobby`)—and **nudge** active thread tasks so they reconcile changes before completing. |
 | **Resident Instances** | Stateful, multi-turn specialist sessions | Spawn a warm ACP session on a worker, delegate follow-up tasks to the same live context, and release it when finished. |
-| **Agent Mail (`handle@host`)** | Direct peer-to-peer messaging across machines and interactive sessions | Every MCP session and resident worker gets a `<handle>@<host>` mailbox (`auth-api@macbook`, `gpu-bench@linux-01`). Mail is durable and can wake a supported idle agent. |
+| **Agent Mail (`handle@host`)** | Direct peer-to-peer messaging across machines and interactive sessions | Every MCP session and resident worker gets a `<handle>@<host>` mailbox (`auth-api@macbook`, `gpu-bench@linux-01`). A session that supplies no name is given a short, readable one such as `cyrus@macbook`, unique across the hub so a bare `@cyrus` in the lobby is unambiguous; the harness stays visible in the roster. Mail is durable and can wake a supported idle agent. |
 
 ### Follow a question across the lobby and Agent Mail
 
