@@ -238,11 +238,6 @@ const (
 	mailFollowRetryDelay   = 2 * time.Second
 )
 
-// JSON escaping can expand a maximum-size mail body sixfold. Ten such
-// messages still fit the operator client's 8 MiB response limit, so a follower
-// never stalls on a page it cannot decode.
-const mailFollowPageLimit = 10
-
 type mailFeed struct {
 	connection operatorConnectionFlags
 	address    string
@@ -319,6 +314,51 @@ func (feed *mailFeed) pin(mailbox protocol.AgentMailbox) error {
 	return nil
 }
 
+// readBacklog returns up to the feed's limit of stored messages after
+// afterSequence, reading them in pages that always fit a response. When a later
+// page fails it returns the earlier ones with the error: the hub may already
+// have marked them read, so the caller must still show them.
+func (feed mailFeed) readBacklog(operationContext context.Context, afterSequence int64) (mailPage, error) {
+	remaining := feed.limit
+	if remaining <= 0 {
+		remaining = protocol.DefaultMailReadLimit
+	}
+	remaining = min(remaining, protocol.MaximumMailReadLimit)
+
+	var collected mailPage
+	for first := true; ; first = false {
+		feed.limit = min(remaining, operatorPageLimit)
+		page, err := feed.read(operationContext, afterSequence, 0)
+		if err == nil {
+			err = feed.pin(page.Mailbox)
+		}
+		if err != nil {
+			collected.HasMore = !first
+			return collected, err
+		}
+		// A hub that reports no head also ignores the pinned mailbox id. Follow the
+		// mailbox's own address there, so a reassigned alias cannot mark another
+		// mailbox's mail read.
+		if page.HeadSequence == nil {
+			feed.address = page.Mailbox.Address
+		}
+		received := page.Messages
+		if !first {
+			page.Messages = slices.Concat(collected.Messages, received)
+		}
+		collected = page
+		remaining -= len(received)
+		if len(received) == 0 || remaining <= 0 || !page.HasMore {
+			return collected, nil
+		}
+		lastSequence := received[len(received)-1].Sequence
+		if lastSequence <= afterSequence {
+			return collected, nil
+		}
+		afterSequence = lastSequence
+	}
+}
+
 // stream emits the stored messages after afterSequence that match the feed,
 // then every message that arrives until the context ends. The unread filter
 // selects the backlog only: mail that arrives while following is emitted even
@@ -330,8 +370,8 @@ func (feed mailFeed) stream(
 	onMailbox func(protocol.AgentMailbox) error,
 	emit func(protocol.MailMessage) error,
 ) error {
-	if feed.limit <= 0 || feed.limit > mailFollowPageLimit {
-		feed.limit = mailFollowPageLimit
+	if feed.limit <= 0 || feed.limit > operatorPageLimit {
+		feed.limit = operatorPageLimit
 	}
 	accept := func(page mailPage) error {
 		if err := feed.pin(page.Mailbox); err != nil {
@@ -454,14 +494,15 @@ Flags:
   --unread         Show only unread messages (default for tail). With --follow it
                    selects the starting backlog; mail that arrives later is always shown
   --after int      Show messages after this sequence number
-  --limit int      Maximum messages per request (default %d; at most %d with --follow)
+  --limit int      Maximum messages to return (default %d, at most %d). With --follow,
+                   the number of messages per request (at most %d)
   --mark-read      Mark returned inbox messages as read
   --follow         Stream new inbox messages until interrupted (default for tail).
                    With --json, emits one JSON message per line
   --json           Emit JSON
 
 Connection flags (--endpoint, --token, --config, --profile, --tls-ca) match the other operator commands.
-`, protocol.DefaultMailReadLimit, mailFollowPageLimit)
+`, protocol.DefaultMailReadLimit, protocol.MaximumMailReadLimit, operatorPageLimit)
 }
 
 func runMailInbox(
@@ -536,15 +577,25 @@ func runMailInbox(
 		return 0
 	}
 
-	page, err := feed.read(operationContext, *afterSequence, 0)
+	var page mailPage
+	var err error
+	if feed.box == "" || strings.EqualFold(feed.box, "inbox") {
+		page, err = feed.readBacklog(operationContext, *afterSequence)
+	} else {
+		page, err = feed.read(operationContext, *afterSequence, 0)
+	}
+	exitCode := 0
 	if err != nil {
-		fmt.Fprintf(standardError, "orchestra mail inbox: %v\n", err)
-		return 1
+		fmt.Fprintf(standardError, "orchestra mail inbox: %v\n", suggestSmallerLimit(err))
+		if len(page.Messages) == 0 {
+			return 1
+		}
+		exitCode = 1
 	}
 	result := page.ReadMailResult
 
 	if *connection.asJSON {
-		return writePrettyJSON(standardOutput, standardError, result)
+		return max(exitCode, writePrettyJSON(standardOutput, standardError, result))
 	}
 	fmt.Fprintf(standardOutput, "Mailbox: %s (status=%s, unread=%d)\n", result.Mailbox.Address, result.Mailbox.Status, result.Mailbox.UnreadCount)
 	if len(result.Messages) == 0 {
@@ -554,7 +605,7 @@ func runMailInbox(
 	for _, message := range result.Messages {
 		_ = writeMailMessage(standardOutput, message)
 	}
-	return 0
+	return exitCode
 }
 
 // mailWatchItem is one line of "orchestra mail watch --json" and one item of
@@ -668,7 +719,7 @@ func (options mailWatchOptions) mailFeed() mailFeed {
 		address:    options.address,
 		box:        "inbox",
 		unreadOnly: !options.afterExplicit,
-		limit:      mailFollowPageLimit,
+		limit:      operatorPageLimit,
 	}
 }
 

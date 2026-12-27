@@ -233,7 +233,7 @@ func runLobbyRead(
 		if *follow && operationContext.Err() != nil {
 			return 0
 		}
-		fmt.Fprintf(standardError, "orchestra lobby: %v\n", err)
+		fmt.Fprintf(standardError, "orchestra lobby: %v\n", suggestSmallerLimit(err))
 		return 1
 	}
 	after := max(*afterSequence, initial.ThroughSequence)
