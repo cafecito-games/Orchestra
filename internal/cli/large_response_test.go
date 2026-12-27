@@ -459,6 +459,29 @@ func TestCLIMailInboxStopsWhenTheAddressMovesBetweenPages(t *testing.T) {
 	assert.Contains(t, stderr, "different mailbox")
 }
 
+func TestCLIMailInboxMarkReadFollowsTheMailboxWhenAnAliasMovesOnAnOlderHub(t *testing.T) {
+	// An older hub ignores the pinned mailbox id, so asking for the alias again
+	// would mark the new owner's mail read.
+	var laterAddresses []string
+	exitCode, stdout, stderr := runAgainstStub(t, func(writer http.ResponseWriter, request *http.Request) {
+		after := queryInteger(request, "afterSequence")
+		if after > 0 {
+			laterAddresses = append(laterAddresses, request.URL.Query().Get("address"))
+		}
+		messages := []protocol.MailMessage{}
+		for sequence := after + 1; sequence <= min(after+queryInteger(request, "limit"), 15); sequence++ {
+			messages = append(messages, protocol.MailMessage{Sequence: int64(sequence)})
+		}
+		_ = json.NewEncoder(writer).Encode(map[string]any{
+			"mailbox":  protocol.AgentMailbox{ID: "mbox-1", Address: "worker@node"},
+			"messages": messages, "hasMore": after == 0,
+		})
+	}, "mail", "inbox", "old-alias@node", "--mark-read", "--json")
+	require.Equal(t, 0, exitCode, stderr)
+	requireSequences(t, decodeSequencedEntries(t, stdout).Messages, 1, 15)
+	assert.Equal(t, []string{"worker@node"}, laterAddresses)
+}
+
 func TestCLIMailInboxMarksOnlyTheRequestedMailRead(t *testing.T) {
 	service, runCLI, _ := startLobbyCLITestHub(t)
 	listener := registerMailFollowListener(t, service)

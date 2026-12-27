@@ -336,6 +336,12 @@ func (feed mailFeed) readBacklog(operationContext context.Context, afterSequence
 			collected.HasMore = !first
 			return collected, err
 		}
+		// A hub that reports no head also ignores the pinned mailbox id. Follow the
+		// mailbox's own address there, so a reassigned alias cannot mark another
+		// mailbox's mail read.
+		if page.HeadSequence == nil {
+			feed.address = page.Mailbox.Address
+		}
 		received := page.Messages
 		if !first {
 			page.Messages = slices.Concat(collected.Messages, received)
