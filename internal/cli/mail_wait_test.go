@@ -119,24 +119,38 @@ func TestCLIMailWaitEmitsTheReadyBatchWithResumeCursors(t *testing.T) {
 	assert.Len(t, inbox.Messages, mailCount, "waiting marks nothing read")
 }
 
-func TestCLIMailWaitPagesThroughLobbyPostsLargerThanOneResponse(t *testing.T) {
-	service, runCLI, _ := startLobbyCLITestHub(t)
-	listener := registerMailFollowListener(t, service)
-	sendTestMail(t, service, listener.Address, "large-mail", "Do not lose me")
-	// JSON escapes every angle bracket to six bytes, so these posts exceed the
-	// operator client's response limit when they share one page.
-	report := strings.Repeat("<", 60000)
-	for index := range 25 {
-		postLobbyQuestion(t, service, fmt.Sprintf("large-%d", index), report)
+func TestCLIMailWaitPagesTheLobbyWithinTheResponseLimit(t *testing.T) {
+	// A hundred escaped maximum-size posts would exceed the operator client's
+	// response limit, so the collector must ask for small pages and follow them.
+	const postCount = 25
+	lookupEnvironment := mailWaitTestEnvironment(t, func(writer http.ResponseWriter, request *http.Request) {
+		if !strings.HasSuffix(request.URL.Path, "/room/wait") {
+			_, _ = writer.Write([]byte(`{"mailbox":{"id":"mbox-1","address":"worker@node","handle":"worker"},"messages":[],"headSequence":0}`))
+			return
+		}
+		query := request.URL.Query()
+		after, afterErr := strconv.Atoi(query.Get("after"))
+		limit, limitErr := strconv.Atoi(query.Get("limit"))
+		if afterErr != nil || limitErr != nil || limit > 10 {
+			http.Error(writer, "page is too large", http.StatusInternalServerError)
+			return
+		}
+		through := min(after+limit, postCount)
+		posts := []protocol.RoomMessage{}
+		for sequence := after + 1; sequence <= through; sequence++ {
+			posts = append(posts, protocol.RoomMessage{Sequence: int64(sequence), Kind: "question", Body: "@worker please look"})
+		}
+		_ = json.NewEncoder(writer).Encode(orchestrator.WaitRoomResult{
+			Messages: posts, HeadSequence: postCount, ThroughSequence: int64(through),
+		})
+	})
+	command := startFollowedCommand(t, lookupEnvironment, "mail", "wait", "worker@node", "--json", "--lobby-after", "0")
+	result := decodeMailWait(t, command.requireExit(t, 0))
+	require.Len(t, result.Items, postCount)
+	for index, item := range result.Items {
+		assert.Equal(t, int64(index+1), item.Message.Sequence)
 	}
-	postLobbyQuestion(t, service, "large-mention", "@listener after the reports")
-
-	code, stdout, stderr := runCLI(t.Context(), "mail", "wait", listener.Address, "--json", "--lobby-after", "0")
-	require.Equal(t, 0, code, stderr)
-	result := decodeMailWait(t, stdout)
-	require.Len(t, result.Items, 2)
-	assert.Equal(t, "Do not lose me", result.Items[0].Mail.Body)
-	assert.Contains(t, result.Items[1].Message.Body, "after the reports")
+	assert.Equal(t, int64(postCount), *result.NextLobbyAfter)
 }
 
 func TestCLIMailWaitBlocksUntilAnArrivalAndRearmsWithoutLoss(t *testing.T) {
