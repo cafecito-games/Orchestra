@@ -296,7 +296,7 @@ func (connection operatorConnectionFlags) requestJSONWithTimeout(
 	}
 	defer response.Body.Close()
 
-	responseBytes, err := io.ReadAll(io.LimitReader(response.Body, 8*1024*1024))
+	responseBytes, err := io.ReadAll(io.LimitReader(response.Body, operatorResponseByteLimit+1))
 	if err != nil {
 		return err
 	}
@@ -312,12 +312,33 @@ func (connection operatorConnectionFlags) requestJSONWithTimeout(
 		}
 		return fmt.Errorf("HTTP %d from %s", response.StatusCode, apiPath)
 	}
+	if len(responseBytes) > operatorResponseByteLimit {
+		return fmt.Errorf("response from %s %w", apiPath, errResponseTooLarge)
+	}
 	if destination != nil && len(responseBytes) > 0 {
 		if err := json.Unmarshal(responseBytes, destination); err != nil {
 			return fmt.Errorf("decode response from %s: %w", apiPath, err)
 		}
 	}
 	return nil
+}
+
+const operatorResponseByteLimit = 8 * 1024 * 1024
+
+// JSON escaping can expand a maximum-size mail or room body sixfold, and a room
+// post can carry another 256 KiB of blocks. Ten such entries still fit the
+// response limit, so a page of this size can always be decoded.
+const operatorPageLimit = 10
+
+var errResponseTooLarge = errors.New("exceeds 8 MiB")
+
+// suggestSmallerLimit completes an oversized-response error for commands that
+// have a --limit flag.
+func suggestSmallerLimit(err error) error {
+	if errors.Is(err, errResponseTooLarge) {
+		return fmt.Errorf("%w; try a smaller --limit", err)
+	}
+	return err
 }
 
 func resolveHTTPBaseURL(rawEndpoint string) (string, error) {
@@ -801,7 +822,7 @@ func runThreads(
 		Threads []protocol.Thread `json:"threads"`
 	}
 	if err := connection.requestJSON(operationContext, http.MethodGet, "/api/threads", query, nil, &payload); err != nil {
-		fmt.Fprintf(standardError, "orchestra threads: %v\n", err)
+		fmt.Fprintf(standardError, "orchestra threads: %v\n", suggestSmallerLimit(err))
 		return 1
 	}
 	if *connection.asJSON {

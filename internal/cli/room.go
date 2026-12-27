@@ -326,7 +326,7 @@ func runRoomRead(
 		Labels:        labelFilters.values,
 	})
 	if err != nil {
-		fmt.Fprintf(standardError, "orchestra room read: %v\n", err)
+		fmt.Fprintf(standardError, "orchestra room read: %v\n", suggestSmallerLimit(err))
 		return 1
 	}
 
@@ -431,15 +431,8 @@ func runRoomWait(
 	currentCursor := strings.TrimSpace(*eventCursor)
 	deadline := time.Now().Add(*timeout)
 
-	var lastResult orchestrator.WaitRoomResult
-	for {
-		remaining := max(time.Until(deadline), 0)
-		sliceMilliseconds := min(int(remaining.Milliseconds()), protocol.MaximumWaitMilliseconds)
-		if remaining > 0 && sliceMilliseconds == 0 {
-			sliceMilliseconds = 1
-		}
-
-		result, err := fetchRoomWaitSlice(
+	fetch := func(pageLimit int, timeoutMilliseconds int) (orchestrator.WaitRoomResult, error) {
+		page, err := fetchRoomWaitSlice(
 			operationContext,
 			connection,
 			threadID,
@@ -450,28 +443,69 @@ func runRoomWait(
 			kinds.values,
 			labelFilters.values,
 			trimmedMentions,
-			*limit,
-			sliceMilliseconds,
+			pageLimit,
+			timeoutMilliseconds,
 		)
 		if err != nil {
-			if operationContext.Err() != nil {
-				return roomWaitCanceledExitCode
-			}
-			fmt.Fprintf(standardError, "orchestra room wait: %v\n", err)
-			return 1
+			return page, err
 		}
-		lastResult = result
-		if !hasAfter || result.ThroughSequence > currentAfter {
-			currentAfter = result.ThroughSequence
+		if !hasAfter || page.ThroughSequence > currentAfter {
+			currentAfter = page.ThroughSequence
 		}
 		hasAfter = true
-		if result.EventCursor != "" {
-			currentCursor = result.EventCursor
+		if page.EventCursor != "" {
+			currentCursor = page.EventCursor
+		}
+		return page, nil
+	}
+	fail := func(err error) int {
+		if operationContext.Err() != nil {
+			return roomWaitCanceledExitCode
+		}
+		fmt.Fprintf(standardError, "orchestra room wait: %v\n", suggestSmallerLimit(err))
+		return 1
+	}
+	entryLimit := roomEntryLimit(*limit)
+
+	var lastResult orchestrator.WaitRoomResult
+	for {
+		remaining := max(time.Until(deadline), 0)
+		sliceMilliseconds := min(int(remaining.Milliseconds()), protocol.MaximumWaitMilliseconds)
+		if remaining > 0 && sliceMilliseconds == 0 {
+			sliceMilliseconds = 1
 		}
 
+		pageLimit := min(entryLimit, operatorPageLimit)
+		result, err := fetch(pageLimit, sliceMilliseconds)
+		if err != nil {
+			return fail(err)
+		}
+		lastResult = result
+
 		if len(result.Messages) > 0 || len(result.Events) > 0 || result.CursorExpired {
+			// Collect the rest of what is ready. Without --after, the posts that
+			// ended the wait cannot be requested again, so a failure here still
+			// prints them and reports the error afterwards.
+			exitCode := 0
+			messageCount, eventCount := len(result.Messages), len(result.Events)
+			for !result.CursorExpired && (messageCount >= pageLimit || eventCount >= pageLimit) {
+				pageLimit = min(entryLimit-max(len(result.Messages), len(result.Events)), operatorPageLimit)
+				if pageLimit <= 0 {
+					break
+				}
+				page, err := fetch(pageLimit, 0)
+				if err != nil {
+					exitCode = fail(err)
+					break
+				}
+				messageCount, eventCount = len(page.Messages), len(page.Events)
+				page.Messages = append(result.Messages, page.Messages...)
+				page.Events = append(result.Events, page.Events...)
+				page.TimedOut = false
+				result = page
+			}
 			if *connection.asJSON {
-				return writePrettyJSON(standardOutput, standardError, result)
+				return max(exitCode, writePrettyJSON(standardOutput, standardError, result))
 			}
 			if display := newTerminalDisplay(standardOutput, lookupEnvironment); display.width > 0 && !*plain {
 				if err := display.writeRoomActivity(standardOutput, result.Messages, result.Events); err != nil {
@@ -485,7 +519,7 @@ func runRoomWait(
 				fmt.Fprintln(standardOutput, "Event cursor expired; advanced to current stream floor.")
 			}
 			fmt.Fprintf(standardOutput, "Next: %s\n", formatRoomWaitNextCommand(threadID, trimmedChannel, result.ThroughSequence, result.EventCursor))
-			return 0
+			return exitCode
 		}
 
 		if operationContext.Err() != nil {
@@ -662,7 +696,47 @@ type roomReadRequestOptions struct {
 	Labels        []string
 }
 
+// fetchRoomMessages reads one range of a room. It asks for the whole range at
+// once and falls back to small pages only when that response is too large,
+// because paging every read would be slow against a remote hub.
 func fetchRoomMessages(
+	operationContext context.Context,
+	connection operatorConnectionFlags,
+	threadID string,
+	options roomReadRequestOptions,
+) (orchestrator.ReadRoomResult, error) {
+	remaining := roomEntryLimit(options.Limit)
+	result, err := fetchRoomPage(operationContext, connection, threadID, options)
+	if !errors.Is(err, errResponseTooLarge) || remaining <= operatorPageLimit {
+		return result, err
+	}
+
+	var messages []protocol.RoomMessage
+	for {
+		options.Limit = min(remaining, operatorPageLimit)
+		page, err := fetchRoomPage(operationContext, connection, threadID, options)
+		if err != nil {
+			return orchestrator.ReadRoomResult{}, err
+		}
+		messages = append(messages, page.Messages...)
+		remaining -= len(page.Messages)
+		if remaining <= 0 || !page.HasMore || page.ThroughSequence <= options.AfterSequence {
+			page.Messages = messages
+			return page, nil
+		}
+		options.AfterSequence = page.ThroughSequence
+	}
+}
+
+// roomEntryLimit is the number of entries the hub returns for a requested limit.
+func roomEntryLimit(requested int) int {
+	if requested == 0 {
+		return protocol.DefaultRoomReadLimit
+	}
+	return min(requested, protocol.MaximumRoomReadLimit)
+}
+
+func fetchRoomPage(
 	operationContext context.Context,
 	connection operatorConnectionFlags,
 	threadID string,
@@ -754,7 +828,7 @@ func streamRoomActivity(
 			options.Kinds,
 			options.Labels,
 			options.Mentions,
-			0,
+			operatorPageLimit,
 			protocol.MaximumWaitMilliseconds,
 		)
 		if err != nil {
