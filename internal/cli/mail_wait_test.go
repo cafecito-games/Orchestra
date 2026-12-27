@@ -119,6 +119,26 @@ func TestCLIMailWaitEmitsTheReadyBatchWithResumeCursors(t *testing.T) {
 	assert.Len(t, inbox.Messages, mailCount, "waiting marks nothing read")
 }
 
+func TestCLIMailWaitPagesThroughLobbyPostsLargerThanOneResponse(t *testing.T) {
+	service, runCLI, _ := startLobbyCLITestHub(t)
+	listener := registerMailFollowListener(t, service)
+	sendTestMail(t, service, listener.Address, "large-mail", "Do not lose me")
+	// JSON escapes every angle bracket to six bytes, so these posts exceed the
+	// operator client's response limit when they share one page.
+	report := strings.Repeat("<", 60000)
+	for index := range 25 {
+		postLobbyQuestion(t, service, fmt.Sprintf("large-%d", index), report)
+	}
+	postLobbyQuestion(t, service, "large-mention", "@listener after the reports")
+
+	code, stdout, stderr := runCLI(t.Context(), "mail", "wait", listener.Address, "--json", "--lobby-after", "0")
+	require.Equal(t, 0, code, stderr)
+	result := decodeMailWait(t, stdout)
+	require.Len(t, result.Items, 2)
+	assert.Equal(t, "Do not lose me", result.Items[0].Mail.Body)
+	assert.Contains(t, result.Items[1].Message.Body, "after the reports")
+}
+
 func TestCLIMailWaitBlocksUntilAnArrivalAndRearmsWithoutLoss(t *testing.T) {
 	service, runCLI, lookupEnvironment := startLobbyCLITestHub(t)
 	listener := registerMailFollowListener(t, service)

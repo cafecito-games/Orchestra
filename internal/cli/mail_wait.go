@@ -14,6 +14,10 @@ import (
 
 const mailWaitCommand = "orchestra mail wait"
 
+// Lobby bodies share the mail body's size limit and JSON expansion, so the same
+// page size keeps a response within the operator client's limit.
+const mailWaitLobbyPageLimit = mailFollowPageLimit
+
 // mailWaitResult is the output of "orchestra mail wait --json".
 type mailWaitResult struct {
 	Address string          `json:"address"`
@@ -239,7 +243,7 @@ func (collector *mailWaitCollector) readLobby(
 ) (orchestrator.WaitRoomResult, error) {
 	return fetchRoomWaitSlice(
 		operationContext, collector.mail.connection, protocol.LobbyThreadID,
-		true, collector.lobbyCursor, "", protocol.AllRoomChannels, nil, nil, "", 0, waitMilliseconds,
+		true, collector.lobbyCursor, "", protocol.AllRoomChannels, nil, nil, "", mailWaitLobbyPageLimit, waitMilliseconds,
 	)
 }
 
