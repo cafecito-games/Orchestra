@@ -144,8 +144,11 @@ type ReadMailInput struct {
 	Box               string `json:"box,omitempty"`
 	UnreadOnly        bool   `json:"unreadOnly,omitempty"`
 	AfterSequence     int64  `json:"afterSequence,omitempty"`
-	Limit             int    `json:"limit,omitempty"`
-	MarkRead          *bool  `json:"markRead,omitempty"`
+	// AfterSentSequence is the sent folder's cursor. AfterSequence only applies
+	// to the inbox.
+	AfterSentSequence int64 `json:"afterSentSequence,omitempty"`
+	Limit             int   `json:"limit,omitempty"`
+	MarkRead          *bool `json:"markRead,omitempty"`
 }
 
 type ReadMailResult struct {
@@ -784,6 +787,7 @@ func (service *Service) SendMail(
 			ConversationID: conversationID,
 			ID:             protocol.NewIdentifier("mail"),
 			Sequence:       sequence,
+			SentSequence:   nextSentSequenceForMailbox(state, senderMailbox.ID),
 			SourceKey:      sourceKey,
 			IdempotencyKey: idempotencyKey,
 			Digest:         digest,
@@ -902,6 +906,12 @@ func (service *Service) ReadMail(
 	}
 	if box != "inbox" && box != "sent" {
 		return ReadMailResult{}, invalidRequest("box must be inbox or sent")
+	}
+	if input.AfterSentSequence < 0 {
+		return ReadMailResult{}, invalidRequest("afterSentSequence must be greater than or equal to 0")
+	}
+	if input.AfterSentSequence > 0 && box != "sent" {
+		return ReadMailResult{}, invalidRequest("afterSentSequence requires box=sent; use afterSequence for the inbox")
 	}
 
 	limit := input.Limit
@@ -2179,6 +2189,16 @@ func nextMailSequenceForMailbox(state *store.State, mailboxID string) int64 {
 	return maximumSequence + 1
 }
 
+func nextSentSequenceForMailbox(state *store.State, mailboxID string) int64 {
+	var maximumSequence int64
+	for _, message := range state.MailMessages {
+		if message.FromMailboxID == mailboxID {
+			maximumSequence = max(maximumSequence, message.SentSequence)
+		}
+	}
+	return maximumSequence + 1
+}
+
 func collectMailMessages(
 	state *store.State,
 	mailboxID string,
@@ -2191,7 +2211,7 @@ func collectMailMessages(
 			continue
 		}
 		if box == "sent" {
-			if message.FromMailboxID != mailboxID {
+			if message.FromMailboxID != mailboxID || message.SentSequence <= input.AfterSentSequence {
 				continue
 			}
 		} else {
@@ -2209,10 +2229,11 @@ func collectMailMessages(
 	}
 
 	slices.SortFunc(matched, func(left, right protocol.MailMessage) int {
-		if box == "inbox" {
-			if compared := cmp.Compare(left.Sequence, right.Sequence); compared != 0 {
-				return compared
-			}
+		if box == "sent" {
+			return cmp.Compare(left.SentSequence, right.SentSequence)
+		}
+		if compared := cmp.Compare(left.Sequence, right.Sequence); compared != 0 {
+			return compared
 		}
 		if compared := cmp.Compare(left.CreatedAt, right.CreatedAt); compared != 0 {
 			return compared

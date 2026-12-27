@@ -109,9 +109,12 @@ type AgentMailbox struct {
 }
 
 type MailMessage struct {
-	ConversationID  string            `json:"conversationId,omitempty"`
-	ID              string            `json:"id"`
-	Sequence        int64             `json:"sequence"`
+	ConversationID string `json:"conversationId,omitempty"`
+	ID             string `json:"id"`
+	Sequence       int64  `json:"sequence"`
+	// SentSequence counts the messages a mailbox has sent, starting at 1.
+	// Sequence is per recipient, so it cannot order a sent folder.
+	SentSequence    int64             `json:"sentSequence,omitempty"`
 	SourceKey       string            `json:"sourceKey"`
 	IdempotencyKey  string            `json:"idempotencyKey"`
 	Digest          string            `json:"digest"`

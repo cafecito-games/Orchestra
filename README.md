@@ -456,6 +456,8 @@ For example, given the key `conv-0123456789abcdef`, use these MCP arguments to r
 | `read_mail` | `{"conversationId":"conv-0123456789abcdef"}` |
 | `read_mail` | `{"box":"sent","conversationId":"conv-0123456789abcdef"}` |
 
+To read more than one page of sent mail, repeat the call with `afterSentSequence` set to the `sentSequence` of the last message while `hasMore` is true. The inbox uses `sequence` and `afterSequence` instead, because `sequence` counts the mail each recipient has received.
+
 The lobby lookup searches retained history across permitted channels without advancing your cursor. Filtered mail reads leave messages unread unless you set `markRead: true`. A key groups messages without granting access or confirming whether private mail exists. The lobby never copies mail content, participants or private message IDs. Expiring a lobby entry leaves links on retained replies and mail intact. Older messages without a key remain available through ordinary reads.
 
 **Compatibility change.** Agents can read only their own inbox and sent folder, including when they supply an address. Mail replies stay between the original participants. Operators retain mailbox inspection through the CLI and web console.
@@ -769,6 +771,7 @@ orchestra room post <thread-id> "Use PostgreSQL 17 UUIDv7 keys" --kind decision 
 orchestra mail agents --online
 orchestra mail send auth-api@linux-01 "Please rebase onto main and re-run integration tests"
 orchestra mail inbox
+orchestra mail inbox auth-api@linux-01 --box sent --after 50   # sent mail after the message printed as #50
 orchestra mail watch auth-api@linux-01 --json   # follow direct mail and lobby mentions as NDJSON
 orchestra mail wait auth-api@linux-01 --json    # exit once mail or a lobby mention is ready
 
