@@ -275,7 +275,11 @@ func (feed mailFeed) read(
 		query.Set("unreadOnly", "true")
 	}
 	if afterSequence > 0 {
-		query.Set("afterSequence", strconv.FormatInt(afterSequence, 10))
+		cursorName := "afterSequence"
+		if feed.isSentFolder() {
+			cursorName = "afterSentSequence"
+		}
+		query.Set(cursorName, strconv.FormatInt(afterSequence, 10))
 	}
 	if feed.limit > 0 {
 		query.Set("limit", strconv.Itoa(feed.limit))
@@ -314,6 +318,19 @@ func (feed *mailFeed) pin(mailbox protocol.AgentMailbox) error {
 	return nil
 }
 
+func (feed mailFeed) isSentFolder() bool {
+	return strings.EqualFold(feed.box, "sent")
+}
+
+// cursorOf returns the number that resumes this folder after message. It is
+// zero for sent mail from a hub that predates sent sequences.
+func (feed mailFeed) cursorOf(message protocol.MailMessage) int64 {
+	if feed.isSentFolder() {
+		return message.SentSequence
+	}
+	return message.Sequence
+}
+
 // readBacklog returns up to the feed's limit of stored messages after
 // afterSequence, reading them in pages that always fit a response. When a later
 // page fails it returns the earlier ones with the error: the hub may already
@@ -324,6 +341,7 @@ func (feed mailFeed) readBacklog(operationContext context.Context, afterSequence
 		remaining = protocol.DefaultMailReadLimit
 	}
 	remaining = min(remaining, protocol.MaximumMailReadLimit)
+	requested := remaining
 
 	var collected mailPage
 	for first := true; ; first = false {
@@ -335,6 +353,16 @@ func (feed mailFeed) readBacklog(operationContext context.Context, afterSequence
 		if err != nil {
 			collected.HasMore = !first
 			return collected, err
+		}
+		if first && feed.isSentFolder() && len(page.Messages) > 0 && page.Messages[0].SentSequence == 0 {
+			if afterSequence > 0 {
+				return mailPage{}, errors.New("the hub does not support paging sent mail; upgrade it or omit --after")
+			}
+			if !page.HasMore || requested <= operatorPageLimit {
+				return page, nil
+			}
+			feed.limit = requested
+			return feed.read(operationContext, 0, 0)
 		}
 		// A hub that reports no head also ignores the pinned mailbox id. Follow the
 		// mailbox's own address there, so a reassigned alias cannot mark another
@@ -351,7 +379,7 @@ func (feed mailFeed) readBacklog(operationContext context.Context, afterSequence
 		if len(received) == 0 || remaining <= 0 || !page.HasMore {
 			return collected, nil
 		}
-		lastSequence := received[len(received)-1].Sequence
+		lastSequence := feed.cursorOf(received[len(received)-1])
 		if lastSequence <= afterSequence {
 			return collected, nil
 		}
@@ -464,12 +492,14 @@ func (feed mailFeed) stream(
 	}
 }
 
-func writeMailMessage(output io.Writer, message protocol.MailMessage) error {
+// writeMailMessage shows number as the message's position, so it can be passed
+// back as --after.
+func writeMailMessage(output io.Writer, number int64, message protocol.MailMessage) error {
 	stateLabel := "read"
 	if !message.Read {
 		stateLabel = "unread"
 	}
-	if _, err := fmt.Fprintf(output, "\n[#%d %s | %s | %s -> %s | %s]\n", message.Sequence, message.ID, stateLabel, message.FromAddress, message.ToAddress, message.CreatedAt); err != nil {
+	if _, err := fmt.Fprintf(output, "\n[#%d %s | %s | %s -> %s | %s]\n", number, message.ID, stateLabel, message.FromAddress, message.ToAddress, message.CreatedAt); err != nil {
 		return err
 	}
 	if message.Subject != "" {
@@ -493,7 +523,8 @@ Flags:
   --box string     Mail folder: inbox or sent (default "inbox")
   --unread         Show only unread messages (default for tail). With --follow it
                    selects the starting backlog; mail that arrives later is always shown
-  --after int      Show messages after this sequence number
+  --after int      Show messages after this sequence number, as printed after "#".
+                   Sent mail has its own numbering (sentSequence with --json)
   --limit int      Maximum messages to return (default %d, at most %d). With --follow,
                    the number of messages per request (at most %d)
   --mark-read      Mark returned inbox messages as read
@@ -567,7 +598,7 @@ func runMailInbox(
 			if *connection.asJSON {
 				return writeCompactJSONLine(standardOutput, message)
 			}
-			return writeMailMessage(standardOutput, message)
+			return writeMailMessage(standardOutput, message.Sequence, message)
 		}
 		err := feed.stream(operationContext, *afterSequence, func(protocol.AgentMailbox) error { return nil }, emit)
 		if err != nil && operationContext.Err() == nil {
@@ -577,13 +608,7 @@ func runMailInbox(
 		return 0
 	}
 
-	var page mailPage
-	var err error
-	if feed.box == "" || strings.EqualFold(feed.box, "inbox") {
-		page, err = feed.readBacklog(operationContext, *afterSequence)
-	} else {
-		page, err = feed.read(operationContext, *afterSequence, 0)
-	}
+	page, err := feed.readBacklog(operationContext, *afterSequence)
 	exitCode := 0
 	if err != nil {
 		fmt.Fprintf(standardError, "orchestra mail inbox: %v\n", suggestSmallerLimit(err))
@@ -603,7 +628,11 @@ func runMailInbox(
 		return 0
 	}
 	for _, message := range result.Messages {
-		_ = writeMailMessage(standardOutput, message)
+		number := feed.cursorOf(message)
+		if number == 0 {
+			number = message.Sequence
+		}
+		_ = writeMailMessage(standardOutput, number, message)
 	}
 	return exitCode
 }
@@ -739,7 +768,7 @@ func (options mailWatchOptions) initialLobbyCursor(operationContext context.Cont
 
 func writeMailWatchItem(output io.Writer, item mailWatchItem) error {
 	if item.Mail != nil {
-		return writeMailMessage(output, *item.Mail)
+		return writeMailMessage(output, item.Mail.Sequence, *item.Mail)
 	}
 	return writeLobbyEntry(output, *item.Message, false)
 }

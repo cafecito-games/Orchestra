@@ -575,6 +575,10 @@ ON CONFLICT(thread_id) DO UPDATE SET
 		}
 	}
 
+	if err := store.backfillSentSequences(loaded, serialized); err != nil {
+		return err
+	}
+
 	// Keep internal secrets out of serialized diff tracking so Mutate never overwrites or deletes them.
 	delete(serialized, collectionInternalSecrets)
 	store.state = loaded

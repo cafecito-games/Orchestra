@@ -1990,6 +1990,15 @@ func (service *Service) handleAPIMailMessages(writer http.ResponseWriter, reques
 			}
 			afterSequence = parsedAfter
 		}
+		var afterSentSequence int64
+		if rawAfter := strings.TrimSpace(query.Get("afterSentSequence")); rawAfter != "" {
+			parsedAfter, parseErr := strconv.ParseInt(rawAfter, 10, 64)
+			if parseErr != nil {
+				writeOperationError(writer, invalidRequest("afterSentSequence must be an integer"))
+				return
+			}
+			afterSentSequence = parsedAfter
+		}
 		var limit int
 		if rawLimit := strings.TrimSpace(query.Get("limit")); rawLimit != "" {
 			parsedLimit, parseErr := strconv.Atoi(rawLimit)
@@ -2022,6 +2031,7 @@ func (service *Service) handleAPIMailMessages(writer http.ResponseWriter, reques
 			Box:               query.Get("box"),
 			UnreadOnly:        unreadOnly,
 			AfterSequence:     afterSequence,
+			AfterSentSequence: afterSentSequence,
 			Limit:             limit,
 			MarkRead:          markRead,
 		}, waitMilliseconds)
