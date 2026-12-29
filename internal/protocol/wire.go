@@ -244,6 +244,8 @@ const (
 	ServerCapabilityStatusIssueClaim = "status.issue_claim"
 	ServerCapabilityObserver         = "client.observer"
 	ServerCapabilitySessionIdentity  = "mail.session_identity"
+
+	WebSocketCloseReasonSessionSuperseded = "mailbox reclaimed by resumed session"
 )
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.

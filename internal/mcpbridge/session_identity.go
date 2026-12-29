@@ -3,12 +3,35 @@ package mcpbridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
+	"github.com/coder/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 )
+
+var errBridgeSessionSuperseded = errors.New("bridge session was superseded by a resumed connection")
+
+func isSessionSupersededWebSocketError(err error) bool {
+	return err != nil &&
+		websocket.CloseStatus(err) == websocket.StatusPolicyViolation &&
+		strings.Contains(err.Error(), protocol.WebSocketCloseReasonSessionSuperseded)
+}
+
+func (bridge *Bridge) markSessionSuperseded() {
+	bridge.sessionSuperseded.Store(true)
+	bridge.connectionMutex.Lock()
+	if bridge.connection == nil {
+		select {
+		case <-bridge.connected:
+		default:
+			close(bridge.connected)
+		}
+	}
+	bridge.connectionMutex.Unlock()
+}
 
 const (
 	antigravityMetaConversationKey       = "antigravity.google/conversation_id"

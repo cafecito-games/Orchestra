@@ -190,6 +190,9 @@ func (service *Service) authorizeAndRegisterClientSession(session *orchestratorC
 	if service == nil || session == nil || session.sessionID == "" {
 		return false, "malformed client session"
 	}
+	if service.isSupersededSessionID(session.sessionID) {
+		return false, protocol.WebSocketCloseReasonSessionSuperseded
+	}
 	clientID := session.currentClientID()
 	rejectionReason := ""
 	readErr := service.store.Read(func(state *store.State) error {
@@ -234,7 +237,6 @@ func (service *Service) authorizeAndRegisterClientSession(session *orchestratorC
 	}
 	service.clients[session.sessionID] = session
 	service.clientsMutex.Unlock()
-	service.clearSupersededSessionID(session.sessionID)
 	return true, ""
 }
 
@@ -257,15 +259,6 @@ func (service *Service) recordSupersededSessionID(sessionID string) {
 	}
 	service.supersededSessions[sessionID] = struct{}{}
 	service.supersededSessionOrder = append(service.supersededSessionOrder, sessionID)
-}
-
-func (service *Service) clearSupersededSessionID(sessionID string) {
-	if service == nil || sessionID == "" {
-		return
-	}
-	service.supersededSessionsMutex.Lock()
-	delete(service.supersededSessions, sessionID)
-	service.supersededSessionsMutex.Unlock()
 }
 
 func (service *Service) isSupersededSessionID(sessionID string) bool {
@@ -658,7 +651,7 @@ func (service *Service) replaceSupersededClientSession(previousSessionID string)
 	if exists && previousSession != nil {
 		previousSession.markSuperseded()
 		previousSession.cancel()
-		_ = previousSession.connection.Close(websocket.StatusPolicyViolation, "mailbox reclaimed by resumed session")
+		_ = previousSession.connection.Close(websocket.StatusPolicyViolation, protocol.WebSocketCloseReasonSessionSuperseded)
 	}
 }
 

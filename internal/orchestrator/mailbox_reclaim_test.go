@@ -1749,3 +1749,81 @@ func TestMailboxReclaim_RebindDoesNotMigrateOtherSessionsGrantsPrincipalsOrScope
 		assert.Equal(t, acknowledgedBefore, acknowledgedAfterCancel, "cancelled wait_for_activity must not advance AcknowledgedSeq")
 	})
 }
+
+func TestMailboxReclaim_SupersededSessionCannotReconnectAndStealBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		const masterToken = "superseded-reconnect-token"
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: masterToken,
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		derivedID, valid := protocol.DeriveHarnessSessionClientID("codex", "superseded-reconnect-thread")
+		require.True(t, valid)
+
+		firstConnection, firstWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-stale-bridge",
+			&protocol.ClientMailRegistration{RequestedName: "steady", Host: "fabrica", Harness: "codex"},
+		)
+		defer firstConnection.CloseNow()
+		require.NotNil(t, firstWelcome.Mailbox)
+		originalMailboxID := firstWelcome.Mailbox.ID
+
+		// Resumed bridge connects with a fresh session ID and supersedes sess-stale-bridge.
+		resumedConnection, resumedWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-resumed-bridge",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "codex"},
+		)
+		defer resumedConnection.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, resumedWelcome.Mailbox)
+		assert.Equal(t, originalMailboxID, resumedWelcome.Mailbox.ID)
+
+		_, _, staleReadErr := firstConnection.Read(t.Context())
+		require.Error(t, staleReadErr)
+
+		// Even if an older or lingering bridge attempts to reconnect using the
+		// superseded session ID, the hub rejects it before evicting or stealing
+		// the mailbox back from sess-resumed-bridge.
+		headers := http.Header{"Authorization": []string{"Bearer " + masterToken}}
+		_, _, reconnectErr := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			headers,
+			derivedID,
+			"sess-stale-bridge",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "codex"},
+		)
+		require.Error(t, reconnectErr)
+		assert.Equal(t, websocket.StatusPolicyViolation, websocket.CloseStatus(reconnectErr))
+		assert.Contains(t, reconnectErr.Error(), protocol.WebSocketCloseReasonSessionSuperseded)
+
+		identity, err := service.GetMailIdentity(CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      derivedID,
+			SessionID:     "sess-resumed-bridge",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, originalMailboxID, identity.ID)
+		assert.Equal(t, "sess-resumed-bridge", identity.SessionID)
+		assert.Equal(t, "online", identity.Status)
+	})
+}

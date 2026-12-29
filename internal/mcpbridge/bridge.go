@@ -258,12 +258,13 @@ type Bridge struct {
 	toolScopes         []string
 	toolScopesKnown    bool
 
-	connectionMutex  sync.Mutex
-	connection       *websocket.Conn
-	connected        chan struct{}
-	activeEndpoint   string
-	activeToken      string
-	activeHTTPClient *http.Client
+	connectionMutex   sync.Mutex
+	connection        *websocket.Conn
+	connected         chan struct{}
+	sessionSuperseded atomic.Bool
+	activeEndpoint    string
+	activeToken       string
+	activeHTTPClient  *http.Client
 
 	connectGateMutex  sync.Mutex
 	connectGateReady  chan struct{}
@@ -370,6 +371,7 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 	bridgeContext, cancelBridge := context.WithCancel(operationContext)
 	defer cancelBridge()
 
+	bridge.sessionSuperseded.Store(false)
 	connectGateReady := bridge.resetConnectGate()
 	defer bridge.stopCodexConnectTimer()
 	bridge.antigravityHook.reset()
@@ -947,6 +949,12 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 	connection, target, waitErr := bridge.awaitConnectionWithTarget(waitConnectContext)
 	cancelWait()
 	if waitErr != nil {
+		if errors.Is(waitErr, errBridgeSessionSuperseded) {
+			return nil, connectionTarget{}, &protocol.HubRPCError{
+				Code:    "session_superseded",
+				Message: "Orchestra session was superseded by a resumed connection",
+			}
+		}
 		return nil, connectionTarget{}, &protocol.HubRPCError{
 			Code:      "master_unavailable",
 			Message:   "not connected to Orchestra master daemon",
@@ -1030,11 +1038,11 @@ func (bridge *Bridge) maintainWebSocketLoop(operationContext context.Context) {
 	reconnecting := false
 
 	for {
-		if operationContext.Err() != nil {
+		if operationContext.Err() != nil || bridge.sessionSuperseded.Load() {
 			return
 		}
 		connectedOnce := bridge.runSingleWebSocketSession(operationContext, reconnecting)
-		if operationContext.Err() != nil {
+		if operationContext.Err() != nil || bridge.sessionSuperseded.Load() {
 			return
 		}
 		if connectedOnce {
@@ -1084,7 +1092,11 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 			bridge.activeEndpoint = ""
 			bridge.activeToken = ""
 			bridge.activeHTTPClient = nil
-			bridge.connected = make(chan struct{})
+			nextReady := make(chan struct{})
+			if bridge.sessionSuperseded.Load() {
+				close(nextReady)
+			}
+			bridge.connected = nextReady
 		}
 		bridge.connectionMutex.Unlock()
 		bridge.failPendingCalls()
@@ -1123,6 +1135,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	_, welcomePayload, readErr := connection.Read(welcomeContext)
 	cancelWelcome()
 	if readErr != nil {
+		if isSessionSupersededWebSocketError(readErr) {
+			bridge.markSessionSuperseded()
+		}
 		return false
 	}
 	var welcome protocol.OrchestratorServerMessage
@@ -1167,6 +1182,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	for {
 		_, payload, err := connection.Read(operationContext)
 		if err != nil {
+			if isSessionSupersededWebSocketError(err) {
+				bridge.markSessionSuperseded()
+			}
 			return true
 		}
 		var message protocol.OrchestratorServerMessage
@@ -1562,6 +1580,7 @@ func (bridge *Bridge) awaitConnectionWithTarget(operationContext context.Context
 	for {
 		bridge.connectionMutex.Lock()
 		connection := bridge.connection
+		superseded := bridge.sessionSuperseded.Load()
 		target := connectionTarget{
 			endpoint:   bridge.activeEndpoint,
 			token:      bridge.activeToken,
@@ -1571,6 +1590,9 @@ func (bridge *Bridge) awaitConnectionWithTarget(operationContext context.Context
 		bridge.connectionMutex.Unlock()
 		if connection != nil {
 			return connection, target, nil
+		}
+		if superseded {
+			return nil, connectionTarget{}, errBridgeSessionSuperseded
 		}
 		select {
 		case <-readySignal:

@@ -66,6 +66,7 @@ func callMailIdentityWithMeta(t *testing.T, harness *bridgeHarness, meta map[str
 	response := harness.callRPC(t, "tools/call", parameters)
 	require.Nil(t, response["error"])
 	result := response["result"].(map[string]any)
+	require.NotEqual(t, true, result["isError"], "get_mail_identity returned tool error: %v", result["content"])
 	structured := result["structuredContent"].(map[string]any)
 	mailboxBytes, err := json.Marshal(structured["mailbox"])
 	require.NoError(t, err)
@@ -195,6 +196,22 @@ func TestSessionIdentity_CodexResumeQuickRestartSubagentForkAndConcurrency(t *te
 	assert.Equal(t, "codex-lead", mailboxA2.Handle)
 	assert.Contains(t, mailboxA2.Aliases, originalPoolAddress)
 	assert.Equal(t, 1, mailboxA2.UnreadCount)
+
+	// Old bridge sessionA1 is still open: it must detect it was superseded, stay
+	// permanently disconnected past the 100ms reconnect delay, and never steal
+	// mailboxA1 back from sessionA2.
+	require.Eventually(t, func() bool {
+		return sessionA1.bridge.sessionSuperseded.Load() && !sessionA1.bridge.isConnected()
+	}, 5*time.Second, 10*time.Millisecond)
+	supersededResponse := sessionA1.callRPC(t, "tools/call", map[string]any{
+		"name":      "get_mail_identity",
+		"arguments": map[string]any{},
+		"_meta":     map[string]any{"threadId": "thread-codex-alpha"},
+	})
+	require.Nil(t, supersededResponse["error"])
+	assert.Equal(t, true, supersededResponse["result"].(map[string]any)["isError"])
+	mailboxA2Followup := callMailIdentityWithMeta(t, sessionA2, map[string]any{"threadId": "thread-codex-alpha"})
+	assert.Equal(t, mailboxA1.ID, mailboxA2Followup.ID)
 
 	_ = sessionA1.stdinWriter.Close()
 	_ = sessionA2.stdinWriter.Close()
