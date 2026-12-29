@@ -1,5 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Orchestra">
 <title>Orchestra</title>
+<rect x="2" y="2" width="252" height="252" rx="56" fill="#1b1d2a" stroke="#3a3f5c" stroke-width="4"/>
+<g transform="translate(27 26) scale(.8)">
 <path d="M17.6 121.2A108 108 0 0 1 187.5 52.6" fill="none" stroke="#8b94ff" stroke-opacity=".4" stroke-width="4" stroke-linecap="round"/>
 <g fill="#8b94ff"><circle cx="17.6" cy="121.2" r="6"/><circle cx="32.4" cy="82.8" r="7.5"/><circle cx="62.1" cy="51.5" r="9"/><circle cx="101.5" cy="34.4" r="10.5"/><circle cx="144.6" cy="34.0" r="12"/></g>
 <ellipse cx="122" cy="96" rx="17" ry="20" fill="#eceef1"/>
@@ -8,4 +10,5 @@
 <circle cx="192" cy="87" r="10.5" fill="#eceef1"/>
 <circle cx="41" cy="136" r="10.5" fill="#eceef1"/>
 <path d="M190 92L222 18" stroke="#e8b34b" stroke-width="5.5" stroke-linecap="round"/>
+</g>
 </svg>

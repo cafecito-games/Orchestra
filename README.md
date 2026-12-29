@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
-  <img src="docs/images/logo-light.svg" alt="Orchestra logo: a conductor raising a baton to an arc of connected dots" width="180">
-</picture>
+<img src="docs/images/logo.svg" alt="Orchestra logo: a conductor raising a baton to an arc of connected dots" width="180">
 
 # Orchestra
 
