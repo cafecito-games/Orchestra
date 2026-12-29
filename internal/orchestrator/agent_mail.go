@@ -25,8 +25,11 @@ type SetMailIdentityInput struct {
 }
 
 type SetStatusInput struct {
-	Summary  string    `json:"summary"`
-	Channels *[]string `json:"channels,omitempty"`
+	Summary    string    `json:"summary"`
+	Channels   *[]string `json:"channels,omitempty"`
+	Repository string    `json:"repository,omitempty"`
+	Issue      *int      `json:"issue,omitempty"`
+	Branch     string    `json:"branch,omitempty"`
 }
 
 type ListMailboxesInput struct {
@@ -447,34 +450,45 @@ func (service *Service) SetStatus(
 	caller CallerIdentity,
 	input SetStatusInput,
 ) (protocol.AgentMailbox, error) {
-	if err := requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
+	result, err := service.SetStatusWithResult(caller, input)
+	if err != nil {
 		return protocol.AgentMailbox{}, err
 	}
+	return result.Mailbox, nil
+}
+
+func (service *Service) setStatusAndPrepareClaim(
+	caller CallerIdentity,
+	input SetStatusInput,
+) (protocol.AgentMailbox, *resolvedIssueClaim, error) {
+	if err := requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
+		return protocol.AgentMailbox{}, nil, err
+	}
 	if caller.Kind != "orchestrator-client" && caller.Kind != "run" {
-		return protocol.AgentMailbox{}, forbiddenError("only orchestrator clients and resident instances can call set_status")
+		return protocol.AgentMailbox{}, nil, forbiddenError("only orchestrator clients and resident instances can call set_status")
 	}
 	if caller.Kind == "run" {
 		isResident, residentErr := service.isResidentInstanceCaller(caller)
 		if residentErr != nil {
-			return protocol.AgentMailbox{}, residentErr
+			return protocol.AgentMailbox{}, nil, residentErr
 		}
 		if !isResident {
-			return protocol.AgentMailbox{}, forbiddenError("plain task runs cannot call set_status; only orchestrator clients and resident instances have lobby mailboxes")
+			return protocol.AgentMailbox{}, nil, forbiddenError("plain task runs cannot call set_status; only orchestrator clients and resident instances have lobby mailboxes")
 		}
 	}
 
 	summary := strings.TrimSpace(input.Summary)
 	if summary == "" {
-		return protocol.AgentMailbox{}, invalidRequest("summary is required")
+		return protocol.AgentMailbox{}, nil, invalidRequest("summary is required")
 	}
 	if strings.ContainsAny(summary, "\r\n") {
-		return protocol.AgentMailbox{}, invalidRequest("summary must be a single line")
+		return protocol.AgentMailbox{}, nil, invalidRequest("summary must be a single line")
 	}
 	if !protocol.IsBoundedString(summary, protocol.MailboxSummaryMaximumBytes) {
-		return protocol.AgentMailbox{}, invalidRequest(fmt.Sprintf("summary must be valid UTF-8 and at most %d bytes", protocol.MailboxSummaryMaximumBytes))
+		return protocol.AgentMailbox{}, nil, invalidRequest(fmt.Sprintf("summary must be valid UTF-8 and at most %d bytes", protocol.MailboxSummaryMaximumBytes))
 	}
 	if protocol.LooksSecretLike(summary) {
-		return protocol.AgentMailbox{}, invalidRequest("summary must not contain secrets or credentials")
+		return protocol.AgentMailbox{}, nil, invalidRequest("summary must not contain secrets or credentials")
 	}
 
 	var requestedChannels []string
@@ -482,22 +496,27 @@ func (service *Service) SetStatus(
 	if replaceChannels {
 		rawChannels := *input.Channels
 		if len(rawChannels) > protocol.MaximumMailboxStatusChannels {
-			return protocol.AgentMailbox{}, invalidRequest(fmt.Sprintf("channels must contain at most %d entries", protocol.MaximumMailboxStatusChannels))
+			return protocol.AgentMailbox{}, nil, invalidRequest(fmt.Sprintf("channels must contain at most %d entries", protocol.MaximumMailboxStatusChannels))
 		}
 		normalizedChannels, channelErr := protocol.NormalizeRoomChannels(rawChannels)
 		if channelErr != nil {
-			return protocol.AgentMailbox{}, invalidRequest(channelErr.Error())
+			return protocol.AgentMailbox{}, nil, invalidRequest(channelErr.Error())
 		}
 		requestedChannels = normalizedChannels
+	}
+
+	if claimErr := service.validateIssueClaimInput(input); claimErr != nil {
+		return protocol.AgentMailbox{}, nil, claimErr
 	}
 
 	redactedSummary := strings.TrimSpace(service.redactor.Redact(summary))
 	redactedSummary = protocol.TruncateUTF8Head(redactedSummary, protocol.MailboxSummaryMaximumBytes)
 	if redactedSummary == "" {
-		return protocol.AgentMailbox{}, invalidRequest("summary is required")
+		return protocol.AgentMailbox{}, nil, invalidRequest("summary is required")
 	}
 
 	var updated protocol.AgentMailbox
+	var preparedClaim *resolvedIssueClaim
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		effectiveCaller := caller
 		if effectiveCaller.Kind == "run" {
@@ -514,6 +533,11 @@ func (service *Service) SetStatus(
 		}
 		if !protocol.IsLobbyMemberMailbox(target) {
 			return forbiddenError("only lobby member mailboxes can call set_status")
+		}
+
+		claim, claimErr := service.resolveIssueClaimInState(state, effectiveCaller, target, input)
+		if claimErr != nil {
+			return claimErr
 		}
 
 		var instanceRoomChannels []string
@@ -538,9 +562,10 @@ func (service *Service) SetStatus(
 		updated = target
 		updated.Aliases = slices.Clone(target.Aliases)
 		updated.Channels = slices.Clone(target.Channels)
+		preparedClaim = claim
 		return nil
 	})
-	return updated, err
+	return updated, preparedClaim, err
 }
 
 func (service *Service) ListMailboxes(input ListMailboxesInput) (ListMailboxesResult, error) {

@@ -3,6 +3,7 @@
 package systemtest
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,12 +57,32 @@ func TestSystemCrossRepositorySubscriptions(t *testing.T) {
 	}
 	consumer.callTool(t, "get_mail_identity", map[string]any{}, &identity)
 	producer, _ := startBareLobbyMCPSession(t, binary, producerDir, env, "engine-agent")
-	require.Eventually(t, func() bool {
-		return strings.Contains(checkpointHints(t, producer), identity.Mailbox.Address)
-	}, 10*time.Second, 100*time.Millisecond, "producer discovers the subscribed editor")
+
+	// Starting on an issue-N branch or calling set_status without an issue claim must not publish implementing.
+	assert.Empty(t, checkpointHints(t, producer))
+	producer.callTool(t, "set_status", map[string]any{"summary": "Reviewing engine #7575"}, nil)
+	assert.Empty(t, checkpointHints(t, consumer))
+
+	var claimResult orchestrator.SetStatusResult
+	claimResponse := producer.callRPC(t, "tools/call", map[string]any{
+		"name":      "set_status",
+		"arguments": map[string]any{"summary": "Implementing engine #7575", "issue": 7575},
+	})
+	require.Nil(t, claimResponse["error"])
+	rawClaimResult, _ := claimResponse["result"].(map[string]any)
+	claimContent, _ := rawClaimResult["content"].([]any)
+	require.Len(t, claimContent, 2)
+	firstText, _ := claimContent[0].(map[string]any)["text"].(string)
+	require.NoError(t, json.Unmarshal([]byte(firstText), &claimResult))
+	assert.Equal(t, []string{identity.Mailbox.Address}, claimResult.InterestedConsumers)
+	secondText, _ := claimContent[1].(map[string]any)["text"].(string)
+	assert.Contains(t, secondText, identity.Mailbox.Address)
+
+	// Repeating the same issue claim with an updated summary must not create a duplicate lobby post.
+	producer.callTool(t, "set_status", map[string]any{"summary": "Implementing engine #7575: API update", "issue": 7575}, nil)
 	require.Eventually(t, func() bool {
 		return strings.Contains(checkpointHints(t, consumer), "engine#7575 implementing")
-	}, 10*time.Second, 100*time.Millisecond, "automatic work announcement")
+	}, 10*time.Second, 100*time.Millisecond, "explicit work claim notification")
 
 	commit := func(path string) string {
 		t.Helper()

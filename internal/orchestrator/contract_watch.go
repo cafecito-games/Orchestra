@@ -140,7 +140,7 @@ func (service *Service) sendContractUpdate(ctx context.Context, session *orchest
 // dependency on the repository. Never expose temporary watches or the filters.
 func (service *Service) pushContractUpdates(caller CallerIdentity, message protocol.RoomMessage) []string {
 	var starts []protocol.ContractEvent
-	if caller.Kind == "orchestrator-client" && protocol.ScopeAllowsOperation(caller.Scope, protocol.AccessOpRead) {
+	if (caller.Kind == "orchestrator-client" || caller.Kind == "run") && protocol.ScopeAllowsOperation(caller.Scope, protocol.AccessOpRead) {
 		for _, block := range message.Blocks {
 			if event, err := protocol.ParseContractEvent(block); err == nil && event.Event == "implementing" {
 				starts = append(starts, event)

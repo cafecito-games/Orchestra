@@ -10,7 +10,7 @@ const instructions = "Use get_task_context for the durable thread, your task, it
 	"and may spawn_instance (with optional handle, publicBrief/brief, count, and forkFromInstanceId), inspect it with get_instance, switch models in place with reconfigure_instance, renew_instance while it is needed, and release_instance when it is done. " +
 	"Refine or complete the thread with update_thread and post durable files with post_artifact. " +
 	"Peer agents across machines also participate in Orchestra Agent Mail (<handle>@<host>): inspect your address with get_mail_identity, rename your handle with set_mail_identity, discover peers with list_mailboxes, send or reply with send_mail, and inspect or await messages with read_mail and wait_for_mail. " +
-	"Resident instances also share the operator-visible lobby (threadId \"lobby\") across the hub: call set_status when starting or changing focus, check the roster with list_mailboxes, read with read_room on threadId \"lobby\", post a question in the relevant repository channel or @mention the owner (use \"main\" across repositories), and never post secrets. " +
+	"Resident instances also share the operator-visible lobby (threadId \"lobby\") across the hub: call set_status when starting or changing focus (include issue, plus repository and branch when working in a separate worktree, only when claiming implementation of an issue), check the roster with list_mailboxes, read with read_room on threadId \"lobby\", post a question in the relevant repository channel or @mention the owner (use \"main\" across repositories), and never post secrets. " +
 	protocol.LobbyHistoryInstructions + " " +
 	"Every mutation takes a stable idempotency key: retry with the same key and arguments after a retryable error."
 
@@ -437,12 +437,18 @@ var definitions = map[string]toolDefinition{
 	},
 	"set_status": {
 		title:       "Set mailbox status",
-		description: "Update this agent mailbox's one-line summary (1 to 280 bytes after trimming) and optional additional lobby channel subscriptions (at most 16 entries; main and any automatic repository channel are always retained).",
+		description: "Update this agent mailbox's one-line summary (1 to 280 bytes after trimming), optional additional lobby channel subscriptions (at most 16 entries; main and any automatic repository channel are always retained), and optional implementing issue claim for contract subscribers.",
 		input: object(schema{
-			"summary":  text(),
-			"channels": list(text()),
+			"summary":    text(),
+			"channels":   list(text()),
+			"repository": text(),
+			"issue":      schema{"type": "integer", "minimum": 1},
+			"branch":     text(),
 		}, "summary"),
-		output: resultSchema(schema{"mailbox": anyObject()}, "mailbox"),
+		output: resultSchema(schema{
+			"mailbox":             anyObject(),
+			"interestedConsumers": list(text()),
+		}, "mailbox"),
 	},
 	"list_mailboxes": {
 		title:       "List agent mailboxes",
