@@ -44,6 +44,7 @@ func runMCPInstall(
 	binaryPath := flagSet.String("binary", "", "Explicit path to the orchestra binary (defaults to current executable)")
 	mailName := flagSet.String("name", "", "Optional fixed agent mail handle passed to `orchestra mcp --name`")
 	checkpointHook := flagSet.Bool("checkpoint-hook", false, "Install opt-in inbox checkpoint hooks or plugins for supported harnesses (Antigravity, Codex, Claude Code, and OpenCode)")
+	statusLine := flagSet.Bool("status-line", false, "Show the Orchestra name and unread counts in supported status lines (Antigravity, Claude Code, and Codex)")
 	dryRun := flagSet.Bool("dry-run", false, "Preview configuration changes without modifying files")
 	asJSON := flagSet.Bool("json", false, "Format result as JSON")
 
@@ -63,6 +64,7 @@ func runMCPInstall(
 		BinaryPath:        *binaryPath,
 		MailName:          *mailName,
 		CheckpointHook:    *checkpointHook,
+		StatusLine:        *statusLine,
 		DryRun:            *dryRun,
 		LookupEnvironment: lookupEnvironment,
 		LookPath:          exec.LookPath,
@@ -77,23 +79,28 @@ func runMCPInstall(
 		return writePrettyJSON(standardOutput, standardError, map[string]any{
 			"dryRun":         *dryRun,
 			"checkpointHook": *checkpointHook,
+			"statusLine":     *statusLine,
 			"connectionFile": connectionFile,
 			"harnesses":      results,
 		})
 	}
 
 	table := tabwriter.NewWriter(standardOutput, 0, 0, 2, ' ', 0)
+	columns := []string{"HARNESS", "ACTION", "CONFIG"}
 	if *checkpointHook {
-		fmt.Fprintln(table, "HARNESS\tACTION\tCONFIG\tCHECKPOINT HOOK\tHOOK CONFIG")
-	} else {
-		fmt.Fprintln(table, "HARNESS\tACTION\tCONFIG")
+		columns = append(columns, "CHECKPOINT HOOK", "HOOK CONFIG")
 	}
+	if *statusLine {
+		columns = append(columns, "STATUS LINE")
+	}
+	fmt.Fprintln(table, strings.Join(columns, "\t"))
 	configuredCount := 0
-	var hookNotes []string
+	var notes []string
 	for _, entry := range results {
 		if entry.Action == "configured" || entry.Action == "unchanged" || entry.Action == "would-configure" {
 			configuredCount++
 		}
+		row := []string{entry.Label, entry.Action, entry.ConfigPath}
 		if *checkpointHook {
 			hookAction := "-"
 			hookPath := "-"
@@ -105,16 +112,19 @@ func runMCPInstall(
 					hookPath = entry.CheckpointHook.ConfigPath
 				}
 				if entry.CheckpointHook.Reason != "" {
-					hookNotes = append(hookNotes, fmt.Sprintf("%s: %s", entry.Label, entry.CheckpointHook.Reason))
+					notes = append(notes, fmt.Sprintf("%s: %s", entry.Label, entry.CheckpointHook.Reason))
 				}
 				if entry.CheckpointHook.Notice != "" {
-					hookNotes = append(hookNotes, fmt.Sprintf("%s: %s", entry.Label, entry.CheckpointHook.Notice))
+					notes = append(notes, fmt.Sprintf("%s: %s", entry.Label, entry.CheckpointHook.Notice))
 				}
 			}
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", entry.Label, entry.Action, entry.ConfigPath, hookAction, hookPath)
-		} else {
-			fmt.Fprintf(table, "%s\t%s\t%s\n", entry.Label, entry.Action, entry.ConfigPath)
+			row = append(row, hookAction, hookPath)
 		}
+		if *statusLine {
+			row = append(row, statusLineAction(entry.StatusLine))
+			notes = append(notes, statusLineNotes(entry)...)
+		}
+		fmt.Fprintln(table, strings.Join(row, "\t"))
 	}
 	_ = table.Flush()
 
@@ -125,11 +135,31 @@ func runMCPInstall(
 			fmt.Fprintf(standardOutput, "\nAuto-discovery state file: %s\n", connectionFile)
 		}
 		fmt.Fprintln(standardOutput, "Harness configs contain no static endpoints or tokens; starting or restarting `orchestra master` updates discovery automatically.")
-		for _, note := range hookNotes {
+		for _, note := range notes {
 			fmt.Fprintln(standardOutput, note)
 		}
 	}
 	return 0
+}
+
+func statusLineAction(status *localstate.StatusLineStatus) string {
+	if status == nil || status.Action == "" {
+		return "-"
+	}
+	return status.Action
+}
+
+func statusLineNotes(entry localstate.HarnessMCPStatus) []string {
+	if entry.StatusLine == nil {
+		return nil
+	}
+	var notes []string
+	for _, note := range []string{entry.StatusLine.Reason, entry.StatusLine.Notice} {
+		if note != "" {
+			notes = append(notes, fmt.Sprintf("%s: %s", entry.Label, note))
+		}
+	}
+	return notes
 }
 
 func runMCPUninstall(
@@ -180,7 +210,7 @@ func runMCPUninstall(
 	}
 
 	table := tabwriter.NewWriter(standardOutput, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "HARNESS\tACTION\tCONFIG\tCHECKPOINT HOOK")
+	fmt.Fprintln(table, "HARNESS\tACTION\tCONFIG\tCHECKPOINT HOOK\tSTATUS LINE")
 	var uninstallNotes []string
 	for _, entry := range results {
 		hookAction := "-"
@@ -190,7 +220,8 @@ func runMCPUninstall(
 		if entry.CheckpointHook != nil && entry.CheckpointHook.Notice != "" {
 			uninstallNotes = append(uninstallNotes, fmt.Sprintf("%s: %s", entry.Label, entry.CheckpointHook.Notice))
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", entry.Label, entry.Action, entry.ConfigPath, hookAction)
+		uninstallNotes = append(uninstallNotes, statusLineNotes(entry)...)
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", entry.Label, entry.Action, entry.ConfigPath, hookAction, statusLineAction(entry.StatusLine))
 	}
 	_ = table.Flush()
 	for _, note := range uninstallNotes {
@@ -294,7 +325,7 @@ func runMCPStatus(
 	}
 
 	table := tabwriter.NewWriter(standardOutput, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "HARNESS\tDETECTED\tMCP CONFIGURED\tCHECKPOINT HOOK\tINVOCATION\tCONFIG")
+	fmt.Fprintln(table, "HARNESS\tDETECTED\tMCP CONFIGURED\tCHECKPOINT HOOK\tSTATUS LINE\tINVOCATION\tCONFIG")
 	for _, entry := range statuses {
 		detectedLabel := "no"
 		if entry.Detected {
@@ -314,7 +345,18 @@ func runMCPStatus(
 				hookLabel = "not-configured"
 			}
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\n", entry.Label, detectedLabel, configuredLabel, hookLabel, invocation, entry.ConfigPath)
+		statusLineLabel := "unavailable"
+		if entry.StatusLine != nil && entry.StatusLine.Supported {
+			switch {
+			case !entry.StatusLine.Configured:
+				statusLineLabel = "not-configured"
+			case entry.Target == localstate.HarnessTargetCodex:
+				statusLineLabel = "available"
+			default:
+				statusLineLabel = "configured"
+			}
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", entry.Label, detectedLabel, configuredLabel, hookLabel, statusLineLabel, invocation, entry.ConfigPath)
 	}
 	_ = table.Flush()
 	return 0

@@ -240,6 +240,7 @@ type HubRPCResponse struct {
 
 const (
 	ServerCapabilityInboxCheckpoint = "inbox.checkpoint"
+	ServerCapabilitySessionStatus   = "session.status"
 )
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.
@@ -288,6 +289,18 @@ type InboxCheckpoint struct {
 	WakeLobbySequence  int64  `json:"wakeLobbySequence,omitempty"`
 }
 
+// SessionStatus describes the calling session's own mailbox for display in a
+// harness status line. Reading it never advances a cursor or records a hint.
+// Lobby counts are nil when the session cannot read the lobby.
+type SessionStatus struct {
+	MailboxID               string `json:"mailboxId"`
+	Handle                  string `json:"handle"`
+	Address                 string `json:"address"`
+	UnreadMailCount         int    `json:"unreadMailCount"`
+	LobbyUnreadCount        *int   `json:"lobbyUnreadCount,omitempty"`
+	LobbyUnreadMentionCount *int   `json:"lobbyUnreadMentionCount,omitempty"`
+}
+
 type OrchestratorServerMessage struct {
 	ContractUpdate  *ContractUpdate       `json:"contractUpdate,omitempty"`
 	Type            string                `json:"type"`
@@ -300,6 +313,7 @@ type OrchestratorServerMessage struct {
 	RequestID       string                `json:"requestId,omitempty"`
 	Result          json.RawMessage       `json:"result,omitempty"`
 	Checkpoint      *InboxCheckpoint      `json:"checkpoint,omitempty"`
+	SessionStatus   *SessionStatus        `json:"sessionStatus,omitempty"`
 	Error           *HubRPCError          `json:"error,omitempty"`
 	Doorbell        *DoorbellNotification `json:"doorbell,omitempty"`
 	Mail            *MailNotification     `json:"mail,omitempty"`

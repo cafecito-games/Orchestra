@@ -61,7 +61,7 @@ func TestRunAntigravityPreInvocationHook(t *testing.T) {
 	t.Cleanup(mockBridge.Close)
 
 	mockAddr := strings.TrimPrefix(mockBridge.URL, "http://")
-	_, err := localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+	_, err := localstate.WriteBridgeRecord(registryDir, localstate.BridgeRecord{
 		BridgePID: liveBridgePID,
 		HostPID:   hostPID,
 		Address:   mockAddr,
@@ -152,7 +152,7 @@ func TestRunAntigravityPreInvocationHook(t *testing.T) {
 	if secondBridgePID <= 1 || secondBridgePID == liveBridgePID {
 		secondBridgePID = 1
 	}
-	_, err = localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+	_, err = localstate.WriteBridgeRecord(registryDir, localstate.BridgeRecord{
 		BridgePID: secondBridgePID,
 		HostPID:   hostPID,
 		Address:   mockAddr,
@@ -183,7 +183,7 @@ func TestRunAntigravityPreInvocationHook_SlowBridgeDoesNotBlock(t *testing.T) {
 		slowServer.Close()
 	})
 
-	_, err := localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+	_, err := localstate.WriteBridgeRecord(registryDir, localstate.BridgeRecord{
 		BridgePID: liveBridgePID,
 		HostPID:   hostPID,
 		Address:   strings.TrimPrefix(slowServer.URL, "http://"),
@@ -239,7 +239,7 @@ func TestRunAntigravityPreInvocationHook_RejectsNonLoopbackAndRedirects(t *testi
 	registryDir := filepath.Join(t.TempDir(), "antigravity-bridges")
 	liveBridgePID := os.Getpid()
 	hostPID := 55333
-	_, err := localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+	_, err := localstate.WriteBridgeRecord(registryDir, localstate.BridgeRecord{
 		BridgePID: liveBridgePID,
 		HostPID:   hostPID,
 		Address:   strings.TrimPrefix(redirectingBridge.URL, "http://"),
@@ -263,7 +263,7 @@ func TestRunAntigravityPreInvocationHook_RejectsNonLoopbackAndRedirects(t *testi
 
 	// Verify non-loopback record address fails closed without dialing.
 	nonLoopbackDir := filepath.Join(t.TempDir(), "non-loopback")
-	_, err = localstate.WriteAntigravityBridgeRecord(nonLoopbackDir, localstate.AntigravityBridgeRecord{
+	_, err = localstate.WriteBridgeRecord(nonLoopbackDir, localstate.BridgeRecord{
 		BridgePID: liveBridgePID,
 		HostPID:   hostPID,
 		Address:   "192.0.2.1:8080",

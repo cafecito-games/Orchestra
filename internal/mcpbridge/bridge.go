@@ -54,8 +54,9 @@ type Configuration struct {
 	MailHost                 string
 	Workspace                string
 	ProcessID                int
-	AntigravityBridgePID     int
+	BridgePID                int
 	AntigravityHookDir       string
+	ClaudeBridgeDir          string
 	HTTPClient               *http.Client
 	ConnectionFilePath       string
 	TaskClaimsDirectory      string
@@ -103,6 +104,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	configuration := Configuration{
 		SubscriptionHome:   localstate.HomeDirectory(rawLookupEnvironment),
 		AntigravityHookDir: antigravityHookDir,
+		ClaudeBridgeDir:    localstate.ResolveClaudeBridgeRegistryDir(rawLookupEnvironment),
 	}
 	var configFileFlag string
 	var profileFlag string
@@ -260,7 +262,8 @@ type Bridge struct {
 	inboxCheckpointTimeout time.Duration
 	beforeCommitCheckpoint func()
 	parentPIDFunc          func() int
-	antigravityHook        antigravityHookState
+	antigravityHook        loopbackServer
+	claudeStatus           loopbackServer
 
 	requestSequence atomic.Int64
 	pendingMutex    sync.Mutex
@@ -283,6 +286,8 @@ type Bridge struct {
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
 	antigravityRetractAttempts    int
+
+	statusCache sessionStatusCache
 }
 
 func NewBridge(configuration Configuration) *Bridge {
@@ -314,6 +319,7 @@ func NewBridge(configuration Configuration) *Bridge {
 		processID = os.Getppid()
 	}
 	return &Bridge{
+		statusCache:            sessionStatusCache{startedAt: time.Now()},
 		configuration:          configuration,
 		sessionID:              protocol.NewIdentifier("mcp-session"),
 		connected:              make(chan struct{}),
@@ -339,8 +345,10 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 
 	connectGateReady := bridge.resetConnectGate()
 	defer bridge.stopCodexConnectTimer()
-	bridge.resetAntigravityHookState()
-	defer bridge.stopAntigravityCheckpointServer()
+	bridge.antigravityHook.reset()
+	defer bridge.antigravityHook.stop()
+	bridge.claudeStatus.reset()
+	defer bridge.claudeStatus.stop()
 
 	connectionDone := make(chan struct{})
 	go func() {
@@ -554,8 +562,11 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 	} else {
 		bridge.releaseHubConnectGate()
 	}
-	if protocol.NormalizeHarnessMailSlug(effectiveHarness) == "antigravity" {
+	switch protocol.NormalizeHarnessMailSlug(effectiveHarness) {
+	case "antigravity":
 		bridge.ensureAntigravityCheckpointServer()
+	case "claude":
+		bridge.ensureClaudeStatusServer()
 	}
 	if changed && bridge.isConnected() {
 		bridge.identifyMailbox(operationContext)
@@ -587,6 +598,7 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 	bridge.protocolServer = protocolServer
 	bridge.addTool(protocolServer, contractWatchTool())
 	bridge.addInboxCheckpointTool(protocolServer)
+	bridge.addSessionStatus(protocolServer)
 	definitions := orchestrator.OrchestratorToolDefinitions()
 	if bridge.toolScopesKnown {
 		definitions = toolDefinitionsForScopes(bridge.toolScopes)
@@ -616,6 +628,7 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		}
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
+		bridge.statusCache.invalidate()
 		if rpcErr != nil {
 			errorText, _ := json.Marshal(rpcErr)
 			return &mcp.CallToolResult{
@@ -1113,7 +1126,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 			bridge.receiveContractUpdate(message)
 		}
 		switch message.Type {
-		case "tool.result", "mail.identified", "inbox.checkpoint", "inbox.hinted":
+		case "tool.result", "mail.identified", "inbox.checkpoint", "inbox.hinted", "session.status":
 			if message.Mailbox != nil {
 				bridge.storeMailbox(*message.Mailbox)
 			}
@@ -1164,6 +1177,7 @@ func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	changed := bridge.mailbox == nil ||
 		bridge.mailbox.ID != mailbox.ID ||
 		!slices.Equal(bridge.mailbox.Channels, mailbox.Channels)
+	renamed := bridge.mailbox == nil || bridge.mailbox.Handle != mailbox.Handle
 	copyValue := cloneAgentMailbox(mailbox)
 	bridge.mailbox = &copyValue
 	if changed {
@@ -1176,12 +1190,19 @@ func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 		clearRegistration = &copyReg
 	}
 	bridge.mailMutex.Unlock()
+	switch {
+	case renamed:
+		bridge.statusCache.discardIdentity()
+	case changed:
+		bridge.statusCache.invalidate()
+	}
 	if clearRegistration != nil {
 		go bridge.clearAntigravityCheckpointHookOnHub(*clearRegistration)
 	}
 }
 
 func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.OrchestratorServerMessage) {
+	bridge.statusCache.recordWelcome(slices.Contains(welcome.Capabilities, protocol.ServerCapabilitySessionStatus))
 	bridge.mailMutex.Lock()
 	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
 	if welcome.Mailbox != nil {
@@ -1193,6 +1214,7 @@ func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.Orchestrator
 }
 
 func (bridge *Bridge) markInboxPending() {
+	bridge.statusCache.invalidate()
 	bridge.mailMutex.Lock()
 	bridge.checkpointPendingGeneration++
 	bridge.mailMutex.Unlock()

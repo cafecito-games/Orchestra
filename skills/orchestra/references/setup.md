@@ -49,6 +49,18 @@ orchestra mcp status
 - **Limits**: hooks/plugins fire only after a tool call finishes, so a running command is never interrupted; mail arriving after the last tool call of a turn waits until the next tool call (no `Stop` hook is installed); and `wake: false` messages wait for the next ordinary Orchestra call.
 - `orchestra mcp status` reports whether the hook/plugin is configured, not whether Codex trusts it. `orchestra mcp uninstall` removes only the Orchestra handler or managed plugin file and warns if removing a Codex group shifted later groups that may need re-review via `/hooks`.
 
+### Show Orchestra status in the harness
+
+If the user wants the session's Orchestra name and unread counts in the status line, install it for the harness they name:
+
+```sh
+orchestra mcp install --harness claude --status-line
+orchestra mcp install --harness antigravity --status-line
+orchestra mcp install --harness codex --status-line
+```
+
+Restart Claude Code or Antigravity afterwards. In Codex, the user opens `/statusline`, chooses **Choose a status line provider**, and selects **Orchestra**. OpenCode is not supported. The status is for the operator. Agents should use `get_mail_identity` and must not call `session_status`.
+
 A local `orchestra mcp` discovers the hub automatically. For a remote hub, use the approved `--endpoint` and supply credentials through the harness's private environment, such as `ORCHESTRA_TOKEN` for bearer authentication. Keep host settings in `~/.orchestra/config.toml`. Do not put endpoints, secrets or commands in subscription files. Direct HTTP MCP clients lack the stdio bridge's Git discovery, subscription loading and `watch_contract` tool.
 
 ## Configure a consumer repository

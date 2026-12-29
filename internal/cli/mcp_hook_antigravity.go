@@ -1,27 +1,16 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/mcpbridge"
-)
-
-const (
-	antigravityHookStdinMaxBytes    = 1024 * 1024
-	antigravityHookResponseMaxBytes = 64 * 1024
-	antigravityHookHTTPTimeout      = 1500 * time.Millisecond
 )
 
 type antigravityPreInvocationInput struct {
@@ -97,8 +86,8 @@ func runAntigravityPreInvocationHook(
 		return 0
 	}
 
-	rawInput, readErr := io.ReadAll(io.LimitReader(standardInput, antigravityHookStdinMaxBytes+1))
-	if readErr != nil || len(rawInput) == 0 || len(rawInput) > antigravityHookStdinMaxBytes {
+	rawInput, readErr := io.ReadAll(io.LimitReader(standardInput, harnessInputMaxBytes+1))
+	if readErr != nil || len(rawInput) == 0 || len(rawInput) > harnessInputMaxBytes {
 		writeAntigravityNoOp(standardOutput)
 		return 0
 	}
@@ -139,7 +128,7 @@ func runAntigravityPreInvocationHook(
 		return 0
 	}
 
-	matches, findErr := localstate.FindAntigravityBridgesForHost(registryDirectory, hostPID)
+	matches, findErr := localstate.FindBridgesForHost(registryDirectory, hostPID)
 	if findErr != nil || len(matches) != 1 {
 		// Missing bridge (0) or ambiguous match (>1) injects nothing.
 		writeAntigravityNoOp(standardOutput)
@@ -177,70 +166,13 @@ func runAntigravityPreInvocationHook(
 	return 0
 }
 
-func isValidLoopbackAddress(rawAddress string) bool {
-	host, portText, err := net.SplitHostPort(strings.TrimSpace(rawAddress))
-	if err != nil {
-		return false
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port <= 0 || port > 65535 {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
 func queryAntigravityBridgeCheckpoint(
 	operationContext context.Context,
-	record localstate.AntigravityBridgeRecord,
+	record localstate.BridgeRecord,
 	hookRequest mcpbridge.AntigravityHookRequest,
 ) (string, bool) {
-	if !isValidLoopbackAddress(record.Address) {
-		return "", false
-	}
-	encodedRequest, err := json.Marshal(hookRequest)
-	if err != nil {
-		return "", false
-	}
-
-	callContext, cancel := context.WithTimeout(operationContext, antigravityHookHTTPTimeout)
-	defer cancel()
-
-	endpointURL := "http://" + strings.TrimSpace(record.Address) + mcpbridge.AntigravityHookEndpointPath
-	httpRequest, err := http.NewRequestWithContext(callContext, http.MethodPost, endpointURL, bytes.NewReader(encodedRequest))
-	if err != nil {
-		return "", false
-	}
-	httpRequest.Header.Set("Authorization", "Bearer "+record.Token)
-	httpRequest.Header.Set("Content-Type", "application/json")
-	httpRequest.Header.Set("Accept", "application/json")
-
-	// Never send loopback IPC requests or bearer tokens through environment proxies or redirects.
-	httpClient := &http.Client{
-		Timeout: antigravityHookHTTPTimeout,
-		Transport: &http.Transport{
-			Proxy:             nil,
-			DisableKeepAlives: true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	response, err := httpClient.Do(httpRequest)
-	if err != nil {
-		return "", false
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", false
-	}
-
-	responseBytes, readErr := io.ReadAll(io.LimitReader(response.Body, antigravityHookResponseMaxBytes+1))
-	if readErr != nil || len(responseBytes) > antigravityHookResponseMaxBytes {
-		return "", false
-	}
 	var hookResponse mcpbridge.AntigravityHookResponse
-	if json.Unmarshal(responseBytes, &hookResponse) != nil {
+	if !postToBridge(operationContext, record, mcpbridge.AntigravityHookEndpointPath, hookRequest, &hookResponse) {
 		return "", false
 	}
 	if hookResponse.BridgePID != record.BridgePID || hookResponse.HostPID != hookRequest.HostPID {
