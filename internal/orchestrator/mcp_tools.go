@@ -808,7 +808,9 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 				requestedName := ""
 				requestedHost := ""
 				observerMode := false
+				var requestHeader http.Header
 				if extra := request.GetExtra(); extra != nil && extra.Header != nil {
+					requestHeader = extra.Header
 					if headerClient := strings.TrimSpace(extra.Header.Get("X-Orchestra-Client-Id")); protocol.IsIdentifier(headerClient) {
 						clientID = headerClient
 					}
@@ -827,6 +829,11 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 					harnessName = initializeParameters.ClientInfo.Name
 				}
 				auth, hasAuth := authContextFromContext(operationContext)
+				if hasAuth {
+					if effectiveAuth, narrowErr := effectiveMCPAuthContext(auth, requestHeader); narrowErr == nil {
+						auth = effectiveAuth
+					}
+				}
 				_, _ = service.registerClientMailboxForAuth(auth, hasAuth, clientID, sessionID, &protocol.ClientMailRegistration{
 					RequestedName: requestedName,
 					Host:          requestedHost,

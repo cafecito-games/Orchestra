@@ -311,6 +311,7 @@ func (service *Service) GetMailIdentity(caller CallerIdentity) (protocol.AgentMa
 		mailbox = resolved
 		mailbox.Aliases = slices.Clone(resolved.Aliases)
 		mailbox.Channels = slices.Clone(resolved.Channels)
+		mailbox.OwnerScope = cloneAccessGrantScope(resolved.OwnerScope)
 		mailbox.LobbyUnreadCount = nil
 		mailbox.LobbyUnreadMentionCount = nil
 		if isLobbyMemberCallerInState(state, effectiveCaller, resolved) && protocol.ScopeAllowsThread(caller.Scope, protocol.LobbyThreadID) {
@@ -553,6 +554,7 @@ func (service *Service) setStatusAndPrepareClaim(
 		updated = target
 		updated.Aliases = slices.Clone(target.Aliases)
 		updated.Channels = slices.Clone(target.Channels)
+		updated.OwnerScope = cloneAccessGrantScope(target.OwnerScope)
 		preparedClaim = claim
 		return nil
 	})
@@ -603,6 +605,7 @@ func (service *Service) ListMailboxesForCaller(caller CallerIdentity, input List
 			mailboxCopy := mailbox
 			mailboxCopy.Aliases = slices.Clone(mailbox.Aliases)
 			mailboxCopy.Channels = slices.Clone(mailbox.Channels)
+			mailboxCopy.OwnerScope = cloneAccessGrantScope(mailbox.OwnerScope)
 			mailboxCopy.UnreadCount = countUnreadMailForMailbox(state, mailbox.ID)
 			mailboxCopy.LobbyUnreadCount = nil
 			mailboxCopy.LobbyUnreadMentionCount = nil
@@ -1135,10 +1138,16 @@ func (service *Service) ReadMailWaiting(
 	for {
 		select {
 		case <-operationContext.Done():
-			return service.ReadMail(caller, input)
+			return result, nil
 		case <-waitTimer.C:
+			if operationContext.Err() != nil {
+				return result, nil
+			}
 			return service.ReadMail(caller, input)
 		case incoming, open := <-mailChannel:
+			if operationContext.Err() != nil {
+				return result, nil
+			}
 			if !open {
 				return service.ReadMail(caller, input)
 			}
@@ -1174,7 +1183,7 @@ func (service *Service) upsertClientMailboxWithOwnerInState(
 	owner mailboxOwner,
 	nowText string,
 ) protocol.AgentMailbox {
-	mailbox, _, _ := service.upsertClientMailboxWithWarningsAndOwnerInState(state, nil, clientID, sessionID, registration, owner, nowText)
+	mailbox, _, _ := service.upsertClientMailboxWithWarningsAndOwnerInState(state, nil, clientID, sessionID, registration, owner, false, nowText)
 	return mailbox
 }
 
@@ -1185,6 +1194,7 @@ func (service *Service) upsertClientMailboxWithWarningsAndOwnerInState(
 	sessionID string,
 	registration *protocol.ClientMailRegistration,
 	owner mailboxOwner,
+	isRegistration bool,
 	nowText string,
 ) (protocol.AgentMailbox, []string, string) {
 	host := service.defaultMasterHost()
@@ -1235,16 +1245,13 @@ func (service *Service) upsertClientMailboxWithWarningsAndOwnerInState(
 
 	var existingID string
 	for mailboxID, candidate := range state.Mailboxes {
-		if candidate.Kind != "mcp-session" {
-			continue
-		}
-		if sessionID != "" && candidate.SessionID == sessionID {
+		if canMatchMailboxBySessionID(candidate, sessionID, owner) {
 			existingID = mailboxID
 			break
 		}
 	}
 	if existingID == "" {
-		if matchedID, found := selectReclaimableClientMailboxByIdentityInState(state, clientID, sessionID, requestedName, host, owner, ""); found {
+		if matchedID, found := selectReclaimableClientMailboxByIdentityInState(state, clientID, sessionID, requestedName, host, owner, "", isRegistration); found {
 			existingID = matchedID
 		}
 	}
@@ -1252,7 +1259,7 @@ func (service *Service) upsertClientMailboxWithWarningsAndOwnerInState(
 	if existingID != "" {
 		mailbox := state.Mailboxes[existingID]
 		supersededSessionID := ""
-		if sessionID != "" && mailbox.SessionID != "" && mailbox.SessionID != sessionID && isActiveMailboxStatus(mailbox.Status) {
+		if isRegistration && sessionID != "" && mailbox.SessionID != "" && mailbox.SessionID != sessionID && isActiveMailboxStatus(mailbox.Status) {
 			supersededSessionID = mailbox.SessionID
 		}
 		if now, ok := protocol.ParseTimestamp(nowText); ok && isMailboxPastLobbyGracePeriod(mailbox, now, service.lobbyPresenceGracePeriod) {
@@ -1262,7 +1269,12 @@ func (service *Service) upsertClientMailboxWithWarningsAndOwnerInState(
 		mailbox.Status = "online"
 		mailbox.LobbyHidden = false
 		mailbox.LobbyOfflineAt = ""
-		mailbox.ClientID = clientID
+		downgradesHarnessClientID := mailbox.SessionID == sessionID &&
+			protocol.IsHarnessSessionClientID(mailbox.ClientID) &&
+			!protocol.IsHarnessSessionClientID(clientID)
+		if mailbox.ClientID == "" || (isRegistration && !downgradesHarnessClientID) {
+			mailbox.ClientID = clientID
+		}
 		mailbox.SessionID = sessionID
 		if registration != nil && strings.TrimSpace(registration.Host) != "" && !mailbox.CustomHandle {
 			if host != mailbox.Host {
@@ -1829,7 +1841,27 @@ func (service *Service) ensureCallerMailboxInState(
 		if caller.Observer {
 			return protocol.AgentMailbox{}, observerForbiddenError("use agent mail")
 		}
-		return service.upsertClientMailboxWithOwnerInState(state, caller.ClientID, caller.SessionID, nil, mailboxOwnerFromCaller(caller), nowText), nil
+		if caller.SessionID != "" && service.isSupersededSessionID(caller.SessionID) {
+			return protocol.AgentMailbox{}, forbiddenError("session was superseded by a resumed connection")
+		}
+		owner := mailboxOwnerFromCaller(caller)
+		effectiveClientID := caller.ClientID
+		if caller.SessionID != "" {
+			service.clientsMutex.RLock()
+			liveSession := service.clients[caller.SessionID]
+			service.clientsMutex.RUnlock()
+			if liveSession != nil {
+				if liveSession.isSuperseded() {
+					return protocol.AgentMailbox{}, forbiddenError("session was superseded by a resumed connection")
+				}
+				if sameMailboxSessionOwner(liveSession.owner, owner) {
+					if currentID := liveSession.currentClientID(); currentID != "" {
+						effectiveClientID = currentID
+					}
+				}
+			}
+		}
+		return service.upsertClientMailboxWithOwnerInState(state, effectiveClientID, caller.SessionID, nil, owner, nowText), nil
 
 	case "operator":
 		defaultHost := service.defaultMasterHost()

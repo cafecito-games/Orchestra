@@ -10,48 +10,80 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/store"
 )
 
+const maximumTrackedSupersededSessions = 1024
+
 type mailboxOwner struct {
 	principalKind string
 	principalID   string
 	verifiedNode  string
 	grantID       string
+	scope         *protocol.AccessGrantScope
 	fullAuthority bool
 	authenticated bool
+}
+
+func canonicalOwnerScope(scope *protocol.AccessGrantScope) *protocol.AccessGrantScope {
+	if scope == nil {
+		return nil
+	}
+	if normalized, err := protocol.NormalizeAccessGrantScope(*scope); err == nil {
+		return &normalized
+	}
+	return cloneAccessGrantScope(scope)
+}
+
+func equalAccessGrantScopes(left *protocol.AccessGrantScope, right *protocol.AccessGrantScope) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	leftCanonical := canonicalOwnerScope(left)
+	rightCanonical := canonicalOwnerScope(right)
+	return slices.Equal(leftCanonical.ThreadIDs, rightCanonical.ThreadIDs) &&
+		slices.Equal(leftCanonical.RoomChannels, rightCanonical.RoomChannels) &&
+		slices.Equal(leftCanonical.Operations, rightCanonical.Operations)
 }
 
 func mailboxOwnerFromAuth(auth AuthContext, hasAuth bool) mailboxOwner {
 	if !hasAuth {
 		return mailboxOwner{}
 	}
+	grantID := strings.TrimSpace(auth.GrantID)
+	scope := canonicalOwnerScope(auth.Scope)
 	return mailboxOwner{
 		principalKind: strings.TrimSpace(auth.PrincipalKind),
 		principalID:   strings.TrimSpace(auth.PrincipalID),
 		verifiedNode:  strings.TrimSpace(auth.VerifiedNode),
-		grantID:       strings.TrimSpace(auth.GrantID),
-		fullAuthority: auth.FullAuthority,
+		grantID:       grantID,
+		scope:         scope,
+		fullAuthority: auth.FullAuthority && grantID == "" && scope == nil,
 		authenticated: true,
 	}
 }
 
 func mailboxOwnerFromCaller(caller CallerIdentity) mailboxOwner {
-	if strings.TrimSpace(caller.PrincipalKind) == "" &&
-		strings.TrimSpace(caller.PrincipalID) == "" &&
-		strings.TrimSpace(caller.GrantID) == "" &&
-		caller.Scope == nil {
+	principalKind := strings.TrimSpace(caller.PrincipalKind)
+	principalID := strings.TrimSpace(caller.PrincipalID)
+	grantID := strings.TrimSpace(caller.GrantID)
+	scope := canonicalOwnerScope(caller.Scope)
+	if principalKind == "" && principalID == "" && grantID == "" {
 		return mailboxOwner{}
 	}
 	return mailboxOwner{
-		principalKind: strings.TrimSpace(caller.PrincipalKind),
-		principalID:   strings.TrimSpace(caller.PrincipalID),
+		principalKind: principalKind,
+		principalID:   principalID,
 		verifiedNode:  strings.TrimSpace(caller.VerifiedNode),
-		grantID:       strings.TrimSpace(caller.GrantID),
-		fullAuthority: caller.Scope == nil && strings.TrimSpace(caller.GrantID) == "",
+		grantID:       grantID,
+		scope:         scope,
+		fullAuthority: scope == nil && grantID == "",
 		authenticated: true,
 	}
 }
 
 func mailboxHasRecordedOwner(mailbox protocol.AgentMailbox) bool {
-	return mailbox.PrincipalKind != "" || mailbox.PrincipalID != "" || mailbox.GrantID != ""
+	return mailbox.PrincipalKind != "" ||
+		mailbox.PrincipalID != "" ||
+		mailbox.GrantID != "" ||
+		mailbox.OwnerScope != nil
 }
 
 func stampMailboxOwner(mailbox *protocol.AgentMailbox, owner mailboxOwner) {
@@ -62,20 +94,46 @@ func stampMailboxOwner(mailbox *protocol.AgentMailbox, owner mailboxOwner) {
 	mailbox.PrincipalID = owner.principalID
 	mailbox.VerifiedNode = owner.verifiedNode
 	mailbox.GrantID = owner.grantID
+	mailbox.OwnerScope = cloneAccessGrantScope(owner.scope)
 }
 
-// canReclaimMailbox enforces principal and grant isolation when a new session
-// attempts to reclaim an existing mailbox by client ID or requested name.
+func sameMailboxSessionOwner(left mailboxOwner, right mailboxOwner) bool {
+	if left.authenticated != right.authenticated {
+		return false
+	}
+	if !left.authenticated {
+		return true
+	}
+	if left.principalKind != right.principalKind ||
+		left.principalID != right.principalID ||
+		left.grantID != right.grantID ||
+		left.fullAuthority != right.fullAuthority ||
+		!equalAccessGrantScopes(left.scope, right.scope) {
+		return false
+	}
+	if left.principalKind == protocol.PrincipalKindTailscaleTag ||
+		left.principalKind == protocol.PrincipalKindTailscaleNode {
+		return left.verifiedNode == right.verifiedNode
+	}
+	return true
+}
+
+// canReclaimMailbox enforces principal, grant, and authority/scope isolation
+// when a session attempts to reclaim an existing mailbox. Unauthenticated
+// owners occur only on direct in-process Go calls in tests; every HTTP and
+// WebSocket entry point attaches a populated AuthContext.
 func canReclaimMailbox(existing protocol.AgentMailbox, owner mailboxOwner) bool {
 	if !owner.authenticated {
-		return !mailboxHasRecordedOwner(existing)
+		return true
 	}
 	if !mailboxHasRecordedOwner(existing) {
 		// Mailboxes persisted by earlier releases had no recorded principal.
 		// Only full-authority local or master-token callers may adopt them;
-		// scoped grants and multi-user Tailscale peers cannot claim unowned state.
+		// scoped grants, header-narrowed callers, and multi-user Tailscale
+		// peers cannot claim unowned state.
 		return owner.fullAuthority &&
 			owner.grantID == "" &&
+			owner.scope == nil &&
 			(owner.principalKind == protocol.PrincipalKindToken || owner.principalKind == protocol.PrincipalKindLocal)
 	}
 	if existing.PrincipalKind != owner.principalKind ||
@@ -85,9 +143,116 @@ func canReclaimMailbox(existing protocol.AgentMailbox, owner mailboxOwner) bool 
 	}
 	if existing.PrincipalKind == protocol.PrincipalKindTailscaleTag ||
 		existing.PrincipalKind == protocol.PrincipalKindTailscaleNode {
-		return existing.VerifiedNode == owner.verifiedNode
+		if existing.VerifiedNode != owner.verifiedNode {
+			return false
+		}
 	}
-	return true
+	if existing.OwnerScope == nil {
+		return owner.fullAuthority && owner.scope == nil
+	}
+	return !owner.fullAuthority && equalAccessGrantScopes(existing.OwnerScope, owner.scope)
+}
+
+func canMatchMailboxBySessionID(
+	candidate protocol.AgentMailbox,
+	sessionID string,
+	owner mailboxOwner,
+) bool {
+	if sessionID == "" || candidate.Kind != "mcp-session" || candidate.Status == "released" || candidate.SessionID != sessionID {
+		return false
+	}
+	return canReclaimMailbox(candidate, owner)
+}
+
+func (service *Service) authorizeAndRegisterClientSession(session *orchestratorClientSession) (bool, string) {
+	if service == nil || session == nil || session.sessionID == "" {
+		return false, "malformed client session"
+	}
+	rejectionReason := ""
+	readErr := service.store.Read(func(state *store.State) error {
+		for _, candidate := range state.Mailboxes {
+			if candidate.Kind != "mcp-session" || candidate.SessionID != session.sessionID {
+				continue
+			}
+			if session.observer {
+				rejectionReason = "observer session cannot use mailbox sessionId"
+				return nil
+			}
+			if candidate.Status == "released" {
+				continue
+			}
+			if !canMatchMailboxBySessionID(candidate, session.sessionID, session.owner) {
+				rejectionReason = "session belongs to another principal"
+				return nil
+			}
+		}
+		return nil
+	})
+	if readErr != nil {
+		return false, "session authorization failed"
+	}
+	if rejectionReason != "" {
+		return false, rejectionReason
+	}
+
+	service.clientsMutex.Lock()
+	if previous, exists := service.clients[session.sessionID]; exists {
+		if previous.observer != session.observer {
+			service.clientsMutex.Unlock()
+			return false, "observer mode mismatch for sessionId"
+		}
+		if !sameMailboxSessionOwner(previous.owner, session.owner) {
+			service.clientsMutex.Unlock()
+			return false, "session belongs to another principal"
+		}
+		previous.markSuperseded()
+		previous.cancel()
+		_ = previous.connection.Close(websocket.StatusPolicyViolation, "session replaced")
+	}
+	service.clients[session.sessionID] = session
+	service.clientsMutex.Unlock()
+	service.clearSupersededSessionID(session.sessionID)
+	return true, ""
+}
+
+func (service *Service) recordSupersededSessionID(sessionID string) {
+	if service == nil || sessionID == "" {
+		return
+	}
+	service.supersededSessionsMutex.Lock()
+	defer service.supersededSessionsMutex.Unlock()
+	if service.supersededSessions == nil {
+		service.supersededSessions = map[string]struct{}{}
+	}
+	if _, exists := service.supersededSessions[sessionID]; exists {
+		return
+	}
+	for len(service.supersededSessionOrder) >= maximumTrackedSupersededSessions {
+		oldest := service.supersededSessionOrder[0]
+		service.supersededSessionOrder = service.supersededSessionOrder[1:]
+		delete(service.supersededSessions, oldest)
+	}
+	service.supersededSessions[sessionID] = struct{}{}
+	service.supersededSessionOrder = append(service.supersededSessionOrder, sessionID)
+}
+
+func (service *Service) clearSupersededSessionID(sessionID string) {
+	if service == nil || sessionID == "" {
+		return
+	}
+	service.supersededSessionsMutex.Lock()
+	delete(service.supersededSessions, sessionID)
+	service.supersededSessionsMutex.Unlock()
+}
+
+func (service *Service) isSupersededSessionID(sessionID string) bool {
+	if service == nil || sessionID == "" {
+		return false
+	}
+	service.supersededSessionsMutex.RLock()
+	_, superseded := service.supersededSessions[sessionID]
+	service.supersededSessionsMutex.RUnlock()
+	return superseded
 }
 
 func isBetterReclaimCandidate(candidate protocol.AgentMailbox, current protocol.AgentMailbox) bool {
@@ -107,9 +272,8 @@ func isBetterReclaimCandidate(candidate protocol.AgentMailbox, current protocol.
 
 // selectReclaimableClientMailboxByIdentityInState finds the best existing
 // mcp-session mailbox matching clientID (or offline requestedName on host) that
-// owner is permitted to reclaim. Derived harness-session client IDs belong to a
-// single conversation, so they may reclaim a mailbox whose previous WebSocket
-// connection has not yet timed out.
+// owner is permitted to reclaim. Online active reclaim for harness-session
+// client IDs is allowed only during explicit session registration or rebind.
 func selectReclaimableClientMailboxByIdentityInState(
 	state *store.State,
 	clientID string,
@@ -118,12 +282,13 @@ func selectReclaimableClientMailboxByIdentityInState(
 	host string,
 	owner mailboxOwner,
 	excludeMailboxID string,
+	allowOnlineHarnessReclaim bool,
 ) (string, bool) {
 	if state == nil {
 		return "", false
 	}
 	if clientID != "" {
-		allowActiveReclaim := protocol.IsHarnessSessionClientID(clientID) && sessionID != ""
+		allowActiveReclaim := allowOnlineHarnessReclaim && protocol.IsHarnessSessionClientID(clientID) && sessionID != ""
 		var best protocol.AgentMailbox
 		found := false
 		for mailboxID, candidate := range state.Mailboxes {
@@ -312,19 +477,102 @@ func (service *Service) retireOrDetachProvisionalMailboxInState(
 	state.Mailboxes[provisional.ID] = provisional
 }
 
-func rebindClientSessionAttachmentsInState(
+// migrateReboundClientSessionOwnershipInState transfers session-scoped
+// attachments, active resource claims, active schedules, and non-terminal tasks
+// created under a bridge's provisional startup client ID to its rebound
+// harness-session client ID and mailbox.
+func migrateReboundClientSessionOwnershipInState(
 	state *store.State,
 	sessionID string,
+	previousMailboxID string,
+	targetMailboxID string,
 	previousClientID string,
 	nextClientID string,
+	owner mailboxOwner,
 ) {
-	if state == nil || sessionID == "" || previousClientID == "" || nextClientID == "" || previousClientID == nextClientID {
+	if state == nil || previousClientID == "" || nextClientID == "" || previousClientID == nextClientID {
 		return
 	}
-	for attachmentID, attachment := range state.Attachments {
-		if attachment.SessionID == sessionID && attachment.ClientID == previousClientID {
-			attachment.ClientID = nextClientID
-			state.Attachments[attachmentID] = attachment
+	if sessionID != "" {
+		for attachmentID, attachment := range state.Attachments {
+			if attachment.SessionID == sessionID && attachment.ClientID == previousClientID {
+				attachment.ClientID = nextClientID
+				state.Attachments[attachmentID] = attachment
+			}
+		}
+	}
+
+	if previousMailboxID != "" && targetMailboxID != "" {
+		previousOwnerKey := canonicalDigest([]string{
+			previousMailboxID,
+			previousClientID,
+			owner.principalKind,
+			owner.principalID,
+			owner.verifiedNode,
+			owner.grantID,
+		})
+		nextOwnerKey := canonicalDigest([]string{
+			targetMailboxID,
+			nextClientID,
+			owner.principalKind,
+			owner.principalID,
+			owner.verifiedNode,
+			owner.grantID,
+		})
+		for claimKey, claim := range state.ResourceClaims {
+			if !claim.Released && claim.MailboxID == previousMailboxID && claim.OwnerKey == previousOwnerKey {
+				claim.MailboxID = targetMailboxID
+				claim.OwnerKey = nextOwnerKey
+				state.ResourceClaims[claimKey] = claim
+			}
+		}
+	}
+
+	previousSourceKey := "orchestrator-client:" + previousClientID
+	nextSourceKey := "orchestrator-client:" + nextClientID
+	for scheduleID, schedule := range state.Schedules {
+		if schedule.Status != protocol.ScheduleStatusActive ||
+			schedule.CreatorKind != "orchestrator-client" ||
+			schedule.CreatorClientID != previousClientID ||
+			schedule.PrincipalKind != owner.principalKind ||
+			schedule.PrincipalID != owner.principalID ||
+			schedule.VerifiedNode != owner.verifiedNode {
+			continue
+		}
+		if owner.grantID != "" && schedule.SourceKey != "grant:"+owner.grantID {
+			continue
+		}
+		if owner.grantID == "" && schedule.SourceKey != previousSourceKey {
+			continue
+		}
+		schedule.CreatorClientID = nextClientID
+		if schedule.SourceKey == previousSourceKey {
+			schedule.SourceKey = nextSourceKey
+		}
+		state.Schedules[scheduleID] = schedule
+	}
+
+	for taskID, task := range state.Tasks {
+		changed := false
+		if !protocol.IsTerminalTaskStatus(task.Status) &&
+			task.Origin.Kind == "orchestrator-client" &&
+			task.Origin.ClientID == previousClientID &&
+			task.Origin.PrincipalKind == owner.principalKind &&
+			task.Origin.PrincipalID == owner.principalID &&
+			task.Origin.VerifiedNode == owner.verifiedNode {
+			task.Origin.ClientID = nextClientID
+			changed = true
+		}
+		if task.Claim != nil &&
+			task.Claim.ClaimerKind == "orchestrator-client" &&
+			task.Claim.ClaimerID == previousClientID {
+			claimCopy := *task.Claim
+			claimCopy.ClaimerID = nextClientID
+			task.Claim = &claimCopy
+			changed = true
+		}
+		if changed {
+			state.Tasks[taskID] = task
 		}
 	}
 }
@@ -333,6 +581,7 @@ func (service *Service) replaceSupersededClientSession(previousSessionID string)
 	if service == nil || previousSessionID == "" {
 		return
 	}
+	service.recordSupersededSessionID(previousSessionID)
 	service.clientsMutex.Lock()
 	previousSession, exists := service.clients[previousSessionID]
 	if exists {
@@ -340,6 +589,7 @@ func (service *Service) replaceSupersededClientSession(previousSessionID string)
 	}
 	service.clientsMutex.Unlock()
 	if exists && previousSession != nil {
+		previousSession.markSuperseded()
 		previousSession.cancel()
 		_ = previousSession.connection.Close(websocket.StatusPolicyViolation, "mailbox reclaimed by resumed session")
 	}
@@ -373,8 +623,12 @@ func (service *Service) registerClientMailboxWithOwner(
 			sessionID,
 			registration,
 			owner,
+			true,
 			nowText,
 		)
+		if supersededSessionID != "" {
+			service.recordSupersededSessionID(supersededSessionID)
+		}
 		if mailbox.Status == "online" {
 			service.postLobbyJoinInState(state, mutation, &mailbox, nowText)
 		}
@@ -410,6 +664,9 @@ func (service *Service) identifyClientMailboxForAuth(
 	initialRequestedName string,
 	registration *protocol.ClientMailRegistration,
 ) (protocol.AgentMailbox, string, error) {
+	if session == nil || session.isSuperseded() || service.isSupersededSessionID(session.sessionID) {
+		return protocol.AgentMailbox{}, "", forbiddenError("session was superseded by a resumed connection")
+	}
 	previousClientID := session.currentClientID()
 	sessionID := session.sessionID
 	trimmedRequested := strings.TrimSpace(requestedClientID)
@@ -427,11 +684,13 @@ func (service *Service) identifyClientMailboxForAuth(
 	var mailbox protocol.AgentMailbox
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		nowText := service.nowUTC()
+		var previousMailboxID string
 		if rebindClientID {
 			var currentMailbox protocol.AgentMailbox
 			for _, candidate := range state.Mailboxes {
-				if candidate.Kind == "mcp-session" && candidate.SessionID == sessionID {
+				if canMatchMailboxBySessionID(candidate, sessionID, owner) {
 					currentMailbox = candidate
+					previousMailboxID = candidate.ID
 					break
 				}
 			}
@@ -451,7 +710,17 @@ func (service *Service) identifyClientMailboxForAuth(
 				host,
 				owner,
 				currentMailbox.ID,
+				true,
 			); hasTarget && currentMailbox.ID != "" {
+				migrateReboundClientSessionOwnershipInState(
+					state,
+					sessionID,
+					currentMailbox.ID,
+					targetMailboxID,
+					previousClientID,
+					effectiveClientID,
+					owner,
+				)
 				service.retireOrDetachProvisionalMailboxInState(
 					state,
 					mutation,
@@ -461,7 +730,6 @@ func (service *Service) identifyClientMailboxForAuth(
 					nowText,
 				)
 			}
-			rebindClientSessionAttachmentsInState(state, sessionID, previousClientID, effectiveClientID)
 			session.setClientID(effectiveClientID)
 		}
 
@@ -474,8 +742,27 @@ func (service *Service) identifyClientMailboxForAuth(
 			sessionID,
 			registration,
 			owner,
+			true,
 			nowText,
 		)
+		if rebindClientID {
+			sourceMailboxID := previousMailboxID
+			if sourceMailboxID == "" {
+				sourceMailboxID = mailbox.ID
+			}
+			migrateReboundClientSessionOwnershipInState(
+				state,
+				sessionID,
+				sourceMailboxID,
+				mailbox.ID,
+				previousClientID,
+				effectiveClientID,
+				owner,
+			)
+		}
+		if supersededSessionID != "" {
+			service.recordSupersededSessionID(supersededSessionID)
+		}
 		if mailbox.Status == "online" {
 			service.postLobbyJoinInState(state, mutation, &mailbox, nowText)
 		}

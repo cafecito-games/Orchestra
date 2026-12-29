@@ -100,6 +100,8 @@ type orchestratorClientSession struct {
 	clientID      string
 	sessionID     string
 	observer      bool
+	owner         mailboxOwner
+	superseded    atomic.Bool
 	grantID       string
 	scope         *protocol.AccessGrantScope
 	connection    *websocket.Conn
@@ -123,6 +125,16 @@ func (session *orchestratorClientSession) setClientID(clientID string) {
 	session.identityMutex.Lock()
 	session.clientID = clientID
 	session.identityMutex.Unlock()
+}
+
+func (session *orchestratorClientSession) isSuperseded() bool {
+	return session != nil && session.superseded.Load()
+}
+
+func (session *orchestratorClientSession) markSuperseded() {
+	if session != nil {
+		session.superseded.Store(true)
+	}
 }
 
 func (session *orchestratorClientSession) send(operationContext context.Context, message protocol.OrchestratorServerMessage) error {
@@ -183,6 +195,10 @@ type Service struct {
 
 	malformedRegistrationMutex sync.Mutex
 	malformedRegistrationSeen  map[string]struct{}
+
+	supersededSessionsMutex sync.RWMutex
+	supersededSessions      map[string]struct{}
+	supersededSessionOrder  []string
 
 	backgroundCancel context.CancelFunc
 	backgroundGroup  sync.WaitGroup
@@ -310,6 +326,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		replayWindows:              map[string]*replayWindow{},
 		mailSubscribers:            map[int64]chan protocol.MailMessage{},
 		malformedRegistrationSeen:  map[string]struct{}{},
+		supersededSessions:         map[string]struct{}{},
 		cursorSigningKey:           cursorSigningKey,
 	}
 	if err := service.ensureLobbyThread(); err != nil {
@@ -763,30 +780,24 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		initialRequestedName = strings.TrimSpace(registration.Mail.RequestedName)
 	}
 
+	sessionOwner := mailboxOwnerFromAuth(auth, hasAuth)
 	sessionContext, cancelSession := context.WithCancel(requestContext)
 	session := &orchestratorClientSession{
 		clientID:   clientID,
 		sessionID:  sessionID,
 		observer:   isObserverRegistration(registration),
+		owner:      sessionOwner,
 		grantID:    sessionGrantID,
 		scope:      sessionScope,
 		connection: connection,
 		cancel:     cancelSession,
 	}
 
-	service.clientsMutex.Lock()
-	if previous, exists := service.clients[sessionID]; exists {
-		if previous.observer != session.observer {
-			service.clientsMutex.Unlock()
-			cancelSession()
-			_ = connection.Close(websocket.StatusPolicyViolation, "observer mode mismatch for sessionId")
-			return
-		}
-		previous.cancel()
-		_ = previous.connection.Close(websocket.StatusPolicyViolation, "session replaced")
+	if authorized, rejectionReason := service.authorizeAndRegisterClientSession(session); !authorized {
+		cancelSession()
+		_ = connection.Close(websocket.StatusPolicyViolation, rejectionReason)
+		return
 	}
-	service.clients[sessionID] = session
-	service.clientsMutex.Unlock()
 
 	defer func() {
 		cancelSession()
@@ -812,23 +823,6 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		_ = connection.Close(websocket.StatusNormalClosure, "closed")
 	}()
 
-	if session.observer {
-		sessionOwnedByMailbox := false
-		_ = service.store.Read(func(state *store.State) error {
-			for _, candidate := range state.Mailboxes {
-				if candidate.Kind == "mcp-session" && candidate.SessionID == sessionID {
-					sessionOwnedByMailbox = true
-					return nil
-				}
-			}
-			return nil
-		})
-		if sessionOwnedByMailbox {
-			_ = connection.Close(websocket.StatusPolicyViolation, "observer session cannot use mailbox sessionId")
-			return
-		}
-	}
-
 	var mailboxPointer *protocol.AgentMailbox
 	mailboxAddress := ""
 	if !session.observer {
@@ -850,6 +844,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 			protocol.ServerCapabilitySessionStatus,
 			protocol.ServerCapabilityStatusIssueClaim,
 			protocol.ServerCapabilityObserver,
+			protocol.ServerCapabilitySessionIdentity,
 		},
 		At: service.nowUTC(),
 	}
@@ -1010,11 +1005,19 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 			requestID := message.RequestID
 			toolName := message.Tool
 			arguments := slices.Clone(message.Arguments)
-			callerSnapshot := caller
-			clientSnapshot := clientID
+			baseCaller := caller
 			go func() {
+				if session.isSuperseded() || !service.isCurrentOrchestratorSession(session) {
+					return
+				}
+				currentClient := session.currentClientID()
+				callerSnapshot := baseCaller
+				callerSnapshot.ClientID = currentClient
 				startedAt := service.now()
 				resultBytes, callErr := service.ExecuteOrchestratorTool(sessionContext, callerSnapshot, toolName, arguments)
+				if session.isSuperseded() {
+					return
+				}
 				response := protocol.OrchestratorServerMessage{
 					Type:      "tool.result",
 					RequestID: requestID,
@@ -1025,7 +1028,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 					service.logger.Debug(
 						"client",
 						"tool failed",
-						activitylog.String("client", clientSnapshot),
+						activitylog.String("client", currentClient),
 						activitylog.String("tool", toolName),
 						activitylog.String("error", response.Error.Message),
 						activitylog.Duration("duration", service.now().Sub(startedAt)),
@@ -1038,7 +1041,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 					service.logger.Debug(
 						"client",
 						"tool completed",
-						activitylog.String("client", clientSnapshot),
+						activitylog.String("client", currentClient),
 						activitylog.String("tool", toolName),
 						activitylog.Duration("duration", service.now().Sub(startedAt)),
 					)

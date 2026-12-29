@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -495,4 +497,175 @@ func TestSessionIdentity_OpenCodeResumeAndSubagentIsolation(t *testing.T) {
 	newSessionMailbox := callMailIdentityWithMeta(t, openCode3, map[string]any{openCodeMetaSessionIDKey: "ses_opencode_main_2"})
 	assert.NotEqual(t, originalMailbox.ID, newSessionMailbox.ID)
 	assert.NotEqual(t, originalMailbox.Address, newSessionMailbox.Address)
+}
+
+func TestSessionIdentity_OlderHubWithoutCapabilityDoesNotSpinMailIdentify(t *testing.T) {
+	var identifyCount atomic.Int32
+	registeredClientIDs := make(chan string, 4)
+	connections := make(chan *websocket.Conn, 4)
+
+	olderHub := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		connection, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		_, registrationPayload, err := connection.Read(request.Context())
+		if err != nil {
+			return
+		}
+		var registration protocol.OrchestratorClientMessage
+		if json.Unmarshal(registrationPayload, &registration) != nil {
+			return
+		}
+		registeredClientIDs <- registration.ClientID
+		initialClientID := registration.ClientID
+
+		// Older hub advertises inbox.checkpoint and session.status, NOT mail.session_identity.
+		welcome := protocol.OrchestratorServerMessage{
+			Type:            "welcome",
+			ProtocolVersion: protocol.ProtocolVersion,
+			ClientID:        initialClientID,
+			SessionID:       registration.SessionID,
+			Capabilities: []string{
+				protocol.ServerCapabilityInboxCheckpoint,
+				protocol.ServerCapabilitySessionStatus,
+			},
+			Mailbox: &protocol.AgentMailbox{
+				ID:       "mbox-older-hub",
+				Handle:   "valentin",
+				Host:     "fabrica",
+				Address:  "valentin@fabrica",
+				Kind:     "mcp-session",
+				Status:   "online",
+				ClientID: initialClientID,
+			},
+		}
+		welcomeBytes, _ := json.Marshal(welcome)
+		_ = connection.Write(request.Context(), websocket.MessageText, welcomeBytes)
+		connections <- connection
+
+		for {
+			_, payload, readErr := connection.Read(request.Context())
+			if readErr != nil {
+				return
+			}
+			var incoming protocol.OrchestratorClientMessage
+			if json.Unmarshal(payload, &incoming) != nil {
+				continue
+			}
+			switch incoming.Type {
+			case "mail.identify":
+				identifyCount.Add(1)
+				checkpointHook := incoming.Mail != nil && incoming.Mail.CheckpointHook
+				// Simulate v0.12.0 hub ignoring incoming.ClientID and keeping initialClientID.
+				reply := protocol.OrchestratorServerMessage{
+					Type:      "mail.identified",
+					RequestID: incoming.RequestID,
+					Mailbox: &protocol.AgentMailbox{
+						ID:             "mbox-older-hub",
+						Handle:         "valentin",
+						Host:           "fabrica",
+						Address:        "valentin@fabrica",
+						Kind:           "mcp-session",
+						Status:         "online",
+						ClientID:       initialClientID,
+						CheckpointHook: checkpointHook,
+					},
+				}
+				replyBytes, _ := json.Marshal(reply)
+				_ = connection.Write(request.Context(), websocket.MessageText, replyBytes)
+			case "inbox.checkpoint":
+				reply := protocol.OrchestratorServerMessage{
+					Type:      "inbox.checkpoint",
+					RequestID: incoming.RequestID,
+				}
+				replyBytes, _ := json.Marshal(reply)
+				_ = connection.Write(request.Context(), websocket.MessageText, replyBytes)
+			case "tool.call":
+				resultPayload, _ := json.Marshal(map[string]any{
+					"mailbox": map[string]any{
+						"id":       "mbox-older-hub",
+						"handle":   "valentin",
+						"host":     "fabrica",
+						"address":  "valentin@fabrica",
+						"kind":     "mcp-session",
+						"status":   "online",
+						"clientId": initialClientID,
+					},
+				})
+				reply := protocol.OrchestratorServerMessage{
+					Type:      "tool.result",
+					RequestID: incoming.RequestID,
+					Result:    resultPayload,
+				}
+				replyBytes, _ := json.Marshal(reply)
+				_ = connection.Write(request.Context(), websocket.MessageText, replyBytes)
+			case "session.status":
+				reply := protocol.OrchestratorServerMessage{
+					Type:      "session.status",
+					RequestID: incoming.RequestID,
+					SessionStatus: &protocol.SessionStatus{
+						MailboxID: "mbox-older-hub",
+						Handle:    "valentin",
+						Address:   "valentin@fabrica",
+					},
+				}
+				replyBytes, _ := json.Marshal(reply)
+				_ = connection.Write(request.Context(), websocket.MessageText, replyBytes)
+			}
+		}
+	}))
+	t.Cleanup(olderHub.Close)
+
+	configuration := parseProvisionalTestConfiguration(t, olderHub.URL, t.TempDir())
+	configuration.ClaudeBridgeDir = "none"
+	bridgeHarnessInstance := startBridgeHarness(t, configuration, nil)
+	bridgeHarnessInstance.initialize(t, "claude-code")
+
+	firstRegisteredClientID := <-registeredClientIDs
+	firstConnection := <-connections
+	assert.False(t, protocol.IsHarnessSessionClientID(firstRegisteredClientID))
+	require.Eventually(t, func() bool {
+		return bridgeHarnessInstance.bridge.isConnected() && bridgeHarnessInstance.bridge.Mailbox() != nil
+	}, 5*time.Second, 20*time.Millisecond)
+
+	baselineIdentifies := identifyCount.Load()
+
+	// Repeated Claude statusline observations on an older hub must NOT send mail.identify.
+	for range 5 {
+		bridgeHarnessInstance.bridge.observeClaudeStatusSessionIdentity(t.Context(), "claude-old-hub-session")
+	}
+	assert.Equal(t, baselineIdentifies, identifyCount.Load(), "statusline observations must not send mail.identify to an older hub")
+
+	// First checkpoint sends 1 mail.identify solely to set CheckpointHook=true;
+	// subsequent checkpoints, tool calls, and statusline observations send 0 additional mail.identify messages.
+	_ = bridgeHarnessInstance.callCheckpoint(t, map[string]any{
+		"client":    "claude",
+		"event":     "PostToolUse",
+		"sessionId": "claude-old-hub-session",
+		"agentId":   "",
+	}, nil)
+	afterFirstCheckpointIdentifies := identifyCount.Load()
+	assert.Equal(t, baselineIdentifies+1, afterFirstCheckpointIdentifies)
+
+	for range 5 {
+		_ = bridgeHarnessInstance.callCheckpoint(t, map[string]any{
+			"client":    "claude",
+			"event":     "PostToolUse",
+			"sessionId": "claude-old-hub-session",
+			"agentId":   "",
+		}, nil)
+		_ = callMailIdentityWithMeta(t, bridgeHarnessInstance, nil)
+		bridgeHarnessInstance.bridge.observeClaudeStatusSessionIdentity(t.Context(), "claude-old-hub-session")
+	}
+	assert.Equal(t, afterFirstCheckpointIdentifies, identifyCount.Load(), "bridge must never spin sending mail.identify to an older hub")
+
+	// On a subsequent WebSocket reconnect, register directly carries the latched derived client ID.
+	_ = firstConnection.Close(websocket.StatusNormalClosure, "reconnect")
+	select {
+	case secondRegisteredClientID := <-registeredClientIDs:
+		assert.True(t, protocol.IsHarnessSessionClientID(secondRegisteredClientID))
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "bridge did not reconnect after connection close")
+	}
 }

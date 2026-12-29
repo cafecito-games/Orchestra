@@ -302,6 +302,8 @@ type Bridge struct {
 	hubSupportsCheckpoint         bool
 	hubSupportsStatusIssueClaim   bool
 	hubSupportsObserver           bool
+	hubSupportsSessionIdentity    bool
+	clientIDIdentifyAttemptedFor  string
 	openCodeSession               openCodeSessionState
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
@@ -1144,7 +1146,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	if !bridge.configuration.Observer {
 		if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable ||
 			latest.CheckpointHook != initialRegistration.CheckpointHook ||
-			bridge.currentClientID() != initialClientID ||
+			bridge.needsClientIDIdentify() ||
 			(nowIdentified && !wasIdentified) {
 			go bridge.identifyMailbox(operationContext)
 		}
@@ -1255,6 +1257,8 @@ func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.Orchestrator
 	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
 	bridge.hubSupportsStatusIssueClaim = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityStatusIssueClaim)
 	bridge.hubSupportsObserver = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityObserver)
+	bridge.hubSupportsSessionIdentity = slices.Contains(welcome.Capabilities, protocol.ServerCapabilitySessionIdentity)
+	bridge.clientIDIdentifyAttemptedFor = ""
 	if welcome.Mailbox != nil && !bridge.configuration.Observer {
 		copyValue := cloneAgentMailbox(*welcome.Mailbox)
 		bridge.mailbox = &copyValue
@@ -1273,6 +1277,14 @@ func (bridge *Bridge) markInboxPending() {
 func cloneAgentMailbox(mailbox protocol.AgentMailbox) protocol.AgentMailbox {
 	mailbox.Aliases = slices.Clone(mailbox.Aliases)
 	mailbox.Channels = slices.Clone(mailbox.Channels)
+	if mailbox.OwnerScope != nil {
+		scopeCopy := protocol.AccessGrantScope{
+			ThreadIDs:    slices.Clone(mailbox.OwnerScope.ThreadIDs),
+			RoomChannels: slices.Clone(mailbox.OwnerScope.RoomChannels),
+			Operations:   slices.Clone(mailbox.OwnerScope.Operations),
+		}
+		mailbox.OwnerScope = &scopeCopy
+	}
 	return mailbox
 }
 
@@ -1391,10 +1403,11 @@ func (bridge *Bridge) identifyMailboxWithRegistration(
 		bridge.pendingMutex.Unlock()
 	}()
 
+	sentClientID := bridge.currentClientID()
 	payloadBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:      "mail.identify",
 		RequestID: requestID,
-		ClientID:  bridge.currentClientID(),
+		ClientID:  sentClientID,
 		SessionID: bridge.sessionID,
 		Mail:      &registration,
 		At:        time.Now().UTC().Format(time.RFC3339Nano),
@@ -1411,6 +1424,7 @@ func (bridge *Bridge) identifyMailboxWithRegistration(
 	if writeErr != nil {
 		return false
 	}
+	bridge.noteClientIDIdentifySent(sentClientID)
 
 	awaitContext, cancelAwait := context.WithTimeout(operationContext, 2*time.Second)
 	defer cancelAwait()

@@ -732,3 +732,544 @@ func TestMailboxReclaim_PrincipalAndGrantIsolation(t *testing.T) {
 		assert.Equal(t, "architect-2@lab", bobReclaimed.Address)
 	})
 }
+
+func dialOrchestratorClientWithHeaders(
+	t *testing.T,
+	server *httptest.Server,
+	headers http.Header,
+	clientID string,
+	sessionID string,
+	registration *protocol.ClientMailRegistration,
+) (*websocket.Conn, protocol.OrchestratorServerMessage, error) {
+	t.Helper()
+	webSocketURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/orchestrator-client"
+	connection, response, err := websocket.Dial(t.Context(), webSocketURL, &websocket.DialOptions{
+		HTTPHeader: headers,
+		HTTPClient: server.Client(),
+	})
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	if err != nil {
+		return nil, protocol.OrchestratorServerMessage{}, err
+	}
+
+	registerBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
+		Type:            "register",
+		ProtocolVersion: protocol.ProtocolVersion,
+		ClientID:        clientID,
+		SessionID:       sessionID,
+		Mail:            registration,
+		At:              time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	require.NoError(t, err)
+	if writeErr := connection.Write(t.Context(), websocket.MessageText, registerBytes); writeErr != nil {
+		_ = connection.CloseNow()
+		return nil, protocol.OrchestratorServerMessage{}, writeErr
+	}
+
+	_, welcomeBytes, readErr := connection.Read(t.Context())
+	if readErr != nil {
+		_ = connection.CloseNow()
+		return nil, protocol.OrchestratorServerMessage{}, readErr
+	}
+	var welcome protocol.OrchestratorServerMessage
+	if unmarshalErr := json.Unmarshal(welcomeBytes, &welcome); unmarshalErr != nil {
+		_ = connection.CloseNow()
+		return nil, protocol.OrchestratorServerMessage{}, unmarshalErr
+	}
+	return connection, welcome, nil
+}
+
+func TestMailboxReclaim_BlocksSessionIDHijackLiveKickAndHeaderScopeNarrowing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		const masterToken = "session-hijack-master-token"
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: masterToken,
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		adminCaller := CallerIdentity{
+			Kind:          "operator",
+			OperatorID:    "admin",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}
+		scopedGrant, err := service.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label: "attacker-grant",
+			Scope: protocol.AccessGrantScope{
+				Operations: []string{protocol.AccessOpRead, protocol.AccessOpPost},
+			},
+		})
+		require.NoError(t, err)
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		derivedID, valid := protocol.DeriveHarnessSessionClientID("codex", "victim-thread-1")
+		require.True(t, valid)
+
+		victimConnection, victimWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-victim-exposed",
+			&protocol.ClientMailRegistration{RequestedName: "victim", Host: "fabrica", Harness: "codex"},
+		)
+		require.NotNil(t, victimWelcome.Mailbox)
+		victimMailboxID := victimWelcome.Mailbox.ID
+
+		_, err = service.SendMail(adminCaller, SendMailInput{
+			IdempotencyKey: "victim-secret-mail",
+			To:             "victim@fabrica",
+			Body:           "Must never leak via SessionID hijack",
+		})
+		require.NoError(t, err)
+
+		// 1. Live SessionID hijack attempt from a scoped grant must fail and leave victimConnection alive.
+		grantHeaders := http.Header{}
+		grantHeaders.Set("Authorization", "Bearer "+scopedGrant.Token)
+		_, _, grantHijackErr := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			grantHeaders,
+			"attacker-client",
+			"sess-victim-exposed",
+			&protocol.ClientMailRegistration{Host: "fabrica"},
+		)
+		require.Error(t, grantHijackErr, "scoped grant reusing live victim SessionID must be rejected")
+
+		// 2. Live SessionID hijack attempt from a header-narrowed caller with the same master token must also fail.
+		narrowedReadHeaders := http.Header{}
+		narrowedReadHeaders.Set("Authorization", "Bearer "+masterToken)
+		narrowedReadHeaders.Set("X-Orchestra-Scope-Ops", "read")
+		_, _, narrowedHijackErr := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			narrowedReadHeaders,
+			derivedID,
+			"sess-victim-exposed",
+			&protocol.ClientMailRegistration{Host: "fabrica"},
+		)
+		require.Error(t, narrowedHijackErr, "header-narrowed caller reusing live full-authority SessionID must be rejected")
+
+		// Victim session must still be live and own its mailbox.
+		victimIdentity := callToolOnConnection(t, victimConnection, "victim-still-alive", "get_mail_identity", GetMailIdentityInput{})
+		require.Nil(t, victimIdentity.Error)
+
+		// Disconnect victim; SessionID stays recorded on the offline mailbox.
+		_ = victimConnection.Close(websocket.StatusNormalClosure, "victim offline")
+		synctest.Wait()
+
+		// 3. Offline SessionID hijack attempts by scoped grant and header-narrowed caller must still fail.
+		_, _, offlineGrantHijackErr := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			grantHeaders,
+			derivedID,
+			"sess-victim-exposed",
+			&protocol.ClientMailRegistration{RequestedName: "victim", Host: "fabrica"},
+		)
+		require.Error(t, offlineGrantHijackErr)
+
+		_, _, offlineNarrowedHijackErr := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			narrowedReadHeaders,
+			derivedID,
+			"sess-victim-exposed",
+			&protocol.ClientMailRegistration{RequestedName: "victim", Host: "fabrica"},
+		)
+		require.Error(t, offlineNarrowedHijackErr)
+
+		// 4. Header-narrowed caller with its own fresh SessionID cannot reclaim the full-authority mailbox by derivedID or RequestedName.
+		narrowedReviewHeaders := http.Header{}
+		narrowedReviewHeaders.Set("Authorization", "Bearer "+masterToken)
+		narrowedReviewHeaders.Set("X-Orchestra-Scope-Channels", "review-*")
+		narrowedReviewHeaders.Set("X-Orchestra-Scope-Ops", "read,post")
+		narrowedConnectionOne, narrowedWelcomeOne, err := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			narrowedReviewHeaders,
+			derivedID,
+			"sess-narrowed-1",
+			&protocol.ClientMailRegistration{RequestedName: "victim", Host: "fabrica", Harness: "codex"},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, narrowedWelcomeOne.Mailbox)
+		assert.NotEqual(t, victimMailboxID, narrowedWelcomeOne.Mailbox.ID, "header-narrowed caller must not reclaim full-authority mailbox")
+		assert.Equal(t, "victim-2@fabrica", narrowedWelcomeOne.Mailbox.Address)
+		assert.Zero(t, narrowedWelcomeOne.Mailbox.UnreadCount)
+		_ = narrowedConnectionOne.Close(websocket.StatusNormalClosure, "narrowed offline")
+		synctest.Wait()
+
+		// A differently-narrowed caller (read-only) cannot reclaim review-* narrowed mailbox either.
+		narrowedReadConnection, narrowedReadWelcome, err := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			narrowedReadHeaders,
+			derivedID,
+			"sess-narrowed-readonly",
+			&protocol.ClientMailRegistration{RequestedName: "victim-2", Host: "fabrica", Harness: "codex"},
+		)
+		require.NoError(t, err)
+		defer narrowedReadConnection.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, narrowedReadWelcome.Mailbox)
+		assert.NotEqual(t, narrowedWelcomeOne.Mailbox.ID, narrowedReadWelcome.Mailbox.ID)
+
+		// Same narrowed scope reconnecting reclaims its own narrowed mailbox.
+		narrowedConnectionTwo, narrowedWelcomeTwo, err := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			narrowedReviewHeaders,
+			derivedID,
+			"sess-narrowed-2",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "codex"},
+		)
+		require.NoError(t, err)
+		defer narrowedConnectionTwo.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, narrowedWelcomeTwo.Mailbox)
+		assert.Equal(t, narrowedWelcomeOne.Mailbox.ID, narrowedWelcomeTwo.Mailbox.ID)
+
+		// Full-authority victim reconnecting reclaims victim@fabrica and its unread mail intact.
+		victimReconnected, victimReconnectedWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-victim-resumed",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "codex"},
+		)
+		defer victimReconnected.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, victimReconnectedWelcome.Mailbox)
+		assert.Equal(t, victimMailboxID, victimReconnectedWelcome.Mailbox.ID)
+		assert.Equal(t, 1, victimReconnectedWelcome.Mailbox.UnreadCount)
+	})
+}
+
+func TestMailboxReclaim_ConcurrentToolLookupCannotRevertReboundClientID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		const masterToken = "concurrent-rebind-token"
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: masterToken,
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		provisionalID := protocol.NewIdentifier("mcp-client")
+		derivedID, valid := protocol.DeriveHarnessSessionClientID("claude", "claude-race-session-1")
+		require.True(t, valid)
+
+		connection, welcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			provisionalID,
+			"sess-race-1",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		require.NotNil(t, welcome.Mailbox)
+		originalMailboxID := welcome.Mailbox.ID
+
+		identified := sendIdentifyOnConnection(
+			t,
+			connection,
+			"identify-race-1",
+			derivedID,
+			"sess-race-1",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude", CheckpointHook: true},
+		)
+		require.Nil(t, identified.Error)
+		assert.Equal(t, derivedID, identified.Mailbox.ClientID)
+
+		// Simulate an in-flight tool call goroutine that captured a stale provisional
+		// CallerIdentity snapshot right before mail.identify committed.
+		staleCaller := CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      provisionalID,
+			SessionID:     "sess-race-1",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}
+		identityAfterStaleLookup, err := service.GetMailIdentity(staleCaller)
+		require.NoError(t, err)
+		assert.Equal(t, originalMailboxID, identityAfterStaleLookup.ID)
+		assert.Equal(t, derivedID, identityAfterStaleLookup.ClientID, "stale in-flight tool lookup must never revert rebound harness ClientID")
+
+		_ = connection.Close(websocket.StatusNormalClosure, "restart")
+		synctest.Wait()
+
+		resumedConnection, resumedWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-race-2",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		defer resumedConnection.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, resumedWelcome.Mailbox)
+		assert.Equal(t, originalMailboxID, resumedWelcome.Mailbox.ID)
+	})
+}
+
+func TestMailboxReclaim_QuickRestartWhileBlockedInWaitForMailDoesNotStealBackOrMarkRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		const masterToken = "wait-for-mail-restart-token"
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: masterToken,
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		derivedID, valid := protocol.DeriveHarnessSessionClientID("codex", "thread-wait-mail-race")
+		require.True(t, valid)
+
+		firstConnection, firstWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-wait-stale",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "codex"},
+		)
+		defer firstConnection.CloseNow()
+		require.NotNil(t, firstWelcome.Mailbox)
+		mailboxID := firstWelcome.Mailbox.ID
+		mailboxAddress := firstWelcome.Mailbox.Address
+
+		// Park Session 1 inside a blocking wait_for_mail (MarkRead defaults to true).
+		waitArguments, err := json.Marshal(WaitForMailInput{TimeoutMilliseconds: 15000})
+		require.NoError(t, err)
+		waitCallBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
+			Type:      "tool.call",
+			RequestID: "wait-1",
+			Tool:      "wait_for_mail",
+			Arguments: waitArguments,
+			At:        time.Now().UTC().Format(time.RFC3339Nano),
+		})
+		require.NoError(t, err)
+		require.NoError(t, firstConnection.Write(t.Context(), websocket.MessageText, waitCallBytes))
+		synctest.Wait()
+
+		// Session 2 quick-restarts and active-reclaims the mailbox while Session 1 is parked in wait_for_mail.
+		secondConnection, secondWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			derivedID,
+			"sess-wait-resumed",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "codex"},
+		)
+		defer secondConnection.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, secondWelcome.Mailbox)
+		assert.Equal(t, mailboxID, secondWelcome.Mailbox.ID)
+
+		// Deliver unread mail immediately and let Session 1's cancelled wait_for_mail unwind.
+		_, err = service.SendMail(CallerIdentity{Kind: "operator", OperatorID: "cli"}, SendMailInput{
+			IdempotencyKey: "mail-during-quick-restart",
+			To:             mailboxAddress,
+			Body:           "Must stay unread for Session 2",
+		})
+		require.NoError(t, err)
+		synctest.Wait()
+
+		// Direct call using the superseded Session 1 identity must be rejected and cannot active-reclaim.
+		_, supersededErr := service.ReadMail(CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      derivedID,
+			SessionID:     "sess-wait-stale",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}, ReadMailInput{UnreadOnly: true})
+		assertOperationErrorCode(t, supersededErr, "forbidden")
+
+		// Session 2 still owns the online mailbox and reads the unread message cleanly.
+		readResponse := callToolOnConnection(t, secondConnection, "read-resumed", "read_mail", ReadMailInput{
+			UnreadOnly: true,
+		})
+		require.Nil(t, readResponse.Error)
+		var readResult ReadMailResult
+		require.NoError(t, json.Unmarshal(readResponse.Result, &readResult))
+		assert.Equal(t, mailboxID, readResult.Mailbox.ID)
+		assert.Equal(t, "sess-wait-resumed", readResult.Mailbox.SessionID)
+		require.Len(t, readResult.Messages, 1)
+		assert.Equal(t, "Must stay unread for Session 2", readResult.Messages[0].Body)
+	})
+}
+
+func TestMailboxReclaim_LateRebindMigratesResourceClaimsSchedulesAndScopedTasks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		const masterToken = "migrate-ownership-token"
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: masterToken,
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		adminCaller := CallerIdentity{
+			Kind:          "operator",
+			OperatorID:    "admin",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}
+		workThread, _, err := service.CreateThread(adminCaller, CreateThreadInput{Title: "Migration Thread"})
+		require.NoError(t, err)
+
+		scopedGrant, err := service.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label: "claude-first-turn",
+			Scope: protocol.AccessGrantScope{
+				ThreadIDs:    []string{protocol.LobbyThreadID, workThread.ID},
+				RoomChannels: []string{protocol.AllRoomChannels},
+				Operations:   []string{protocol.AccessOpRead, protocol.AccessOpPost, protocol.AccessOpClaim, protocol.AccessOpDelegate},
+			},
+		})
+		require.NoError(t, err)
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		provisionalID := protocol.NewIdentifier("mcp-client")
+		derivedID, valid := protocol.DeriveHarnessSessionClientID("claude", "claude-first-turn-session")
+		require.True(t, valid)
+
+		connection, welcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			scopedGrant.Token,
+			provisionalID,
+			"sess-first-turn-1",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		defer connection.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, welcome.Mailbox)
+
+		// Before PostToolUse rebinds ClientID, the session claims a resource, creates a
+		// schedule, attaches to workThread, and submits a claimable task.
+		initialExpiry := service.now().Add(20 * time.Minute).UTC().Format(time.RFC3339Nano)
+		claimResponse := callToolOnConnection(t, connection, "claim-1", "resource_claims", ResourceClaimsInput{
+			Action:         "claim",
+			Repository:     "cafecito-games/Orchestra",
+			Resource:       "migration:001",
+			ExpiresAt:      initialExpiry,
+			IdempotencyKey: "rclaim-idem-1",
+		})
+		require.Nil(t, claimResponse.Error)
+		var claimResult ResourceClaimsResult
+		require.NoError(t, json.Unmarshal(claimResponse.Result, &claimResult))
+		require.Len(t, claimResult.Claims, 1)
+		claimID := claimResult.Claims[0].ClaimID
+
+		scheduleResponse := callToolOnConnection(t, connection, "sched-1", "schedule_message", ScheduleMessageInput{
+			IdempotencyKey: "sched-idem-1",
+			TargetKind:     protocol.ScheduleTargetKindRoom,
+			ThreadID:       workThread.ID,
+			Kind:           "guidance",
+			Body:           "Follow-up reminder",
+			InSeconds:      300,
+		})
+		require.Nil(t, scheduleResponse.Error)
+		var scheduleResult ScheduleMessageResult
+		require.NoError(t, json.Unmarshal(scheduleResponse.Result, &scheduleResult))
+		scheduleID := scheduleResult.Schedule.ID
+
+		attachResponse := callToolOnConnection(t, connection, "attach-1", "attach_thread", AttachThreadInput{
+			ThreadID: workThread.ID,
+		})
+		require.Nil(t, attachResponse.Error)
+
+		submitResponse := callToolOnConnection(t, connection, "submit-1", "submit_tasks", SubmitTasksInput{
+			ThreadID:       workThread.ID,
+			IdempotencyKey: "submit-idem-1",
+			Tasks: []SubmittedTaskSpec{{
+				Title:         "Scoped task before rebind",
+				Instructions:  "Verify migration",
+				ExecutionMode: protocol.TaskExecutionModeClaimable,
+			}},
+		})
+		require.Nil(t, submitResponse.Error)
+		var submitResult SubmitTasksResult
+		require.NoError(t, json.Unmarshal(submitResponse.Result, &submitResult))
+		require.Len(t, submitResult.Tasks, 1)
+		taskID := submitResult.Tasks[0].ID
+
+		// Now PostToolUse triggers mail.identify, rebinding the session in place to derivedID.
+		identified := sendIdentifyOnConnection(
+			t,
+			connection,
+			"identify-rebind-1",
+			derivedID,
+			"sess-first-turn-1",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude", CheckpointHook: true},
+		)
+		require.Nil(t, identified.Error)
+		assert.Equal(t, derivedID, identified.Mailbox.ClientID)
+
+		// 1. Renew and release the resource claim created before rebind.
+		renewedExpiry := service.now().Add(40 * time.Minute).UTC().Format(time.RFC3339Nano)
+		renewResponse := callToolOnConnection(t, connection, "claim-renew", "resource_claims", ResourceClaimsInput{
+			Action:     "renew",
+			Repository: "cafecito-games/Orchestra",
+			Resource:   "migration:001",
+			ClaimID:    claimID,
+			ExpiresAt:  renewedExpiry,
+		})
+		require.Nil(t, renewResponse.Error, "renewing pre-rebind resource claim must succeed")
+
+		releaseResponse := callToolOnConnection(t, connection, "claim-release", "resource_claims", ResourceClaimsInput{
+			Action:     "release",
+			Repository: "cafecito-games/Orchestra",
+			Resource:   "migration:001",
+			ClaimID:    claimID,
+		})
+		require.Nil(t, releaseResponse.Error, "releasing pre-rebind resource claim must succeed")
+
+		// 2. Cancel the schedule created before rebind.
+		cancelScheduleResponse := callToolOnConnection(t, connection, "sched-cancel", "cancel_schedule", CancelScheduleInput{
+			ScheduleID: scheduleID,
+		})
+		require.Nil(t, cancelScheduleResponse.Error, "cancelling pre-rebind schedule must succeed")
+
+		// 3. Modify the scoped task submitted before rebind and detach from workThread.
+		cancelSummary := "Cancelled by owning session after rebind"
+		updateTaskResponse := callToolOnConnection(t, connection, "task-cancel", "update_task", UpdateTaskInput{
+			TaskID:  taskID,
+			Status:  "cancelled",
+			Summary: &cancelSummary,
+		})
+		require.Nil(t, updateTaskResponse.Error, "scoped caller must retain ownership of pre-rebind submitted task")
+
+		detachResponse := callToolOnConnection(t, connection, "detach-1", "detach_thread", DetachThreadInput{
+			ThreadID: workThread.ID,
+		})
+		require.Nil(t, detachResponse.Error, "detaching pre-rebind thread attachment must succeed")
+	})
+}

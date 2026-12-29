@@ -1192,7 +1192,7 @@ func TestLobbyNotifications_SessionReplacementAndPostCommitRevocationDoNotLeak(t
 	require.NoError(t, err)
 
 	// 1. Authorized full-access session connects under "sess-shared".
-	_ = connectTestLobbySession(t, server, "lobby-notify-secret", "client-shared", "sess-shared", &protocol.ClientMailRegistration{
+	firstShared := connectTestLobbySession(t, server, "lobby-notify-secret", "client-shared", "sess-shared", &protocol.ClientMailRegistration{
 		RequestedName: "shared-agent",
 		Host:          "fabrica",
 		Repository:    "orchestra",
@@ -1205,13 +1205,43 @@ func TestLobbyNotifications_SessionReplacementAndPostCommitRevocationDoNotLeak(t
 	service.clientsMutex.RUnlock()
 	require.NotNil(t, capturedAuthorizedSession)
 
-	// 2. Before commit delivery runs, a narrower-scoped connection replaces "sess-shared".
-	narrowReplacement := connectTestLobbySession(t, server, mainOnlyGrant.Token, "client-shared", "sess-shared", &protocol.ClientMailRegistration{
+	// 2a. A narrower-scoped grant attempting to replace "sess-shared" is rejected at registration.
+	rejectedConnection, rejectedResponse, dialErr := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http")+"/orchestrator-client", &websocket.DialOptions{
+		HTTPClient: server.Client(),
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + mainOnlyGrant.Token}},
+	})
+	if rejectedResponse != nil && rejectedResponse.Body != nil {
+		_ = rejectedResponse.Body.Close()
+	}
+	require.NoError(t, dialErr)
+	registerPayload, marshalErr := json.Marshal(protocol.OrchestratorClientMessage{
+		Type:            "register",
+		ProtocolVersion: protocol.ProtocolVersion,
+		ClientID:        "client-shared",
+		SessionID:       "sess-shared",
+		Mail: &protocol.ClientMailRegistration{
+			RequestedName: "shared-agent",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		},
+	})
+	require.NoError(t, marshalErr)
+	require.NoError(t, rejectedConnection.Write(t.Context(), websocket.MessageText, registerPayload))
+	_, _, rejectReadErr := rejectedConnection.Read(t.Context())
+	require.Error(t, rejectReadErr)
+	assert.Equal(t, websocket.StatusPolicyViolation, websocket.CloseStatus(rejectReadErr))
+	_ = rejectedConnection.CloseNow()
+
+	// 2b. When a legitimate same-principal reconnect replaces "sess-shared" before commit delivery runs,
+	// delivery bound to the replaced connection pointer is suppressed.
+	samePrincipalReplacement := connectTestLobbySession(t, server, "lobby-notify-secret", "client-shared", "sess-shared", &protocol.ClientMailRegistration{
 		RequestedName: "shared-agent",
 		Host:          "fabrica",
 		Repository:    "orchestra",
 		PushCapable:   true,
 	})
+	<-firstShared.done
 
 	orchestraMessage := protocol.RoomMessage{
 		Sequence: 7,
@@ -1222,7 +1252,7 @@ func TestLobbyNotifications_SessionReplacementAndPostCommitRevocationDoNotLeak(t
 		Body:     "Sensitive orchestra message for @shared-agent",
 	}
 	service.pushLobbyDoorbells("Lobby", orchestraMessage, []*orchestratorClientSession{capturedAuthorizedSession})
-	assert.Empty(t, narrowReplacement.drainDoorbells(100*time.Millisecond), "narrow replacement session must never receive doorbell authorized for replaced connection")
+	assert.Empty(t, samePrincipalReplacement.drainDoorbells(100*time.Millisecond), "replacement session must never receive doorbell authorized for replaced connection")
 
 	// 3. Even without session replacement, revoking the grant between target resolution and delivery suppresses delivery.
 	revocableGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{

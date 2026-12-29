@@ -243,6 +243,7 @@ const (
 	ServerCapabilitySessionStatus    = "session.status"
 	ServerCapabilityStatusIssueClaim = "status.issue_claim"
 	ServerCapabilityObserver         = "client.observer"
+	ServerCapabilitySessionIdentity  = "mail.session_identity"
 )
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.

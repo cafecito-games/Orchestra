@@ -36,14 +36,28 @@ func (bridge *Bridge) needsClientIDIdentify() bool {
 }
 
 func (bridge *Bridge) needsClientIDIdentifyLocked() bool {
-	if bridge.configuration.Observer {
+	if bridge.configuration.Observer || !bridge.hubSupportsSessionIdentity {
 		return false
 	}
 	clientID := bridge.currentClientIDLocked()
-	return bridge.mailbox != nil &&
-		clientID != "" &&
-		bridge.mailbox.ClientID != "" &&
-		bridge.mailbox.ClientID != clientID
+	if bridge.mailbox == nil ||
+		clientID == "" ||
+		bridge.mailbox.ClientID == "" ||
+		bridge.mailbox.ClientID == clientID {
+		return false
+	}
+	return bridge.clientIDIdentifyAttemptedFor != clientID
+}
+
+func (bridge *Bridge) noteClientIDIdentifySent(sentClientID string) {
+	if sentClientID == "" {
+		return
+	}
+	bridge.mailMutex.Lock()
+	if bridge.hubSupportsSessionIdentity && bridge.mailbox != nil && bridge.mailbox.ClientID != sentClientID {
+		bridge.clientIDIdentifyAttemptedFor = sentClientID
+	}
+	bridge.mailMutex.Unlock()
 }
 
 func (bridge *Bridge) effectiveHarnessSlug() string {
@@ -109,8 +123,8 @@ func (bridge *Bridge) rebindHarnessSessionIdentity(
 	if bridge.configuration.Observer {
 		return
 	}
-	changed := bridge.latchHarnessSessionID(harness, rawSessionID)
-	if (changed || bridge.needsClientIDIdentify()) && bridge.isConnected() {
+	_ = bridge.latchHarnessSessionID(harness, rawSessionID)
+	if bridge.needsClientIDIdentify() && bridge.isConnected() {
 		bridge.identifyMailbox(operationContext)
 	}
 }
