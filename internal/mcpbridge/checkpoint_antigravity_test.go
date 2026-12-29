@@ -25,7 +25,7 @@ import (
 
 func postAntigravityCheckpoint(
 	t *testing.T,
-	record localstate.AntigravityBridgeRecord,
+	record localstate.BridgeRecord,
 	req AntigravityHookRequest,
 ) (int, AntigravityHookResponse) {
 	t.Helper()
@@ -104,7 +104,7 @@ func TestAntigravityCheckpoint_EndToEndAndZeroIdleTraffic(t *testing.T) {
 	require.True(t, hasRecord)
 	assert.Equal(t, hostPID, record.HostPID)
 	assert.Equal(t, os.Getpid(), record.BridgePID)
-	recordPath := localstate.AntigravityBridgeRecordPath(registryDir, record.BridgePID)
+	recordPath := localstate.BridgeRecordPath(registryDir, record.BridgePID)
 	require.FileExists(t, recordPath)
 
 	// Wait for full hub registration (including applyToolScopes completion).
@@ -266,24 +266,24 @@ func TestAntigravityCheckpoint_SubagentTwoSessionsAndMultiRootFailClosed(t *test
 	// Two concurrent Antigravity bridges in the SAME workspace with distinct host PIDs.
 	hostA, hostB := 30001, 30002
 	bridgeA := startBridgeHarness(t, Configuration{
-		Endpoint:             httpServer.URL,
-		Token:                "secret-token",
-		ClientID:             "agy-client-a",
-		MailName:             "agy-alpha",
-		Workspace:            sharedWorkspace,
-		ProcessID:            hostA,
-		AntigravityBridgePID: 90001,
-		AntigravityHookDir:   registryDir,
+		Endpoint:           httpServer.URL,
+		Token:              "secret-token",
+		ClientID:           "agy-client-a",
+		MailName:           "agy-alpha",
+		Workspace:          sharedWorkspace,
+		ProcessID:          hostA,
+		BridgePID:          90001,
+		AntigravityHookDir: registryDir,
 	}, nil)
 	bridgeB := startBridgeHarness(t, Configuration{
-		Endpoint:             httpServer.URL,
-		Token:                "secret-token",
-		ClientID:             "agy-client-b",
-		MailName:             "agy-beta",
-		Workspace:            sharedWorkspace,
-		ProcessID:            hostB,
-		AntigravityBridgePID: 90002,
-		AntigravityHookDir:   registryDir,
+		Endpoint:           httpServer.URL,
+		Token:              "secret-token",
+		ClientID:           "agy-client-b",
+		MailName:           "agy-beta",
+		Workspace:          sharedWorkspace,
+		ProcessID:          hostB,
+		BridgePID:          90002,
+		AntigravityHookDir: registryDir,
 	}, nil)
 	bridgeA.initialize(t, "antigravity-client")
 	bridgeB.initialize(t, "antigravity-client")

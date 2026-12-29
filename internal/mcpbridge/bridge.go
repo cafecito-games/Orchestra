@@ -54,8 +54,9 @@ type Configuration struct {
 	MailHost                 string
 	Workspace                string
 	ProcessID                int
-	AntigravityBridgePID     int
+	BridgePID                int
 	AntigravityHookDir       string
+	ClaudeBridgeDir          string
 	HTTPClient               *http.Client
 	ConnectionFilePath       string
 	TaskClaimsDirectory      string
@@ -103,6 +104,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	configuration := Configuration{
 		SubscriptionHome:   localstate.HomeDirectory(rawLookupEnvironment),
 		AntigravityHookDir: antigravityHookDir,
+		ClaudeBridgeDir:    localstate.ResolveClaudeBridgeRegistryDir(rawLookupEnvironment),
 	}
 	var configFileFlag string
 	var profileFlag string

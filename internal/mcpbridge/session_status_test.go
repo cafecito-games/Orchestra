@@ -137,17 +137,17 @@ func TestSessionStatus_FollowsMailboxWithoutConsumingHints(t *testing.T) {
 	httpServer := httptest.NewServer(service.Handler())
 	t.Cleanup(httpServer.Close)
 
-	registryRoot := t.TempDir()
+	registryDirectory := filepath.Join(t.TempDir(), "claude-bridges")
 	harness := startBridgeHarness(t, Configuration{
 		Endpoint: httpServer.URL, Token: "secret-token", ClientID: "claude", MailName: "valentin", Workspace: t.TempDir(), ProcessID: 111,
-		AntigravityHookDir: filepath.Join(registryRoot, "antigravity-bridges"),
+		AntigravityHookDir: "none", ClaudeBridgeDir: registryDirectory,
 	}, nil)
 	harness.initialize(t, "claude-code")
 	require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · online" }, 5*time.Second, 20*time.Millisecond)
 
 	record, hasRecord := harness.bridge.claudeStatus.record()
 	require.True(t, hasRecord)
-	require.FileExists(t, localstate.AntigravityBridgeRecordPath(filepath.Join(registryRoot, "claude-bridges"), record.BridgePID))
+	require.FileExists(t, localstate.BridgeRecordPath(registryDirectory, record.BridgePID))
 	statusRequest, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+record.Address+StatusEndpointPath, strings.NewReader(`{"hostPid":111}`))
 	require.NoError(t, err)
 	statusRequest.Header.Set("Authorization", "Bearer "+record.Token)
@@ -303,7 +303,7 @@ func TestStatusEndpoint_AuthorizationAndConversationOwnership(t *testing.T) {
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, StatusEndpointPath, strings.NewReader(string(body)))
 			request.Header.Set("Authorization", "Bearer "+testCase.token)
 			recorder := httptest.NewRecorder()
-			bridge.handleStatusHTTP(recorder, request, "secret", 7, hostPID)
+			bridge.handleStatusHTTP(recorder, request, "secret", 7, hostPID, bridge.servesAntigravityConversation)
 
 			assert.Equal(t, testCase.expectedCode, recorder.Code)
 			assert.Equal(t, testCase.root, bridge.antigravityRootConversationID, "a status read must not claim the bridge")

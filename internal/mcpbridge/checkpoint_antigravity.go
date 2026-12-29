@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -19,7 +18,6 @@ const (
 	AntigravityHookEndpointPath        = "/checkpoint"
 	antigravityHookEventPreInvocation  = "PreInvocation"
 	antigravityMetaRootConversationKey = "antigravity.google/root_conversation_id"
-	antigravityHookRequestMaxBytes     = 64 * 1024
 	antigravityClearIdentifyTimeout    = 2 * time.Second
 )
 
@@ -50,47 +48,21 @@ func (bridge *Bridge) antigravityRegistryDir() string {
 	return localstate.AntigravityBridgeRegistryDirForConnectionFile(bridge.configuration.ConnectionFilePath)
 }
 
-func (bridge *Bridge) antigravityBridgePID() int {
-	if bridge.configuration.AntigravityBridgePID > 0 {
-		return bridge.configuration.AntigravityBridgePID
-	}
-	return os.Getpid()
-}
-
-func (bridge *Bridge) antigravityHostPID() int {
-	bridge.mailMutex.RLock()
-	hostPID := bridge.mailRegistration.ProcessID
-	bridge.mailMutex.RUnlock()
-	return hostPID
-}
-
-func (bridge *Bridge) currentHostParentPID() int {
-	if bridge.parentPIDFunc != nil {
-		return bridge.parentPIDFunc()
-	}
-	// When ProcessID was injected explicitly (for example in unit tests), keep
-	// matching that injected host PID unless a custom parentPIDFunc is supplied.
-	if bridge.configuration.ProcessID > 0 {
-		return bridge.configuration.ProcessID
-	}
-	return os.Getppid()
-}
-
 // AntigravityHookRecord returns the active local hook IPC registration record,
 // if the Antigravity checkpoint endpoint has been started.
-func (bridge *Bridge) AntigravityHookRecord() (localstate.AntigravityBridgeRecord, bool) {
+func (bridge *Bridge) AntigravityHookRecord() (localstate.BridgeRecord, bool) {
 	return bridge.antigravityHook.record()
 }
 
 func (bridge *Bridge) ensureAntigravityCheckpointServer() {
-	bridgePID := bridge.antigravityBridgePID()
-	hostPID := bridge.antigravityHostPID()
+	bridgePID := bridge.bridgePID()
+	hostPID := bridge.hostPID()
 	bridge.antigravityHook.start(bridge.antigravityRegistryDir(), bridgePID, hostPID, func(mux *http.ServeMux, token string) {
 		mux.HandleFunc(AntigravityHookEndpointPath, func(writer http.ResponseWriter, request *http.Request) {
 			bridge.handleAntigravityHookHTTP(writer, request, token, bridgePID, hostPID)
 		})
 		mux.HandleFunc(StatusEndpointPath, func(writer http.ResponseWriter, request *http.Request) {
-			bridge.handleStatusHTTP(writer, request, token, bridgePID, hostPID)
+			bridge.handleStatusHTTP(writer, request, token, bridgePID, hostPID, bridge.servesAntigravityConversation)
 		})
 	})
 }
@@ -184,8 +156,8 @@ func (bridge *Bridge) handleAntigravityHookHTTP(
 		_, _ = writer.Write(encoded)
 	}
 
-	bodyBytes, readErr := io.ReadAll(io.LimitReader(request.Body, antigravityHookRequestMaxBytes+1))
-	if readErr != nil || len(bodyBytes) > antigravityHookRequestMaxBytes {
+	bodyBytes, readErr := io.ReadAll(io.LimitReader(request.Body, loopbackRequestMaxBytes+1))
+	if readErr != nil || len(bodyBytes) > loopbackRequestMaxBytes {
 		writeResponse("")
 		return
 	}
@@ -226,4 +198,18 @@ func (bridge *Bridge) handleAntigravityHookHTTP(
 		return
 	}
 	writeResponse(hint)
+}
+
+// servesAntigravityConversation reports whether this bridge's identity belongs
+// to conversationID. Unlike observeAntigravityRootConversation it never latches
+// the bridge to a conversation.
+func (bridge *Bridge) servesAntigravityConversation(conversationID string) bool {
+	conversationID = strings.TrimSpace(conversationID)
+	bridge.mailMutex.RLock()
+	defer bridge.mailMutex.RUnlock()
+	if bridge.antigravityMultiRoot {
+		return false
+	}
+	return conversationID == "" || bridge.antigravityRootConversationID == "" ||
+		conversationID == bridge.antigravityRootConversationID
 }

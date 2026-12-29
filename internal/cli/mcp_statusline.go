@@ -28,13 +28,14 @@ func runMCPStatusLine(
 		fmt.Fprintln(standardOutput, "Usage: orchestra mcp statusline <antigravity|claude>")
 		return 0
 	}
-	registryDirectory := localstate.ResolveAntigravityBridgeRegistryDir(lookupEnvironment)
+	var registryDirectory string
 	readConversationID := func() string { return "" }
 	switch strings.Join(arguments, " ") {
 	case localstate.HarnessTargetAntigravity:
+		registryDirectory = localstate.ResolveAntigravityBridgeRegistryDir(lookupEnvironment)
 		readConversationID = func() string { return antigravityConversationID(standardInput) }
 	case localstate.HarnessTargetClaude:
-		registryDirectory = localstate.ClaudeBridgeRegistryDir(registryDirectory)
+		registryDirectory = localstate.ResolveClaudeBridgeRegistryDir(lookupEnvironment)
 	default:
 		fmt.Fprintf(standardError, "orchestra mcp statusline: unknown target %q (expected antigravity or claude)\n", strings.Join(arguments, " "))
 		return 2
@@ -61,8 +62,8 @@ func runMCPStatusLine(
 // antigravityConversationID returns "" for unreadable input, which the bridge
 // treats as a session without a conversation.
 func antigravityConversationID(standardInput io.Reader) string {
-	rawInput, err := io.ReadAll(io.LimitReader(standardInput, antigravityHookStdinMaxBytes+1))
-	if err != nil || len(rawInput) > antigravityHookStdinMaxBytes {
+	rawInput, err := io.ReadAll(io.LimitReader(standardInput, harnessInputMaxBytes+1))
+	if err != nil || len(rawInput) > harnessInputMaxBytes {
 		return ""
 	}
 	var payload struct {
@@ -77,13 +78,13 @@ func antigravityConversationID(standardInput io.Reader) string {
 // bridgeStatusLine returns "" for every failure, because harnesses disable or
 // report a status line command that keeps failing.
 func bridgeStatusLine(operationContext context.Context, registryDirectory string, hostPID int, conversationID string) string {
-	matches, err := localstate.FindAntigravityBridgesForHost(registryDirectory, hostPID)
+	matches, err := localstate.FindBridgesForHost(registryDirectory, hostPID)
 	if err != nil || len(matches) != 1 {
 		return ""
 	}
 	var response mcpbridge.StatusResponse
 	request := mcpbridge.StatusRequest{HostPID: hostPID, ConversationID: conversationID}
-	if !postToAntigravityBridge(operationContext, matches[0], mcpbridge.StatusEndpointPath, request, &response) {
+	if !postToBridge(operationContext, matches[0], mcpbridge.StatusEndpointPath, request, &response) {
 		return ""
 	}
 	if response.BridgePID != matches[0].BridgePID || response.HostPID != hostPID {

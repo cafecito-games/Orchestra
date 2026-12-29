@@ -61,7 +61,7 @@ func TestBridgeStatusLine(t *testing.T) {
 			defer bridge.Close()
 			defer close(finished)
 			registryDirectory := filepath.Join(t.TempDir(), "bridges")
-			_, err := localstate.WriteAntigravityBridgeRecord(registryDirectory, localstate.AntigravityBridgeRecord{
+			_, err := localstate.WriteBridgeRecord(registryDirectory, localstate.BridgeRecord{
 				BridgePID: os.Getpid(), HostPID: hostPID, Address: strings.TrimPrefix(bridge.URL, "http://"), Token: "secret",
 			})
 			require.NoError(t, err)

@@ -318,7 +318,7 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 	deadPID := 99999999
 
 	// Write a dead sibling record first.
-	deadPath, err := localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+	deadPath, err := localstate.WriteBridgeRecord(registryDir, localstate.BridgeRecord{
 		BridgePID: deadPID,
 		HostPID:   4242,
 		Address:   "127.0.0.1:11111",
@@ -328,7 +328,7 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 	require.FileExists(t, deadPath)
 
 	// Writing a live record prunes dead siblings and sets private permissions.
-	livePath, err := localstate.WriteAntigravityBridgeRecord(registryDir, localstate.AntigravityBridgeRecord{
+	livePath, err := localstate.WriteBridgeRecord(registryDir, localstate.BridgeRecord{
 		BridgePID: livePID,
 		HostPID:   4242,
 		Address:   "127.0.0.1:22222",
@@ -348,20 +348,20 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 	}
 
 	// Exact host match returns 1 record; other host returns 0.
-	matches, err := localstate.FindAntigravityBridgesForHost(registryDir, 4242)
+	matches, err := localstate.FindBridgesForHost(registryDir, 4242)
 	require.NoError(t, err)
 	require.Len(t, matches, 1)
 	assert.Equal(t, livePID, matches[0].BridgePID)
 	assert.Equal(t, "127.0.0.1:22222", matches[0].Address)
 
-	otherMatches, err := localstate.FindAntigravityBridgesForHost(registryDir, 9999)
+	otherMatches, err := localstate.FindBridgesForHost(registryDir, 9999)
 	require.NoError(t, err)
 	assert.Empty(t, otherMatches)
 
 	// Symlinked bridge record files must be ignored.
 	if runtime.GOOS != "windows" {
 		outsideTarget := filepath.Join(t.TempDir(), "outside.json")
-		outsidePayload, marshalErr := json.Marshal(localstate.AntigravityBridgeRecord{
+		outsidePayload, marshalErr := json.Marshal(localstate.BridgeRecord{
 			BridgePID: os.Getppid(),
 			HostPID:   4242,
 			Address:   "127.0.0.1:33333",
@@ -369,10 +369,10 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 		})
 		require.NoError(t, marshalErr)
 		require.NoError(t, os.WriteFile(outsideTarget, outsidePayload, 0o600))
-		symlinkPath := localstate.AntigravityBridgeRecordPath(registryDir, os.Getppid())
+		symlinkPath := localstate.BridgeRecordPath(registryDir, os.Getppid())
 		require.NoError(t, os.Symlink(outsideTarget, symlinkPath))
 
-		afterSymlinkMatches, findErr := localstate.FindAntigravityBridgesForHost(registryDir, 4242)
+		afterSymlinkMatches, findErr := localstate.FindBridgesForHost(registryDir, 4242)
 		require.NoError(t, findErr)
 		require.Len(t, afterSymlinkMatches, 1, "symlinked bridge record must be ignored")
 		assert.Equal(t, livePID, afterSymlinkMatches[0].BridgePID)
@@ -380,7 +380,7 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 	}
 
 	// Cleanup removes own record.
-	require.NoError(t, localstate.RemoveAntigravityBridgeRecord(registryDir, livePID))
+	require.NoError(t, localstate.RemoveBridgeRecord(registryDir, livePID))
 	_, statLive := os.Stat(livePath)
 	require.ErrorIs(t, statLive, os.ErrNotExist)
 
@@ -394,6 +394,25 @@ func TestAntigravityBridgeRegistry_WriteFindPruneAndHostPID(t *testing.T) {
 		"HOME":                      homeDir,
 		"ORCHESTRA_CONNECTION_FILE": filepath.Join(t.TempDir(), "other", "connection.json"),
 	})))
+}
+
+func TestResolveClaudeBridgeRegistryDir(t *testing.T) {
+	homeDirectory := t.TempDir()
+	dataRoot := t.TempDir()
+	for _, testCase := range []struct {
+		name        string
+		environment map[string]string
+		expected    string
+	}{
+		{name: "home", environment: map[string]string{"HOME": homeDirectory}, expected: filepath.Join(homeDirectory, ".local", "share", "orchestra", "claude-bridges")},
+		{name: "data root", environment: map[string]string{"HOME": homeDirectory, "ORCHESTRA_DATA_ROOT": dataRoot}, expected: filepath.Join(dataRoot, "claude-bridges")},
+		{name: "Antigravity override", environment: map[string]string{"ORCHESTRA_DATA_ROOT": dataRoot, localstate.AntigravityHookDirEnvironmentVariable: "none"}, expected: filepath.Join(dataRoot, "claude-bridges")},
+		{name: "no location"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			assert.Equal(t, testCase.expected, localstate.ResolveClaudeBridgeRegistryDir(lookupFromMap(testCase.environment)))
+		})
+	}
 }
 
 func TestResolveHookHostPIDWithInspector(t *testing.T) {

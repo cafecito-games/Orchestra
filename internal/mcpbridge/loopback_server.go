@@ -7,11 +7,14 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/cafecito-games/Orchestra/internal/localstate"
 )
+
+const loopbackRequestMaxBytes = 64 * 1024
 
 // loopbackServer is an authenticated HTTP server on 127.0.0.1 that commands
 // started by the harness use to reach the bridge of the same host process. A
@@ -23,14 +26,14 @@ type loopbackServer struct {
 	listener     net.Listener
 	httpServer   *http.Server
 	registryDir  string
-	registration localstate.AntigravityBridgeRecord
+	registration localstate.BridgeRecord
 }
 
-func (server *loopbackServer) record() (localstate.AntigravityBridgeRecord, bool) {
+func (server *loopbackServer) record() (localstate.BridgeRecord, bool) {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 	if !server.started || server.closed {
-		return localstate.AntigravityBridgeRecord{}, false
+		return localstate.BridgeRecord{}, false
 	}
 	return server.registration, true
 }
@@ -75,7 +78,7 @@ func (server *loopbackServer) start(registryDir string, bridgePID int, hostPID i
 		ReadTimeout:       2 * time.Second,
 		IdleTimeout:       5 * time.Second,
 	}
-	registration := localstate.AntigravityBridgeRecord{
+	registration := localstate.BridgeRecord{
 		BridgePID: bridgePID,
 		HostPID:   hostPID,
 		Address:   listener.Addr().String(),
@@ -96,7 +99,7 @@ func (server *loopbackServer) start(registryDir string, bridgePID int, hostPID i
 
 	go func() { _ = httpServer.Serve(listener) }()
 
-	if _, writeErr := localstate.WriteAntigravityBridgeRecord(registryDir, registration); writeErr != nil {
+	if _, writeErr := localstate.WriteBridgeRecord(registryDir, registration); writeErr != nil {
 		server.stop()
 		return
 	}
@@ -106,7 +109,7 @@ func (server *loopbackServer) start(registryDir string, bridgePID int, hostPID i
 	closedDuringWrite := server.closed
 	server.mutex.Unlock()
 	if closedDuringWrite {
-		_ = localstate.RemoveAntigravityBridgeRecord(registryDir, bridgePID)
+		_ = localstate.RemoveBridgeRecord(registryDir, bridgePID)
 	}
 }
 
@@ -126,7 +129,7 @@ func (server *loopbackServer) stop() {
 	bridgePID := server.registration.BridgePID
 	server.httpServer = nil
 	server.listener = nil
-	server.registration = localstate.AntigravityBridgeRecord{BridgePID: bridgePID}
+	server.registration = localstate.BridgeRecord{BridgePID: bridgePID}
 	server.mutex.Unlock()
 
 	if httpServer != nil {
@@ -139,8 +142,34 @@ func (server *loopbackServer) stop() {
 		_ = listener.Close()
 	}
 	if registryDir != "" && bridgePID > 0 {
-		_ = localstate.RemoveAntigravityBridgeRecord(registryDir, bridgePID)
+		_ = localstate.RemoveBridgeRecord(registryDir, bridgePID)
 	}
+}
+
+func (bridge *Bridge) bridgePID() int {
+	if bridge.configuration.BridgePID > 0 {
+		return bridge.configuration.BridgePID
+	}
+	return os.Getpid()
+}
+
+func (bridge *Bridge) hostPID() int {
+	bridge.mailMutex.RLock()
+	hostPID := bridge.mailRegistration.ProcessID
+	bridge.mailMutex.RUnlock()
+	return hostPID
+}
+
+func (bridge *Bridge) currentHostParentPID() int {
+	if bridge.parentPIDFunc != nil {
+		return bridge.parentPIDFunc()
+	}
+	// When ProcessID was injected explicitly (for example in unit tests), keep
+	// matching that injected host PID unless a custom parentPIDFunc is supplied.
+	if bridge.configuration.ProcessID > 0 {
+		return bridge.configuration.ProcessID
+	}
+	return os.Getppid()
 }
 
 // authorizeLoopbackRequest writes the rejection itself when it returns false.
