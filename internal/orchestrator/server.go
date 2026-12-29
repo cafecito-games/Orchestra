@@ -751,6 +751,12 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 
 	service.clientsMutex.Lock()
 	if previous, exists := service.clients[sessionID]; exists {
+		if previous.observer != session.observer {
+			service.clientsMutex.Unlock()
+			cancelSession()
+			_ = connection.Close(websocket.StatusPolicyViolation, "observer mode mismatch for sessionId")
+			return
+		}
 		previous.cancel()
 		_ = previous.connection.Close(websocket.StatusPolicyViolation, "session replaced")
 	}
@@ -780,6 +786,23 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		}
 		_ = connection.Close(websocket.StatusNormalClosure, "closed")
 	}()
+
+	if session.observer {
+		sessionOwnedByMailbox := false
+		_ = service.store.Read(func(state *store.State) error {
+			for _, candidate := range state.Mailboxes {
+				if candidate.Kind == "mcp-session" && candidate.SessionID == sessionID {
+					sessionOwnedByMailbox = true
+					return nil
+				}
+			}
+			return nil
+		})
+		if sessionOwnedByMailbox {
+			_ = connection.Close(websocket.StatusPolicyViolation, "observer session cannot use mailbox sessionId")
+			return
+		}
+	}
 
 	var mailboxPointer *protocol.AgentMailbox
 	mailboxAddress := ""

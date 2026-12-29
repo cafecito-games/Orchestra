@@ -553,6 +553,9 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 	}
 	// A harness name alone cannot establish whether channel delivery is enabled.
 	_, pushCapable := payload.Capabilities.Experimental["claude/channel"].(map[string]any)
+	if bridge.configuration.Observer {
+		pushCapable = false
+	}
 	bridge.mailMutex.Lock()
 	changed := false
 	if name != "" && (!bridge.mailIdentified || bridge.mailRegistration.Harness != name) {
@@ -1075,7 +1078,11 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	bridge.refreshGitRegistration(operationContext)
 	initialRegistration, wasIdentified := bridge.snapshotMailRegistration()
 	var contractWatches *protocol.ContractWatchState
-	if !bridge.configuration.Observer {
+	if bridge.configuration.Observer {
+		initialRegistration.Observer = true
+		initialRegistration.PushCapable = false
+		initialRegistration.CheckpointHook = false
+	} else {
 		contractWatches = bridge.contracts.registration(operationContext, bridge.configuration.SubscriptionHome, initialRegistration.Workspace, targetEndpoint, targetToken)
 	}
 	registrationBytes, _ := json.Marshal(protocol.OrchestratorClientMessage{
@@ -1107,7 +1114,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	}
 	bridge.recordWelcomeCheckpointState(welcome)
 	bridge.applyToolScopes(welcome.Scopes)
-	bridge.receiveContractUpdate(welcome)
+	if !bridge.configuration.Observer {
+		bridge.receiveContractUpdate(welcome)
+	}
 
 	bridge.connectionMutex.Lock()
 	bridge.connection = connection
@@ -1146,12 +1155,12 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		if err := json.Unmarshal(payload, &message); err != nil {
 			continue
 		}
-		if message.ContractUpdate != nil {
+		if message.ContractUpdate != nil && !bridge.configuration.Observer {
 			bridge.receiveContractUpdate(message)
 		}
 		switch message.Type {
 		case "tool.result", "mail.identified", "inbox.checkpoint", "inbox.hinted", "session.status":
-			if message.Mailbox != nil {
+			if message.Mailbox != nil && !bridge.configuration.Observer {
 				bridge.storeMailbox(*message.Mailbox)
 			}
 			if message.RequestID != "" {
@@ -1166,14 +1175,14 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 				}
 			}
 		case "doorbell":
-			if message.Doorbell != nil {
+			if message.Doorbell != nil && !bridge.configuration.Observer {
 				if message.Doorbell.ThreadID == protocol.LobbyThreadID {
 					bridge.markInboxPending()
 				}
 				bridge.emitDoorbellNotification(*message.Doorbell)
 			}
 		case "mail.received":
-			if message.Mail != nil {
+			if message.Mail != nil && !bridge.configuration.Observer {
 				bridge.markInboxPending()
 				bridge.emitMailNotification(*message.Mail)
 			}

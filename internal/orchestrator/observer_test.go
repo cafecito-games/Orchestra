@@ -399,6 +399,18 @@ func TestObserverSession_ReadsRoomsAndRejectsWritesAndNotifications(t *testing.T
 		require.Len(t, listedMailboxes.Mailboxes, 1)
 		assert.Equal(t, "author@workstation", listedMailboxes.Mailboxes[0].Address)
 
+		var initialAcknowledgedSeq int64
+		var initialHeartbeatAt string
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			attachment, attached := state.ActiveAttachmentForThread(createdThread.ID)
+			require.True(t, attached)
+			initialAcknowledgedSeq = attachment.AcknowledgedSeq
+			initialHeartbeatAt = attachment.LastHeartbeatAt
+			return nil
+		}))
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
 		for _, readCase := range []struct {
 			requestID string
 			toolName  string
@@ -416,6 +428,16 @@ func TestObserverSession_ReadsRoomsAndRejectsWritesAndNotifications(t *testing.T
 			reply := callWebSocketTool(t, t.Context(), observerConnection, readCase.requestID, readCase.toolName, readCase.arguments)
 			assert.Nil(t, reply.Error, "expected read tool %s to succeed for observer", readCase.toolName)
 		}
+
+		// Verify observer get_thread_events did not advance AcknowledgedSeq or LastHeartbeatAt
+		// on the coordinator attachment sharing author-client.
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			attachment, attached := state.ActiveAttachmentForThread(createdThread.ID)
+			require.True(t, attached)
+			assert.Equal(t, initialAcknowledgedSeq, attachment.AcknowledgedSeq)
+			assert.Equal(t, initialHeartbeatAt, attachment.LastHeartbeatAt)
+			return nil
+		}))
 
 		// 2. Write, mailbox, and identity tools are rejected with forbidden and create no ghost mailbox.
 		for _, writeCase := range []struct {
@@ -436,6 +458,8 @@ func TestObserverSession_ReadsRoomsAndRejectsWritesAndNotifications(t *testing.T
 			{requestID: "rej-nudge", toolName: "nudge_room", arguments: map[string]any{"threadId": createdThread.ID, "idempotencyKey": "n1"}},
 			{requestID: "rej-schedule", toolName: "schedule_message", arguments: map[string]any{"idempotencyKey": "s1", "targetKind": "room", "threadId": protocol.LobbyThreadID, "body": "later", "inSeconds": 60}},
 			{requestID: "rej-claim-res", toolName: "resource_claims", arguments: map[string]any{"action": "claim", "repository": "cafecito-games/orchestra", "resource": "port:9000", "idempotencyKey": "c2", "expiresAt": service.now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano)}},
+			{requestID: "rej-unknown-res", toolName: "resource_claims", arguments: map[string]any{"action": "unknown", "repository": "cafecito-games/orchestra"}},
+			{requestID: "rej-empty-res", toolName: "resource_claims", arguments: map[string]any{}},
 			{requestID: "rej-attach", toolName: "attach_thread", arguments: map[string]any{"threadId": createdThread.ID}},
 			{requestID: "rej-detach", toolName: "detach_thread", arguments: map[string]any{"threadId": createdThread.ID}},
 			{requestID: "rej-create-thread", toolName: "create_thread", arguments: map[string]any{"title": "observer thread"}},
@@ -604,8 +628,179 @@ func TestObserverSession_StreamableHTTPHeader(t *testing.T) {
 		postResult := postReply["result"].(map[string]any)
 		assert.Equal(t, true, postResult["isError"])
 
+		deleteRequest, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, server.URL+"/mcp", nil)
+		require.NoError(t, err)
+		deleteRequest.Header.Set("Authorization", "Bearer http-observer-secret")
+		deleteRequest.Header.Set("Mcp-Session-Id", sessionID)
+		deleteResponse, err := server.Client().Do(deleteRequest)
+		require.NoError(t, err)
+		_ = deleteResponse.Body.Close()
+
 		require.NoError(t, openedStore.Read(func(state *store.State) error {
 			assert.Empty(t, state.Mailboxes)
+			return nil
+		}))
+	})
+}
+
+func TestObserverSession_SessionIDCollisionAndInboxHintRejected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		service, err := NewService(ServiceOptions{
+			Mode:  ServiceModeOrchestrator,
+			Store: openedStore,
+			Token: "collision-secret",
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		webSocketURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/orchestrator-client"
+		headers := http.Header{}
+		headers.Set("Authorization", "Bearer collision-secret")
+
+		dialRaw := func(registration protocol.OrchestratorClientMessage) (*websocket.Conn, *protocol.OrchestratorServerMessage, error) {
+			t.Helper()
+			connection, httpResponse, dialErr := websocket.Dial(t.Context(), webSocketURL, &websocket.DialOptions{
+				HTTPHeader: headers,
+				HTTPClient: server.Client(),
+			})
+			if httpResponse != nil && httpResponse.Body != nil {
+				_ = httpResponse.Body.Close()
+			}
+			require.NoError(t, dialErr)
+			registration.Type = "register"
+			registration.ProtocolVersion = protocol.ProtocolVersion
+			encoded, marshalErr := json.Marshal(registration)
+			require.NoError(t, marshalErr)
+			require.NoError(t, connection.Write(t.Context(), websocket.MessageText, encoded))
+			_, payload, readErr := connection.Read(t.Context())
+			if readErr != nil {
+				_ = connection.CloseNow()
+				return nil, nil, readErr
+			}
+			var welcome protocol.OrchestratorServerMessage
+			require.NoError(t, json.Unmarshal(payload, &welcome))
+			return connection, &welcome, nil
+		}
+
+		// 1. Connect a normal session with sessionID "sess-primary".
+		primaryConnection, primaryWelcome := dialObserverTestClient(t, t.Context(), server.URL, server.Client(), "collision-secret", protocol.OrchestratorClientMessage{
+			ClientID:  "client-primary",
+			SessionID: "sess-primary",
+			Mail: &protocol.ClientMailRegistration{
+				RequestedName: "primary",
+				Host:          "workstation",
+				Harness:       "claude-code",
+			},
+		})
+		require.NotNil(t, primaryWelcome.Mailbox)
+
+		// Deliver an unread mail message to primary@workstation so we can test inbox.hinted isolation.
+		sentMail, err := service.SendMail(CallerIdentity{Kind: "operator", OperatorID: "ops"}, SendMailInput{
+			IdempotencyKey: "mail-to-primary-1",
+			To:             primaryWelcome.Mailbox.Address,
+			Body:           "Unread message for primary",
+		})
+		require.NoError(t, err)
+
+		// 2. An observer trying to register with the live normal session's sessionID is rejected
+		// without evicting or disconnecting the live normal session.
+		_, _, collisionErr := dialRaw(protocol.OrchestratorClientMessage{
+			ClientID:  "client-primary",
+			SessionID: "sess-primary",
+			Observer:  true,
+		})
+		require.Error(t, collisionErr)
+
+		pingBytes, err := json.Marshal(protocol.OrchestratorClientMessage{Type: "ping"})
+		require.NoError(t, err)
+		require.NoError(t, primaryConnection.Write(t.Context(), websocket.MessageText, pingBytes))
+		for {
+			_, frameBytes, frameErr := primaryConnection.Read(t.Context())
+			require.NoError(t, frameErr)
+			var frame protocol.OrchestratorServerMessage
+			require.NoError(t, json.Unmarshal(frameBytes, &frame))
+			if frame.Type == "pong" {
+				break
+			}
+		}
+
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			assert.Equal(t, "online", state.Mailboxes[primaryWelcome.Mailbox.ID].Status)
+			return nil
+		}))
+
+		// 3. Even after primary disconnects (offline mailbox still owns "sess-primary"),
+		// an observer cannot adopt "sess-primary".
+		require.NoError(t, primaryConnection.Close(websocket.StatusNormalClosure, "closing"))
+		synctest.Wait()
+
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			assert.Equal(t, "offline", state.Mailboxes[primaryWelcome.Mailbox.ID].Status)
+			return nil
+		}))
+
+		_, _, offlineCollisionErr := dialRaw(protocol.OrchestratorClientMessage{
+			ClientID:  "client-primary",
+			SessionID: "sess-primary",
+			Observer:  true,
+		})
+		require.Error(t, offlineCollisionErr)
+
+		// 4. Conversely, a live observer session cannot be evicted by a non-observer reusing its sessionID.
+		observerConnection, observerWelcome := dialObserverTestClient(t, t.Context(), server.URL, server.Client(), "collision-secret", protocol.OrchestratorClientMessage{
+			ClientID:  "client-observer",
+			SessionID: "sess-observer-only",
+			Observer:  true,
+		})
+		defer observerConnection.Close(websocket.StatusNormalClosure, "closing")
+		assert.Nil(t, observerWelcome.Mailbox)
+
+		_, _, reverseCollisionErr := dialRaw(protocol.OrchestratorClientMessage{
+			ClientID:  "client-observer",
+			SessionID: "sess-observer-only",
+			Observer:  false,
+		})
+		require.Error(t, reverseCollisionErr)
+
+		// 5. An observer sending inbox.hinted is rejected with forbidden and never mutates MailMessages.
+		hintRequestBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
+			Type:      "inbox.hinted",
+			RequestID: "hint-req-1",
+			Hint: &protocol.InboxHintReport{
+				MailboxID:    primaryWelcome.Mailbox.ID,
+				MailSequence: sentMail.Message.Sequence,
+				Via:          protocol.HintViaToolResult,
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, observerConnection.Write(t.Context(), websocket.MessageText, hintRequestBytes))
+		_, hintReplyBytes, err := observerConnection.Read(t.Context())
+		require.NoError(t, err)
+		var hintReply protocol.OrchestratorServerMessage
+		require.NoError(t, json.Unmarshal(hintReplyBytes, &hintReply))
+		assert.Equal(t, "inbox.hinted", hintReply.Type)
+		require.NotNil(t, hintReply.Error)
+		assert.Equal(t, "forbidden", hintReply.Error.Code)
+
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			mcpSessionMailboxes := 0
+			for _, mailbox := range state.Mailboxes {
+				if mailbox.Kind == "mcp-session" {
+					mcpSessionMailboxes++
+					assert.Equal(t, primaryWelcome.Mailbox.ID, mailbox.ID)
+				}
+			}
+			assert.Equal(t, 1, mcpSessionMailboxes)
+			storedMessage := state.MailMessages[sentMail.Message.ID]
+			assert.Empty(t, storedMessage.HintedAt)
+			assert.Empty(t, storedMessage.HintedVia)
 			return nil
 		}))
 	})

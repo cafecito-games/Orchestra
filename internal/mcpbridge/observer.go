@@ -70,11 +70,11 @@ func checkObserverBridgeToolAllowed(toolName string, rawArguments json.RawMessag
 		var parsed struct {
 			Action string `json:"action"`
 		}
-		if len(rawArguments) > 0 && json.Unmarshal(rawArguments, &parsed) == nil {
-			switch parsed.Action {
-			case "claim", "renew", "release":
-				return observerBridgeToolError("call resource_claims (" + parsed.Action + ")")
+		if len(rawArguments) == 0 || json.Unmarshal(rawArguments, &parsed) != nil || parsed.Action != "list" {
+			if trimmed := strings.TrimSpace(parsed.Action); trimmed != "" {
+				return observerBridgeToolError("call resource_claims (" + trimmed + ")")
 			}
+			return observerBridgeToolError("call resource_claims")
 		}
 		return nil
 	default:

@@ -45,11 +45,14 @@ func checkObserverToolAllowed(caller CallerIdentity, toolName string, rawArgumen
 		var parsed struct {
 			Action string `json:"action"`
 		}
-		if len(rawArguments) > 0 && json.Unmarshal(rawArguments, &parsed) == nil {
-			switch parsed.Action {
-			case "claim", "renew", "release":
-				return observerForbiddenError("call resource_claims (" + parsed.Action + ")")
+		if len(rawArguments) == 0 {
+			return observerForbiddenError("call resource_claims")
+		}
+		if json.Unmarshal(rawArguments, &parsed) == nil && parsed.Action != "list" {
+			if trimmed := strings.TrimSpace(parsed.Action); trimmed != "" {
+				return observerForbiddenError("call resource_claims (" + trimmed + ")")
 			}
+			return observerForbiddenError("call resource_claims")
 		}
 		return nil
 	default:

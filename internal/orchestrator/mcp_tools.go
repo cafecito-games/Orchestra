@@ -614,6 +614,7 @@ type mcpSessionBinding struct {
 
 type mcpSessionBindingEntry struct {
 	identity        mcpSessionBinding
+	observer        bool
 	activeRequests  int
 	expired         bool
 	closing         bool
@@ -774,7 +775,8 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	)
 	var registerInitializedSession func(sessionID string, binding mcpSessionBinding)
 	var abortInitializedSession func(sessionID string)
-	var observerSessions sync.Map
+	var markObserverSession func(sessionID string)
+	var isObserverSession func(sessionID string) bool
 	protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			result, err := next(operationContext, method, request)
@@ -815,7 +817,9 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 					observerMode = parseObserverHeader(extra.Header.Get("X-Orchestra-Observer"))
 				}
 				if observerMode {
-					observerSessions.Store(sessionID, true)
+					if rawSessionID != "" && markObserverSession != nil {
+						markObserverSession(rawSessionID)
+					}
 					return result, err
 				}
 				harnessName := ""
@@ -845,7 +849,11 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			if callerErr != nil {
 				return orchestratorMCPResult(nil, callerErr), nil
 			}
-			if _, isObserver := observerSessions.Load(caller.SessionID); isObserver {
+			rawSessionID := caller.SessionID
+			if request != nil && request.Session != nil && request.Session.ID() != "" {
+				rawSessionID = request.Session.ID()
+			}
+			if isObserverSession != nil && isObserverSession(rawSessionID) {
 				caller.Observer = true
 			}
 			resultBytes, err := service.ExecuteOrchestratorTool(
@@ -887,9 +895,11 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		}
 	}
 
-	handler, registerSession, abortSession, clearBindings := wrapMCPHTTPHandler(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
+	handler, registerSession, abortSession, markObserver, checkObserver, clearBindings := wrapMCPHTTPHandlerWithObserver(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
 	registerInitializedSession = registerSession
 	abortInitializedSession = abortSession
+	markObserverSession = markObserver
+	isObserverSession = checkObserver
 	closeSessions := func() {
 		clearBindings()
 		for session := range protocolServer.Sessions() {
@@ -905,6 +915,21 @@ func wrapMCPHTTPHandler(
 	liveSessionSet func() map[string]struct{},
 	closeSession func(sessionID string),
 ) (http.Handler, func(sessionID string, binding mcpSessionBinding), func(sessionID string), func()) {
+	handler, registerSession, abortSession, _, _, clearBindings := wrapMCPHTTPHandlerWithObserver(
+		streamableHandler,
+		sessionTimeout,
+		liveSessionSet,
+		closeSession,
+	)
+	return handler, registerSession, abortSession, clearBindings
+}
+
+func wrapMCPHTTPHandlerWithObserver(
+	streamableHandler http.Handler,
+	sessionTimeout time.Duration,
+	liveSessionSet func() map[string]struct{},
+	closeSession func(sessionID string),
+) (http.Handler, func(sessionID string, binding mcpSessionBinding), func(sessionID string), func(sessionID string), func(sessionID string) bool, func()) {
 	var bindingsMutex sync.Mutex
 	sessionBindings := map[string]*mcpSessionBindingEntry{}
 
@@ -1168,7 +1193,27 @@ func wrapMCPHTTPHandler(
 		clear(sessionBindings)
 		bindingsMutex.Unlock()
 	}
-	return handler, registerSession, abortSession, clearBindings
+	markObserver := func(sessionID string) {
+		if sessionID == "" {
+			return
+		}
+		bindingsMutex.Lock()
+		if entry, exists := sessionBindings[sessionID]; exists && !entry.expired {
+			entry.observer = true
+		}
+		bindingsMutex.Unlock()
+	}
+	checkObserver := func(sessionID string) bool {
+		if sessionID == "" {
+			return false
+		}
+		bindingsMutex.Lock()
+		entry, exists := sessionBindings[sessionID]
+		isObserver := exists && !entry.expired && entry.observer
+		bindingsMutex.Unlock()
+		return isObserver
+	}
+	return handler, registerSession, abortSession, markObserver, checkObserver, clearBindings
 }
 
 func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) (CallerIdentity, error) {

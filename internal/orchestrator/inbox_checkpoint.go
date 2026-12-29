@@ -86,6 +86,9 @@ func (service *Service) recordInboxHint(session *orchestratorClientSession, repo
 	if session == nil {
 		return forbiddenError("live session is required")
 	}
+	if session.observer {
+		return observerForbiddenError("record inbox hints")
+	}
 	if report == nil || report.MailboxID == "" {
 		return invalidRequest("mailboxId is required")
 	}

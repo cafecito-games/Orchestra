@@ -20,6 +20,7 @@ import (
 	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/store"
+	"github.com/cafecito-games/Orchestra/internal/subscriptions"
 )
 
 func TestParseConfiguration_ObserverPrecedence(t *testing.T) {
@@ -157,10 +158,14 @@ func TestObserverBridge_IssueBranchCreatesNoMailboxPresenceOrImplementingEvent(t
 	runGit("worktree", "add", "-b", "issue-113", worktree)
 	require.NoError(t, os.MkdirAll(filepath.Join(worktree, ".orchestra"), 0o700))
 	require.NoError(t, os.WriteFile(
-		filepath.Join(worktree, ".orchestra", "subscriptions.toml"),
-		[]byte("[[watch]]\nrepository = \"cafecito-games/boveda\"\nevents = [\"contract_changed\"]\n"),
+		filepath.Join(worktree, ".orchestra", "subscriptions.yaml"),
+		[]byte("subscriptions:\n  boveda: {repository: cafecito-games/boveda, events: [contract_changed]}\n"),
 		0o600,
 	))
+	loadedSubscriptions, err := subscriptions.Load(t.Context(), "", worktree)
+	require.NoError(t, err)
+	require.Len(t, loadedSubscriptions, 1)
+	assert.Equal(t, "cafecito-games/boveda", loadedSubscriptions[0].Repository)
 
 	openedStore, err := store.Open(t.TempDir())
 	require.NoError(t, err)
@@ -392,26 +397,64 @@ func TestObserverBridge_IssueBranchCreatesNoMailboxPresenceOrImplementingEvent(t
 	require.NoError(t, err)
 	assert.Empty(t, claudeEntries)
 
+	// Verify static worktree subscriptions in .orchestra/subscriptions.yaml were suppressed by observer mode.
+	bovedaContract, err := service.PostRoomMessage(
+		orchestrator.CallerIdentity{Kind: "operator", OperatorID: "ops"},
+		orchestrator.PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			Channel:        "main",
+			Kind:           "contract",
+			IdempotencyKey: "boveda-implementing-1",
+			Body:           "Implementing cafecito-games/boveda#7",
+			Blocks: []protocol.StructuredBlock{{
+				Schema:  protocol.BlockSchemaContractEvent,
+				Version: 1,
+				Data: map[string]any{
+					"event":      "implementing",
+					"repository": "cafecito-games/boveda",
+					"branch":     "issue-7",
+					"issue":      7,
+				},
+			}},
+		},
+	)
+	require.NoError(t, err)
+	assert.Empty(t, bovedaContract.InterestedConsumers)
+
 	require.NoError(t, stdinWriter.Close())
 	require.NoError(t, <-bridgeDone)
 
-	// Verify the hub recorded zero mailboxes, zero presence entries, and zero implementing contract events.
+	// Verify the hub recorded zero mailboxes, zero presence entries, and zero observer implementing events.
 	require.NoError(t, openedStore.Read(func(state *store.State) error {
 		assert.Empty(t, state.Mailboxes)
 		lobbyMessages := state.RoomMessages[protocol.LobbyThreadID]
-		require.Len(t, lobbyMessages, 1)
+		require.Len(t, lobbyMessages, 2)
 		assert.Equal(t, "guidance", lobbyMessages[0].Kind)
+		assert.Equal(t, "boveda-implementing-1", state.RoomMessageReceipts["operator:ops\x00lobby\x00boveda-implementing-1"].IdempotencyKey)
 		return nil
 	}))
 }
 
-func TestObserverBridge_LegacyHubFallbackSuppressesBranchAnnouncementAndWrites(t *testing.T) {
+func TestObserverBridge_LegacyHubFallbackSuppressesBranchAnnouncementWritesAndNotifications(t *testing.T) {
 	_, runGit := contractTestRepo(t, "Uzir")
 	worktree := filepath.Join(t.TempDir(), "legacy-issue-113")
 	runGit("worktree", "add", "-b", "issue-113", worktree)
 
 	var registerObserverFlag atomic.Bool
+	var registerMailObserverFlag atomic.Bool
+	var registerPushCapableFlag atomic.Bool
 	var receivedToolCalls atomic.Int32
+
+	legacyMailbox := &protocol.AgentMailbox{
+		ID:         "mbox-legacy",
+		Address:    "legacy@fabrica",
+		Handle:     "legacy",
+		Host:       "fabrica",
+		Kind:       "mcp-session",
+		Status:     "online",
+		Repository: "Uzir",
+		Branch:     "issue-113",
+	}
 
 	legacyServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/orchestrator-client" {
@@ -433,29 +476,57 @@ func TestObserverBridge_LegacyHubFallbackSuppressesBranchAnnouncementAndWrites(t
 			return
 		}
 		registerObserverFlag.Store(registration.Observer)
+		if registration.Mail != nil {
+			registerMailObserverFlag.Store(registration.Mail.Observer)
+			registerPushCapableFlag.Store(registration.Mail.PushCapable)
+		}
 
 		// Simulate an older hub that ignores Observer, omits ServerCapabilityObserver,
-		// and returns a non-nil Mailbox in welcome.
+		// and returns a non-nil Mailbox and ContractUpdate in welcome.
 		welcomeBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
 			Type:            "welcome",
 			ProtocolVersion: protocol.ProtocolVersion,
 			ClientID:        registration.ClientID,
 			SessionID:       registration.SessionID,
 			Capabilities:    []string{protocol.ServerCapabilityInboxCheckpoint},
-			Mailbox: &protocol.AgentMailbox{
-				ID:         "mbox-legacy",
-				Address:    "legacy@fabrica",
-				Handle:     "legacy",
-				Host:       "fabrica",
-				Kind:       "mcp-session",
-				Status:     "online",
-				Repository: "Uzir",
-				Branch:     "issue-113",
+			Mailbox:         legacyMailbox,
+			ContractUpdate: &protocol.ContractUpdate{
+				ThroughSequence: 1,
+				Notices:         []protocol.ContractNotice{{Summary: "legacy contract notice", Urgent: true}},
 			},
 		})
 		if connection.Write(request.Context(), websocket.MessageText, welcomeBytes) != nil {
 			return
 		}
+
+		// Push unsolicited doorbell and mail.received frames to verify the observer bridge drops them.
+		doorbellBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+			Type: "doorbell",
+			Doorbell: &protocol.DoorbellNotification{
+				ThreadID:        protocol.LobbyThreadID,
+				ThreadTitle:     "Lobby",
+				ThroughSequence: 2,
+				Summary:         "legacy doorbell",
+				Urgent:          true,
+				OccurredAt:      "2026-12-29T00:00:00Z",
+			},
+		})
+		_ = connection.Write(request.Context(), websocket.MessageText, doorbellBytes)
+
+		mailBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
+			Type: "mail.received",
+			Mail: &protocol.MailNotification{
+				MailboxAddress: "legacy@fabrica",
+				Message: protocol.MailMessage{
+					ID:          "mail-legacy-1",
+					FromAddress: "peer@fabrica",
+					ToAddress:   "legacy@fabrica",
+					Body:        "legacy mail push",
+				},
+				OccurredAt: "2026-12-29T00:00:00Z",
+			},
+		})
+		_ = connection.Write(request.Context(), websocket.MessageText, mailBytes)
 
 		for {
 			_, incomingBytes, readErr := connection.Read(request.Context())
@@ -471,7 +542,8 @@ func TestObserverBridge_LegacyHubFallbackSuppressesBranchAnnouncementAndWrites(t
 				replyBytes, _ := json.Marshal(protocol.OrchestratorServerMessage{
 					Type:      "tool.result",
 					RequestID: incoming.RequestID,
-					Result:    json.RawMessage(`{"messages":[]}`),
+					Mailbox:   legacyMailbox,
+					Result:    json.RawMessage(`{"messages":[],"claims":[]}`),
 				})
 				_ = connection.Write(request.Context(), websocket.MessageText, replyBytes)
 			}
@@ -486,30 +558,145 @@ func TestObserverBridge_LegacyHubFallbackSuppressesBranchAnnouncementAndWrites(t
 		Observer:  true,
 	})
 
-	loopContext, cancelLoop := context.WithCancel(t.Context())
-	loopDone := make(chan struct{})
+	stdinReader, stdinWriter := io.Pipe()
+	stdoutReader, stdoutWriter := io.Pipe()
+	bridgeContext, cancelBridge := context.WithCancel(t.Context())
+	defer cancelBridge()
+
+	bridgeDone := make(chan error, 1)
 	go func() {
-		defer close(loopDone)
-		bridge.maintainWebSocketLoop(loopContext)
+		defer stdoutWriter.Close()
+		bridgeDone <- bridge.Run(bridgeContext, stdinReader, stdoutWriter)
 	}()
-	defer func() {
-		cancelLoop()
-		<-loopDone
+
+	var channelPushCount atomic.Int32
+	lines := make(chan map[string]any, 32)
+	go func() {
+		scanner := bufio.NewScanner(stdoutReader)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			var parsed map[string]any
+			if json.Unmarshal(scanner.Bytes(), &parsed) == nil {
+				if method, _ := parsed["method"].(string); method == "notifications/claude/channel" {
+					channelPushCount.Add(1)
+				}
+				lines <- parsed
+			}
+		}
 	}()
+
+	sendRequest := func(payload map[string]any) {
+		t.Helper()
+		encoded, marshalErr := json.Marshal(payload)
+		require.NoError(t, marshalErr)
+		_, writeErr := stdinWriter.Write(append(encoded, '\n'))
+		require.NoError(t, writeErr)
+	}
+
+	awaitResponse := func(expectedID float64) map[string]any {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case message := <-lines:
+				if identifier, ok := message["id"].(float64); ok && identifier == expectedID {
+					return message
+				}
+			case <-deadline:
+				require.Failf(t, "timeout", "timed out waiting for response id %v", expectedID)
+			}
+		}
+	}
+
+	// Declare experimental claude/channel capability on initialize; observer mode must still register PushCapable=false.
+	sendRequest(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-06-18",
+			"capabilities": map[string]any{
+				"experimental": map[string]any{
+					"claude/channel": map[string]any{},
+				},
+			},
+			"clientInfo": map[string]any{"name": "claude-code", "version": "2.1.358"},
+		},
+	})
+	_ = awaitResponse(1)
 
 	_, err := bridge.awaitConnection(t.Context())
 	require.NoError(t, err)
 	assert.True(t, registerObserverFlag.Load())
+	assert.True(t, registerMailObserverFlag.Load())
+	assert.False(t, registerPushCapableFlag.Load())
 	assert.Nil(t, bridge.Mailbox())
 
-	// Write calls are blocked locally on the bridge because the legacy hub did not advertise ServerCapabilityObserver.
-	_, writeErr := bridge.invokeTool(t.Context(), "post_room_message", json.RawMessage(`{"threadId":"lobby","idempotencyKey":"k1","kind":"guidance","body":"hi"}`), nil)
-	require.NotNil(t, writeErr)
-	assert.Equal(t, "forbidden", writeErr.Code)
+	// Write calls (including non-list resource_claims) are blocked locally before reaching the legacy hub.
+	for index, writeCall := range []struct {
+		name      string
+		arguments map[string]any
+	}{
+		{
+			name:      "post_room_message",
+			arguments: map[string]any{"threadId": "lobby", "idempotencyKey": "k1", "kind": "guidance", "body": "hi"},
+		},
+		{
+			name:      "resource_claims",
+			arguments: map[string]any{"action": "unknown", "repository": "cafecito-games/uzir"},
+		},
+		{
+			name:      "resource_claims",
+			arguments: map[string]any{},
+		},
+	} {
+		requestID := float64(10 + index)
+		sendRequest(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      requestID,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      writeCall.name,
+				"arguments": writeCall.arguments,
+			},
+		})
+		reply := awaitResponse(requestID)
+		assert.Equal(t, true, reply["result"].(map[string]any)["isError"])
+	}
 	assert.Equal(t, int32(0), receivedToolCalls.Load())
 
-	// Read calls still forward normally to the legacy hub.
-	_, readErr := bridge.invokeTool(t.Context(), "read_room", json.RawMessage(`{"threadId":"lobby"}`), nil)
-	require.Nil(t, readErr)
-	assert.Equal(t, int32(1), receivedToolCalls.Load())
+	// Read calls (read_room and resource_claims action="list") forward normally, do not store legacy Mailbox,
+	// and do not append legacy contract notices.
+	sendRequest(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      20,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "read_room",
+			"arguments": map[string]any{"threadId": "lobby"},
+		},
+	})
+	readReply := awaitResponse(20)
+	readResult := readReply["result"].(map[string]any)
+	assert.NotEqual(t, true, readResult["isError"])
+	assert.Len(t, readResult["content"].([]any), 1)
+
+	sendRequest(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      21,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "resource_claims",
+			"arguments": map[string]any{"action": "list", "repository": "cafecito-games/uzir"},
+		},
+	})
+	listClaimsReply := awaitResponse(21)
+	assert.NotEqual(t, true, listClaimsReply["result"].(map[string]any)["isError"])
+
+	assert.Equal(t, int32(2), receivedToolCalls.Load())
+	assert.Nil(t, bridge.Mailbox())
+	assert.Equal(t, int32(0), channelPushCount.Load())
+
+	require.NoError(t, stdinWriter.Close())
+	require.NoError(t, <-bridgeDone)
 }
