@@ -50,9 +50,11 @@ async function refresh($: EngineInterface): Promise<void> {
 // them would consume unread hints meant for the agent.
 async function readStatusLine($: EngineInterface): Promise<string | undefined> {
   try {
-    const { exitCode, stdout } = await $.process.run([ORCHESTRA_BINARY, 'mcp', 'statusline', 'claude'], {
-      timeoutMs: COMMAND_TIMEOUT_MILLISECONDS,
-    })
+    const sessionId = (await $.session.id().catch(() => '')).trim()
+    const options = sessionId
+      ? { timeoutMs: COMMAND_TIMEOUT_MILLISECONDS, stdin: JSON.stringify({ session_id: sessionId }) }
+      : { timeoutMs: COMMAND_TIMEOUT_MILLISECONDS }
+    const { exitCode, stdout } = await $.process.run([ORCHESTRA_BINARY, 'mcp', 'statusline', 'claude'], options)
     return exitCode === 0 ? stdout.trim() || undefined : undefined
   } catch {
     return undefined

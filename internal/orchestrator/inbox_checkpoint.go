@@ -27,9 +27,10 @@ func (service *Service) inboxCheckpointWithError(session *orchestratorClientSess
 		if !sessionCanReadInState(state, session, service.now()) {
 			return nil
 		}
+		sessionClientID := session.currentClientID()
 		for _, mailbox := range state.Mailboxes {
 			if mailbox.Kind != "mcp-session" || mailbox.SessionID != session.sessionID ||
-				mailbox.ClientID != session.clientID || mailbox.Status != "online" {
+				mailbox.ClientID != sessionClientID || mailbox.Status != "online" {
 				continue
 			}
 			checkpoint.MailboxID = mailbox.ID
@@ -106,7 +107,7 @@ func (service *Service) recordInboxHint(session *orchestratorClientSession, repo
 		mailbox, exists := state.Mailboxes[report.MailboxID]
 		if !exists || mailbox.Kind != "mcp-session" ||
 			mailbox.SessionID != session.sessionID ||
-			mailbox.ClientID != session.clientID ||
+			mailbox.ClientID != session.currentClientID() ||
 			mailbox.Status != "online" {
 			return forbiddenError("session does not own mailbox")
 		}

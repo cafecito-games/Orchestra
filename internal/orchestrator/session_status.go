@@ -17,9 +17,10 @@ func (service *Service) sessionStatus(session *orchestratorClientSession) (*prot
 		if !sessionCanReadInState(state, session, service.now()) {
 			return nil
 		}
+		sessionClientID := session.currentClientID()
 		for _, mailbox := range state.Mailboxes {
 			if mailbox.Kind != "mcp-session" || mailbox.SessionID != session.sessionID ||
-				mailbox.ClientID != session.clientID || mailbox.Status != "online" {
+				mailbox.ClientID != sessionClientID || mailbox.Status != "online" {
 				continue
 			}
 			status = &protocol.SessionStatus{

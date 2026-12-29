@@ -29,11 +29,9 @@ func runMCPStatusLine(
 		return 0
 	}
 	var registryDirectory string
-	readConversationID := func() string { return "" }
 	switch strings.Join(arguments, " ") {
 	case localstate.HarnessTargetAntigravity:
 		registryDirectory = localstate.ResolveAntigravityBridgeRegistryDir(lookupEnvironment)
-		readConversationID = func() string { return antigravityConversationID(standardInput) }
 	case localstate.HarnessTargetClaude:
 		registryDirectory = localstate.ResolveClaudeBridgeRegistryDir(lookupEnvironment)
 	default:
@@ -46,7 +44,7 @@ func runMCPStatusLine(
 	// run apart from the deadline. The process exits soon after it passes.
 	result := make(chan string, 1)
 	go func() {
-		conversationID := readConversationID()
+		conversationID := statusLineSessionID(standardInput)
 		result <- bridgeStatusLine(deadlineContext, registryDirectory, localstate.ResolveHookHostPID(), conversationID)
 	}()
 	select {
@@ -59,20 +57,27 @@ func runMCPStatusLine(
 	return 0
 }
 
-// antigravityConversationID returns "" for unreadable input, which the bridge
-// treats as a session without a conversation.
-func antigravityConversationID(standardInput io.Reader) string {
+// statusLineSessionID extracts conversation_id (Antigravity) or session_id
+// (Claude Code) from stdin JSON, returning "" for empty or unreadable input.
+func statusLineSessionID(standardInput io.Reader) string {
+	if standardInput == nil {
+		return ""
+	}
 	rawInput, err := io.ReadAll(io.LimitReader(standardInput, harnessInputMaxBytes+1))
 	if err != nil || len(rawInput) > harnessInputMaxBytes {
 		return ""
 	}
 	var payload struct {
 		ConversationID string `json:"conversation_id"`
+		SessionID      string `json:"session_id"`
 	}
 	if json.Unmarshal(rawInput, &payload) != nil {
 		return ""
 	}
-	return payload.ConversationID
+	if strings.TrimSpace(payload.ConversationID) != "" {
+		return payload.ConversationID
+	}
+	return payload.SessionID
 }
 
 // bridgeStatusLine returns "" for every failure, because harnesses disable or

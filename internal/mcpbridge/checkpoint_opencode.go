@@ -134,14 +134,17 @@ func (bridge *Bridge) noteOpenCodeSubagentSession(sessionID string) {
 }
 
 // observeOpenCodeToolSession updates active OpenCode session ownership whenever
-// an ordinary Orchestra tool call carries _meta["ai.opencode/sessionID"].
-func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
+// an ordinary Orchestra tool call carries _meta["ai.opencode/sessionID"]. It
+// returns sessionID when that session is the sole non-subagent OpenCode session
+// active on this bridge.
+func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) string {
 	sessionID := openCodeMetaSessionID(meta)
 	if sessionID == "" {
-		return
+		return ""
 	}
 
 	clearHubHook := false
+	soleSessionID := ""
 	bridge.mailMutex.Lock()
 	state := &bridge.openCodeSession
 	now := state.now()
@@ -150,7 +153,7 @@ func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
 	if _, isSubagent := state.subagentSessions[sessionID]; isSubagent {
 		state.subagentSessions[sessionID] = now
 		bridge.mailMutex.Unlock()
-		return
+		return ""
 	}
 
 	hadOtherToolOwner := false
@@ -173,6 +176,9 @@ func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
 	}
 
 	state.recordMapEntryLocked(&state.toolActivity, sessionID, now)
+	if !hadOtherToolOwner && !hadOtherCheckpointOwner {
+		soleSessionID = sessionID
+	}
 
 	// Retract any hook claim when multiple active sessions share Orchestra tools,
 	// or when an uncommitted checkpoint owner loses exclusive ownership to a
@@ -188,6 +194,7 @@ func (bridge *Bridge) observeOpenCodeToolSession(meta mcp.Meta) {
 	if clearHubHook {
 		go bridge.clearOpenCodeCheckpointHook()
 	}
+	return soleSessionID
 }
 
 // authorizeOpenCodeCheckpointSession enforces single-session checkpoint

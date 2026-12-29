@@ -186,6 +186,7 @@ func (bridge *Bridge) handleAntigravityHookHTTP(
 		writeResponse("")
 		return
 	}
+	bridge.latchHarnessSessionID("antigravity", rootConversationID)
 
 	hint, ok := bridge.evaluateCheckpointHook(
 		request.Context(),

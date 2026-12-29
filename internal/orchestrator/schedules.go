@@ -307,6 +307,7 @@ func (service *Service) ScheduleMessage(caller CallerIdentity, input ScheduleMes
 			Digest:              digest,
 			CreatorKind:         cmp.Or(caller.Kind, "orchestrator-client"),
 			CreatorClientID:     caller.ClientID,
+			CreatorSessionID:    caller.SessionID,
 			CreatorOperatorID:   caller.OperatorID,
 			CreatorRunID:        caller.RunID,
 			CreatorInstanceID:   caller.InstanceID,

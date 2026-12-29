@@ -65,6 +65,7 @@ type Configuration struct {
 	EndpointExplicit         bool
 	TokenExplicit            bool
 	TLSExplicit              bool
+	ClientIDProvisional      bool
 }
 
 func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (string, bool)) (Configuration, error) {
@@ -85,7 +86,8 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 	defaultToken := environmentToken
 
-	defaultClientID := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_CLIENT_ID")
+	environmentClientID := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_CLIENT_ID")
+	defaultClientID := environmentClientID
 	if defaultClientID == "" {
 		defaultClientID = protocol.NewIdentifier("mcp-client")
 	}
@@ -158,6 +160,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	configuration.EndpointExplicit = environmentEndpoint != ""
 	configuration.TokenExplicit = environmentToken != ""
 	configuration.TLSExplicit = environmentTLSCACert != "" || environmentTLSInsecureRaw != ""
+	clientIDExplicit := environmentClientID != ""
 	connectionFileExplicit := false
 	flagSet.Visit(func(visited *flag.Flag) {
 		switch visited.Name {
@@ -169,8 +172,11 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			configuration.TLSExplicit = true
 		case "connection-file":
 			connectionFileExplicit = true
+		case "client-id":
+			clientIDExplicit = true
 		}
 	})
+	configuration.ClientIDProvisional = !clientIDExplicit
 	if !connectionFileExplicit {
 		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
 	}
@@ -252,12 +258,13 @@ type Bridge struct {
 	toolScopes         []string
 	toolScopesKnown    bool
 
-	connectionMutex  sync.Mutex
-	connection       *websocket.Conn
-	connected        chan struct{}
-	activeEndpoint   string
-	activeToken      string
-	activeHTTPClient *http.Client
+	connectionMutex   sync.Mutex
+	connection        *websocket.Conn
+	connected         chan struct{}
+	sessionSuperseded atomic.Bool
+	activeEndpoint    string
+	activeToken       string
+	activeHTTPClient  *http.Client
 
 	connectGateMutex  sync.Mutex
 	connectGateReady  chan struct{}
@@ -282,6 +289,11 @@ type Bridge struct {
 	taskClaims taskClaimVault
 
 	mailMutex                     sync.RWMutex
+	clientID                      string
+	clientIDProvisional           bool
+	latchedSessionHarness         string
+	latchedSessionKey             string
+	sessionIdentityAmbiguous      bool
 	mailRegistration              protocol.ClientMailRegistration
 	mailIdentified                bool
 	mailbox                       *protocol.AgentMailbox
@@ -291,6 +303,8 @@ type Bridge struct {
 	hubSupportsCheckpoint         bool
 	hubSupportsStatusIssueClaim   bool
 	hubSupportsObserver           bool
+	hubSupportsSessionIdentity    bool
+	clientIDIdentifyAttemptedFor  string
 	openCodeSession               openCodeSessionState
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
@@ -303,8 +317,10 @@ func NewBridge(configuration Configuration) *Bridge {
 	if configuration.Endpoint == "" {
 		configuration.Endpoint = slave.DefaultEndpoint
 	}
+	clientIDProvisional := configuration.ClientIDProvisional
 	if configuration.ClientID == "" {
 		configuration.ClientID = protocol.NewIdentifier("mcp-client")
+		clientIDProvisional = true
 	}
 	host := strings.TrimSpace(configuration.MailHost)
 	if host == "" {
@@ -330,6 +346,8 @@ func NewBridge(configuration Configuration) *Bridge {
 	return &Bridge{
 		statusCache:            sessionStatusCache{startedAt: time.Now()},
 		configuration:          configuration,
+		clientID:               configuration.ClientID,
+		clientIDProvisional:    clientIDProvisional,
 		sessionID:              protocol.NewIdentifier("mcp-session"),
 		connected:              make(chan struct{}),
 		codexConnectDelay:      defaultCodexConnectDelay,
@@ -353,6 +371,7 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 	bridgeContext, cancelBridge := context.WithCancel(operationContext)
 	defer cancelBridge()
 
+	bridge.sessionSuperseded.Store(false)
 	connectGateReady := bridge.resetConnectGate()
 	defer bridge.stopCodexConnectTimer()
 	bridge.antigravityHook.reset()
@@ -637,11 +656,10 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		tool.OutputSchema = definition.OutputSchema
 	}
 	protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		bridge.releaseHubConnectGate()
 		if request != nil && request.Params != nil {
-			bridge.observeOpenCodeToolSession(request.Params.Meta)
-			bridge.noteAntigravityToolMeta(request.Params.Meta)
+			bridge.observeToolCallSessionIdentity(operationContext, request.Params.Meta)
 		}
+		bridge.releaseHubConnectGate()
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
 		bridge.statusCache.invalidate()
@@ -931,6 +949,12 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 	connection, target, waitErr := bridge.awaitConnectionWithTarget(waitConnectContext)
 	cancelWait()
 	if waitErr != nil {
+		if errors.Is(waitErr, errBridgeSessionSuperseded) {
+			return nil, connectionTarget{}, &protocol.HubRPCError{
+				Code:    "session_superseded",
+				Message: "Orchestra session was superseded by a resumed connection",
+			}
+		}
 		return nil, connectionTarget{}, &protocol.HubRPCError{
 			Code:      "master_unavailable",
 			Message:   "not connected to Orchestra master daemon",
@@ -1014,11 +1038,11 @@ func (bridge *Bridge) maintainWebSocketLoop(operationContext context.Context) {
 	reconnecting := false
 
 	for {
-		if operationContext.Err() != nil {
+		if operationContext.Err() != nil || bridge.sessionSuperseded.Load() {
 			return
 		}
 		connectedOnce := bridge.runSingleWebSocketSession(operationContext, reconnecting)
-		if operationContext.Err() != nil {
+		if operationContext.Err() != nil || bridge.sessionSuperseded.Load() {
 			return
 		}
 		if connectedOnce {
@@ -1068,7 +1092,11 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 			bridge.activeEndpoint = ""
 			bridge.activeToken = ""
 			bridge.activeHTTPClient = nil
-			bridge.connected = make(chan struct{})
+			nextReady := make(chan struct{})
+			if bridge.sessionSuperseded.Load() {
+				close(nextReady)
+			}
+			bridge.connected = nextReady
 		}
 		bridge.connectionMutex.Unlock()
 		bridge.failPendingCalls()
@@ -1077,6 +1105,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 
 	bridge.refreshGitRegistration(operationContext)
 	initialRegistration, wasIdentified := bridge.snapshotMailRegistration()
+	initialClientID := bridge.currentClientID()
 	var contractWatches *protocol.ContractWatchState
 	if bridge.configuration.Observer {
 		initialRegistration.Observer = true
@@ -1088,7 +1117,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	registrationBytes, _ := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:            "register",
 		ProtocolVersion: protocol.ProtocolVersion,
-		ClientID:        bridge.configuration.ClientID,
+		ClientID:        initialClientID,
 		SessionID:       bridge.sessionID,
 		Observer:        bridge.configuration.Observer,
 		Mail:            &initialRegistration,
@@ -1106,6 +1135,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	_, welcomePayload, readErr := connection.Read(welcomeContext)
 	cancelWelcome()
 	if readErr != nil {
+		if isSessionSupersededWebSocketError(readErr) {
+			bridge.markSessionSuperseded()
+		}
 		return false
 	}
 	var welcome protocol.OrchestratorServerMessage
@@ -1129,6 +1161,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	if !bridge.configuration.Observer {
 		if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable ||
 			latest.CheckpointHook != initialRegistration.CheckpointHook ||
+			bridge.needsClientIDIdentify() ||
 			(nowIdentified && !wasIdentified) {
 			go bridge.identifyMailbox(operationContext)
 		}
@@ -1149,6 +1182,9 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	for {
 		_, payload, err := connection.Read(operationContext)
 		if err != nil {
+			if isSessionSupersededWebSocketError(err) {
+				bridge.markSessionSuperseded()
+			}
 			return true
 		}
 		var message protocol.OrchestratorServerMessage
@@ -1207,10 +1243,9 @@ func (bridge *Bridge) Mailbox() *protocol.AgentMailbox {
 func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	var clearRegistration *protocol.ClientMailRegistration
 	bridge.mailMutex.Lock()
-	changed := bridge.mailbox == nil ||
-		bridge.mailbox.ID != mailbox.ID ||
-		!slices.Equal(bridge.mailbox.Channels, mailbox.Channels)
-	renamed := bridge.mailbox == nil || bridge.mailbox.Handle != mailbox.Handle
+	idChanged := bridge.mailbox == nil || bridge.mailbox.ID != mailbox.ID
+	changed := idChanged || !slices.Equal(bridge.mailbox.Channels, mailbox.Channels)
+	renamed := idChanged || bridge.mailbox.Handle != mailbox.Handle
 	copyValue := cloneAgentMailbox(mailbox)
 	bridge.mailbox = &copyValue
 	if changed {
@@ -1240,6 +1275,8 @@ func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.Orchestrator
 	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
 	bridge.hubSupportsStatusIssueClaim = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityStatusIssueClaim)
 	bridge.hubSupportsObserver = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityObserver)
+	bridge.hubSupportsSessionIdentity = slices.Contains(welcome.Capabilities, protocol.ServerCapabilitySessionIdentity)
+	bridge.clientIDIdentifyAttemptedFor = ""
 	if welcome.Mailbox != nil && !bridge.configuration.Observer {
 		copyValue := cloneAgentMailbox(*welcome.Mailbox)
 		bridge.mailbox = &copyValue
@@ -1258,6 +1295,14 @@ func (bridge *Bridge) markInboxPending() {
 func cloneAgentMailbox(mailbox protocol.AgentMailbox) protocol.AgentMailbox {
 	mailbox.Aliases = slices.Clone(mailbox.Aliases)
 	mailbox.Channels = slices.Clone(mailbox.Channels)
+	if mailbox.OwnerScope != nil {
+		scopeCopy := protocol.AccessGrantScope{
+			ThreadIDs:    slices.Clone(mailbox.OwnerScope.ThreadIDs),
+			RoomChannels: slices.Clone(mailbox.OwnerScope.RoomChannels),
+			Operations:   slices.Clone(mailbox.OwnerScope.Operations),
+		}
+		mailbox.OwnerScope = &scopeCopy
+	}
 	return mailbox
 }
 
@@ -1376,10 +1421,11 @@ func (bridge *Bridge) identifyMailboxWithRegistration(
 		bridge.pendingMutex.Unlock()
 	}()
 
+	sentClientID := bridge.currentClientID()
 	payloadBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:      "mail.identify",
 		RequestID: requestID,
-		ClientID:  bridge.configuration.ClientID,
+		ClientID:  sentClientID,
 		SessionID: bridge.sessionID,
 		Mail:      &registration,
 		At:        time.Now().UTC().Format(time.RFC3339Nano),
@@ -1396,6 +1442,7 @@ func (bridge *Bridge) identifyMailboxWithRegistration(
 	if writeErr != nil {
 		return false
 	}
+	bridge.noteClientIDIdentifySent(sentClientID)
 
 	awaitContext, cancelAwait := context.WithTimeout(operationContext, 2*time.Second)
 	defer cancelAwait()
@@ -1533,6 +1580,7 @@ func (bridge *Bridge) awaitConnectionWithTarget(operationContext context.Context
 	for {
 		bridge.connectionMutex.Lock()
 		connection := bridge.connection
+		superseded := bridge.sessionSuperseded.Load()
 		target := connectionTarget{
 			endpoint:   bridge.activeEndpoint,
 			token:      bridge.activeToken,
@@ -1542,6 +1590,9 @@ func (bridge *Bridge) awaitConnectionWithTarget(operationContext context.Context
 		bridge.connectionMutex.Unlock()
 		if connection != nil {
 			return connection, target, nil
+		}
+		if superseded {
+			return nil, connectionTarget{}, errBridgeSessionSuperseded
 		}
 		select {
 		case <-readySignal:

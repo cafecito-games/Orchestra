@@ -411,12 +411,8 @@ func (service *Service) WaitForActivity(
 	for {
 		select {
 		case <-operationContext.Done():
-			polled, woke, pollErr := collectSnapshot()
-			if pollErr != nil {
-				return WaitForActivityResult{}, pollErr
-			}
-			polled.TimedOut = !woke
-			return polled, nil
+			initialSnapshot.TimedOut = true
+			return initialSnapshot, nil
 		case <-waitTimer.C:
 			polled, woke, pollErr := collectSnapshot()
 			if pollErr != nil {

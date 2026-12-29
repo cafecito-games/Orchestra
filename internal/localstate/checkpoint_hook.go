@@ -86,9 +86,10 @@ func checkpointHookSpecForTarget(target string, homeDirectory string) (checkpoin
 			events:         []string{"PostToolUse", "PostToolUseFailure"},
 			configPath:     filepath.Join(homeDirectory, ".claude", "settings.json"),
 			input: map[string]any{
-				"client":  "claude",
-				"event":   "${hook_event_name}",
-				"agentId": "${agent_id}",
+				"client":    "claude",
+				"event":     "${hook_event_name}",
+				"sessionId": "${session_id}",
+				"agentId":   "${agent_id}",
 			},
 		}, true
 	default:

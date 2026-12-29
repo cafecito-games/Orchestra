@@ -22,7 +22,10 @@ func (bridge *Bridge) ensureClaudeStatusServer() {
 	hostPID := bridge.hostPID()
 	bridge.claudeStatus.start(bridge.claudeRegistryDir(), bridgePID, hostPID, func(mux *http.ServeMux, token string) {
 		mux.HandleFunc(StatusEndpointPath, func(writer http.ResponseWriter, request *http.Request) {
-			bridge.handleStatusHTTP(writer, request, token, bridgePID, hostPID, nil)
+			bridge.handleStatusHTTP(writer, request, token, bridgePID, hostPID, func(conversationID string) bool {
+				bridge.observeClaudeStatusSessionIdentity(request.Context(), conversationID)
+				return true
+			})
 		})
 	})
 }

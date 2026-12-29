@@ -274,6 +274,7 @@ type TaskOrigin struct {
 	RoomThreadID  string  `json:"roomThreadId,omitempty"`
 	RoomSequences []int64 `json:"roomSequences,omitempty"`
 	ClientID      string  `json:"clientId,omitempty"`
+	SessionID     string  `json:"sessionId,omitempty"`
 	RunID         string  `json:"runId,omitempty"`
 	TaskID        string  `json:"taskId,omitempty"`
 	InstanceID    string  `json:"instanceId,omitempty"`
