@@ -53,7 +53,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.26.x"
+          go-version: "1.27.x"
           cache: true
 
       - uses: actions/setup-node@v7
@@ -69,7 +69,7 @@ jobs:
 
       - uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.11.4
+          version: v2.16.0
           install-only: true
 
       - name: Run static analysis
@@ -103,7 +103,7 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.26.x"
+          go-version: "1.27.x"
           cache: true
 
       - name: Validate Homebrew tap publishing configuration

@@ -190,7 +190,7 @@ func loadLegacy(rules map[string]rule, root string) error {
 		if _, exists := rules[name]; exists {
 			return fmt.Errorf("global name %s conflicts with a legacy subscription", name)
 		}
-		rules[name] = rule{Entry: Entry{Name: name, Sources: []string{LegacyFile}, ContractWatch: watch}}
+		rules[name] = rule{Name: name, Sources: []string{LegacyFile}, ContractWatch: watch}
 	}
 	return nil
 }

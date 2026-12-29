@@ -376,8 +376,8 @@ func ValidateCloneRepositoryURL(rawURL string) (string, string, error) {
 			return "", "", fmt.Errorf("unsupported repository URL scheme %q (expected https, http, ssh, or git)", strings.TrimSuffix(scheme, "://"))
 		}
 		authority := match[2]
-		if atIndex := strings.LastIndexByte(authority, '@'); atIndex >= 0 {
-			userInfo := authority[:atIndex]
+		if before, _, ok := strings.CutLast(authority, "@"); ok {
+			userInfo := before
 			if userInfo == "" || strings.Contains(userInfo, ":") || strings.Contains(userInfo, "@") {
 				return "", "", errors.New("repository URL must not embed password or token credentials")
 			}
