@@ -59,7 +59,10 @@ func writeFakeBinary(t *testing.T, path string) string {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755))
-	return path
+	// Services record symlink-free binary paths, and the macOS temporary directory is behind a symlink.
+	resolvedPath, err := filepath.EvalSymlinks(path)
+	require.NoError(t, err)
+	return resolvedPath
 }
 
 func TestSystemdRenderGolden(t *testing.T) {
@@ -400,9 +403,7 @@ func TestResolveBinaryPathFollowsSymlinks(t *testing.T) {
 
 	resolved, err := ResolveBinaryPath(func() (string, error) { return link, nil }, nil, nil)
 	require.NoError(t, err)
-	expectedTarget, err := filepath.EvalSymlinks(target)
-	require.NoError(t, err)
-	assert.Equal(t, expectedTarget, resolved)
+	assert.Equal(t, target, resolved)
 	assert.True(t, HasVersionSegment(resolved))
 }
 

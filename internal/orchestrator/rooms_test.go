@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -221,364 +222,366 @@ func TestRoomBlackboardIsolationValidationRedactionAndIdempotency(t *testing.T) 
 }
 
 func TestRoomSafePointsWaitEventsUpdateTaskGateAndEndOfTurnFollowUp(t *testing.T) {
-	openedStore, err := store.Open(t.TempDir())
-	require.NoError(t, err)
-	defer openedStore.Close()
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
 
-	service, err := NewService(ServiceOptions{
-		Store: openedStore,
-		Token: "master-secret-token",
-	})
-	require.NoError(t, err)
-	defer service.Close()
-
-	orchestratorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "orch-main", SessionID: "sess-1"}
-	thread, _, err := service.CreateThread(orchestratorCaller, CreateThreadInput{Title: "Nudge safe points"})
-	require.NoError(t, err)
-
-	rawWorkspace := t.TempDir()
-
-	nowText := service.nowUTC()
-	instanceCapacity := 4
-	activeInstances := 2
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		state.Nodes["node-1"] = protocol.ComputeNode{
-			ID:               "node-1",
-			Name:             "node-1",
-			Kind:             "local",
-			Platform:         "darwin-arm64",
-			Status:           "online",
-			LastSeen:         nowText,
-			Concurrency:      4,
-			InstanceCapacity: &instanceCapacity,
-			ActiveInstances:  &activeInstances,
-			WorkspaceRoots:   []string{rawWorkspace},
-			Version:          "1.0.0",
-			Harnesses: []protocol.HarnessProfile{{
-				ID:         "claude-cli",
-				Label:      "Claude",
-				Binary:     "/bin/echo",
-				Available:  true,
-				AuthMode:   "local-subscription",
-				Models:     []string{"sonnet"},
-				Transports: []string{"acp-v1", protocol.TransportNativeCLI},
-			}},
-		}
-		state.CapabilityReports["node-1"] = protocol.NodeCapabilityReport{
-			NodeID: "node-1",
-			At:     nowText,
-			Evidence: []protocol.NodeCapabilityEvidence{
-				{CapabilityID: "os", Source: "runtime", Success: true, NormalizedValue: "darwin", ObservedAt: nowText},
-				{CapabilityID: "architecture", Source: "runtime", Success: true, NormalizedValue: "arm64", ObservedAt: nowText},
-				{CapabilityID: "workspace-writable", Source: "runtime", Success: true, NormalizedValue: "true", ObservedAt: nowText},
-			},
-		}
-		return nil
-	})
-	require.NoError(t, err)
-
-	submitted, err := service.SubmitTasks(orchestratorCaller, SubmitTasksInput{
-		ThreadID:       thread.ID,
-		IdempotencyKey: "sub-safe-points",
-		Tasks: []SubmittedTaskSpec{
-			{ClientTaskID: "gate-task", Title: "Completion Gate Task", Instructions: "Call update_task"},
-			{ClientTaskID: "hold-session", Title: "Session Hold Task", Instructions: "Finish turn 1"},
-			{ClientTaskID: "hold-fallback", Title: "Fallback Hold Task", Instructions: "Finish without session"},
-		},
-	})
-	require.NoError(t, err)
-	gateTaskID := submitted.ClientTaskMap["gate-task"]
-	sessionTaskID := submitted.ClientTaskMap["hold-session"]
-	fallbackTaskID := submitted.ClientTaskMap["hold-fallback"]
-
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		attempt := 1
-		state.Instances["inst-gate"] = protocol.AgentInstance{
-			ID: "inst-gate", ThreadID: thread.ID, Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
-			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
-		}
-		state.Allocations["alloc-gate"] = protocol.InstanceAllocation{
-			ID: "alloc-gate", InstanceID: "inst-gate", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
-			Transport: "acp-v1", Workspace: rawWorkspace, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
-			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
-		}
-		state.Runs["run-gate"] = protocol.Run{
-			ID: "run-gate", ThreadID: thread.ID, InstanceID: "inst-gate", AllocationID: "alloc-gate", NodeID: "node-1",
-			HarnessID: "claude-cli", Model: "sonnet", Transport: "acp-v1", Workspace: rawWorkspace,
-			Status: "running", CreatedAt: nowText, TaskID: &gateTaskID, Attempt: &attempt,
-		}
-		gateTask := state.Tasks[gateTaskID]
-		gateTask.Status = "running"
-		gateTask.AttemptCount = 1
-		gateTask.Assignment = &protocol.TaskAssignment{
-			RunID: "run-gate", InstanceID: "inst-gate", AllocationID: "alloc-gate", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
-		}
-		state.Tasks[gateTaskID] = gateTask
-
-		state.Instances["inst-session"] = protocol.AgentInstance{
-			ID: "inst-session", ThreadID: thread.ID, Status: "busy", AutoManaged: true, CreatedAt: nowText, UpdatedAt: nowText,
-			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
-		}
-		state.Allocations["alloc-session"] = protocol.InstanceAllocation{
-			ID: "alloc-session", InstanceID: "inst-session", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
-			Transport: "acp-v1", Workspace: rawWorkspace, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
-			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
-		}
-		state.SessionBindings["bind-session"] = protocol.HarnessSessionBinding{
-			ID: "bind-session", ThreadID: thread.ID, InstanceID: "inst-session", AllocationID: "alloc-session",
-			NodeID: "node-1", HarnessID: "claude-cli", Transport: "acp-v1", Workspace: rawWorkspace,
-			ProviderSessionID: "prov-sess-42", Status: "idle", CreatedByRunID: "run-session-1", LastRunID: "run-session-1",
-			CreatedAt: nowText, UpdatedAt: nowText,
-		}
-		state.Runs["run-session-1"] = protocol.Run{
-			ID: "run-session-1", ThreadID: thread.ID, InstanceID: "inst-session", AllocationID: "alloc-session", NodeID: "node-1",
-			HarnessID: "claude-cli", Model: "sonnet", Transport: "acp-v1", Workspace: rawWorkspace,
-			Status: "running", CreatedAt: nowText, TaskID: &sessionTaskID, Attempt: &attempt,
-		}
-		sessionTask := state.Tasks[sessionTaskID]
-		sessionTask.Status = "running"
-		sessionTask.AttemptCount = 1
-		sessionTask.Assignment = &protocol.TaskAssignment{
-			RunID: "run-session-1", InstanceID: "inst-session", AllocationID: "alloc-session", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
-		}
-		state.Tasks[sessionTaskID] = sessionTask
-
-		state.Instances["inst-fallback"] = protocol.AgentInstance{
-			ID: "inst-fallback", ThreadID: thread.ID, Status: "busy", AutoManaged: true, CreatedAt: nowText, UpdatedAt: nowText,
-			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
-		}
-		state.Allocations["alloc-fallback"] = protocol.InstanceAllocation{
-			ID: "alloc-fallback", InstanceID: "inst-fallback", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
-			Transport: protocol.TransportNativeCLI, Workspace: rawWorkspace, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
-			Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
-		}
-		state.Runs["run-fallback-1"] = protocol.Run{
-			ID: "run-fallback-1", ThreadID: thread.ID, InstanceID: "inst-fallback", AllocationID: "alloc-fallback", NodeID: "node-1",
-			HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportNativeCLI, Workspace: rawWorkspace,
-			Status: "running", CreatedAt: nowText, TaskID: &fallbackTaskID, Attempt: &attempt,
-		}
-		fallbackTask := state.Tasks[fallbackTaskID]
-		fallbackTask.Status = "running"
-		fallbackTask.AttemptCount = 1
-		fallbackTask.Assignment = &protocol.TaskAssignment{
-			RunID: "run-fallback-1", InstanceID: "inst-fallback", AllocationID: "alloc-fallback", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
-		}
-		state.Tasks[fallbackTaskID] = fallbackTask
-		return nil
-	})
-	require.NoError(t, err)
-
-	gateCaller := CallerIdentity{Kind: "run", RunID: "run-gate", TaskID: gateTaskID, ThreadID: thread.ID, InstanceID: "inst-gate"}
-
-	initialWait, err := service.WaitForTaskEvents(context.Background(), gateCaller, WaitForTaskEventsInput{TimeoutMilliseconds: 0})
-	require.NoError(t, err)
-	waitDone := make(chan ThreadEventsResponse, 1)
-	go func() {
-		waited, waitErr := service.WaitForTaskEvents(context.Background(), gateCaller, WaitForTaskEventsInput{
-			Cursor:              initialWait.Cursor,
-			TimeoutMilliseconds: 3000,
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: "master-secret-token",
 		})
-		if waitErr == nil {
-			waitDone <- waited
-		}
-	}()
+		require.NoError(t, err)
+		defer service.Close()
 
-	time.Sleep(30 * time.Millisecond)
-	_, err = service.PostRoomMessage(orchestratorCaller, PostRoomMessageInput{
-		ThreadID:       thread.ID,
-		IdempotencyKey: "orch-guidance-1",
-		Kind:           "guidance",
-		Topic:          "stop-and-align",
-		Body:           "Switch output format to YAML before completing",
-		Nudge:          true,
-	})
-	require.NoError(t, err)
+		orchestratorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "orch-main", SessionID: "sess-1"}
+		thread, _, err := service.CreateThread(orchestratorCaller, CreateThreadInput{Title: "Nudge safe points"})
+		require.NoError(t, err)
 
-	select {
-	case waited := <-waitDone:
-		foundNudge := false
-		for _, event := range waited.Events {
-			if event.Type == "room.nudged" && event.TaskID == gateTaskID {
-				foundNudge = true
+		rawWorkspace := t.TempDir()
+
+		nowText := service.nowUTC()
+		instanceCapacity := 4
+		activeInstances := 2
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			state.Nodes["node-1"] = protocol.ComputeNode{
+				ID:               "node-1",
+				Name:             "node-1",
+				Kind:             "local",
+				Platform:         "darwin-arm64",
+				Status:           "online",
+				LastSeen:         nowText,
+				Concurrency:      4,
+				InstanceCapacity: &instanceCapacity,
+				ActiveInstances:  &activeInstances,
+				WorkspaceRoots:   []string{rawWorkspace},
+				Version:          "1.0.0",
+				Harnesses: []protocol.HarnessProfile{{
+					ID:         "claude-cli",
+					Label:      "Claude",
+					Binary:     "/bin/echo",
+					Available:  true,
+					AuthMode:   "local-subscription",
+					Models:     []string{"sonnet"},
+					Transports: []string{"acp-v1", protocol.TransportNativeCLI},
+				}},
 			}
-		}
-		require.True(t, foundNudge, "expected wait_for_task_events to surface room.nudged")
-	case <-time.After(3 * time.Second):
-		require.FailNow(t, "timed out waiting for room.nudged event")
-	}
-
-	_, err = service.UpdateTask(gateCaller, UpdateTaskInput{
-		IdempotencyKey: "complete-attempt-1",
-		Completion: &TaskCompletionInput{
-			Summary: "Completed without reading room",
-		},
-	})
-	assertOperationErrorCode(t, err, "unread_room_nudge")
-
-	readResult, err := service.ReadRoom(gateCaller, ReadRoomInput{})
-	require.NoError(t, err)
-	require.Equal(t, int64(1), readResult.LastReadSequence)
-	require.False(t, readResult.UnreadNudge)
-
-	completedGateTask, err := service.UpdateTask(gateCaller, UpdateTaskInput{
-		IdempotencyKey: "complete-attempt-2",
-		Completion: &TaskCompletionInput{
-			Summary: "Completed in YAML after reading room guidance",
-		},
-	})
-	require.NoError(t, err)
-	require.Equal(t, "Completed in YAML after reading room guidance", completedGateTask.Summary)
-
-	turnOneOutput := "initial draft output before reading room"
-	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
-		Type:   "run.completed",
-		RunID:  "run-session-1",
-		Output: &turnOneOutput,
-	})
-
-	var sessionTaskSnapshot protocol.Task
-	var sessionFollowUpTask protocol.Task
-	var dispatchedSessionMessage protocol.MasterControlMessage
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		sessionTaskSnapshot = state.Tasks[sessionTaskID]
-		for _, candidate := range state.Tasks {
-			if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == sessionTaskID {
-				sessionFollowUpTask = candidate
-				break
+			state.CapabilityReports["node-1"] = protocol.NodeCapabilityReport{
+				NodeID: "node-1",
+				At:     nowText,
+				Evidence: []protocol.NodeCapabilityEvidence{
+					{CapabilityID: "os", Source: "runtime", Success: true, NormalizedValue: "darwin", ObservedAt: nowText},
+					{CapabilityID: "architecture", Source: "runtime", Success: true, NormalizedValue: "arm64", ObservedAt: nowText},
+					{CapabilityID: "workspace-writable", Source: "runtime", Success: true, NormalizedValue: "true", ObservedAt: nowText},
+				},
 			}
-		}
-		if sessionFollowUpTask.ID != "" {
-			effectiveRequirements := mergeProjectProfileRequirements(state, sessionFollowUpTask.Requirements)
-			instance := state.Instances["inst-session"]
-			allocation := state.Allocations["alloc-session"]
-			dispatchedSessionMessage = service.assignTaskToResident(state, &sessionFollowUpTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
-		}
-		return nil
-	})
-	require.NoError(t, err)
-	require.Equal(t, "completed", sessionTaskSnapshot.Status)
-	require.Equal(t, int64(1), sessionTaskSnapshot.NudgedAtRoomSequence)
-	require.NotEmpty(t, sessionFollowUpTask.ID, "expected lightweight room-wake follow-up task")
-	require.Equal(t, "inst-session", sessionFollowUpTask.PlacementInstanceID)
-	require.Equal(t, "inst-session", sessionFollowUpTask.PreferredInstanceID)
-	require.Equal(t, 1, sessionFollowUpTask.MaxAttempts)
-	require.NotNil(t, dispatchedSessionMessage.SessionBinding)
-	require.Equal(t, "prov-sess-42", dispatchedSessionMessage.SessionBinding.ProviderSessionID)
-	require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "read_room")
-	require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "Do NOT re-run")
-	require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "Switch output format to YAML")
+			return nil
+		})
+		require.NoError(t, err)
 
-	followUpSessionCaller := CallerIdentity{
-		Kind: "run", RunID: dispatchedSessionMessage.RunID, TaskID: sessionFollowUpTask.ID, ThreadID: thread.ID, InstanceID: "inst-session",
-	}
-	_, err = service.ReadRoom(followUpSessionCaller, ReadRoomInput{})
-	require.NoError(t, err)
-	followUpOutput := "reconciled output after reading room"
-	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
-		Type:   "run.completed",
-		RunID:  dispatchedSessionMessage.RunID,
-		Output: &followUpOutput,
-	})
-	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		assert.Equal(t, "completed", state.Tasks[sessionTaskID].Status)
-		assert.Equal(t, "completed", state.Tasks[sessionFollowUpTask.ID].Status)
-		return nil
-	}))
+		submitted, err := service.SubmitTasks(orchestratorCaller, SubmitTasksInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "sub-safe-points",
+			Tasks: []SubmittedTaskSpec{
+				{ClientTaskID: "gate-task", Title: "Completion Gate Task", Instructions: "Call update_task"},
+				{ClientTaskID: "hold-session", Title: "Session Hold Task", Instructions: "Finish turn 1"},
+				{ClientTaskID: "hold-fallback", Title: "Fallback Hold Task", Instructions: "Finish without session"},
+			},
+		})
+		require.NoError(t, err)
+		gateTaskID := submitted.ClientTaskMap["gate-task"]
+		sessionTaskID := submitted.ClientTaskMap["hold-session"]
+		fallbackTaskID := submitted.ClientTaskMap["hold-fallback"]
 
-	fallbackTurnOneOutput := "fallback draft output"
-	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
-		Type:   "run.completed",
-		RunID:  "run-fallback-1",
-		Output: &fallbackTurnOneOutput,
-	})
-
-	var fallbackTaskSnapshot protocol.Task
-	var fallbackFollowUpTask protocol.Task
-	var dispatchedFallbackMessage protocol.MasterControlMessage
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		fallbackTaskSnapshot = state.Tasks[fallbackTaskID]
-		for _, candidate := range state.Tasks {
-			if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == fallbackTaskID {
-				fallbackFollowUpTask = candidate
-				break
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			attempt := 1
+			state.Instances["inst-gate"] = protocol.AgentInstance{
+				ID: "inst-gate", ThreadID: thread.ID, Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+				Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
 			}
-		}
-		if fallbackFollowUpTask.ID != "" {
-			effectiveRequirements := mergeProjectProfileRequirements(state, fallbackFollowUpTask.Requirements)
-			instance := state.Instances["inst-fallback"]
-			allocation := state.Allocations["alloc-fallback"]
-			dispatchedFallbackMessage = service.assignTaskToResident(state, &fallbackFollowUpTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
-		}
-		return nil
-	})
-	require.NoError(t, err)
-	require.Equal(t, "completed", fallbackTaskSnapshot.Status)
-	require.Equal(t, int64(1), fallbackTaskSnapshot.NudgedAtRoomSequence)
-	require.NotEmpty(t, fallbackFollowUpTask.ID, "expected lightweight room-wake follow-up task for native CLI fallback")
-	require.Nil(t, dispatchedFallbackMessage.SessionBinding)
-	require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "fallback draft output")
-	require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "read_room")
-	require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "Do NOT re-run")
-
-	ignoredOutput := "finished follow-up without calling read_room"
-	service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
-		Type:   "run.completed",
-		RunID:  dispatchedFallbackMessage.RunID,
-		Output: &ignoredOutput,
-	})
-	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		assert.Equal(t, "completed", state.Tasks[fallbackTaskID].Status)
-		assert.Equal(t, "completed", state.Tasks[fallbackFollowUpTask.ID].Status)
-		wakeCount := 0
-		for _, candidate := range state.Tasks {
-			if candidate.Origin.Kind == "room-wake" && candidate.PlacementInstanceID == "inst-fallback" {
-				wakeCount++
+			state.Allocations["alloc-gate"] = protocol.InstanceAllocation{
+				ID: "alloc-gate", InstanceID: "inst-gate", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+				Transport: "acp-v1", Workspace: rawWorkspace, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+				Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
 			}
+			state.Runs["run-gate"] = protocol.Run{
+				ID: "run-gate", ThreadID: thread.ID, InstanceID: "inst-gate", AllocationID: "alloc-gate", NodeID: "node-1",
+				HarnessID: "claude-cli", Model: "sonnet", Transport: "acp-v1", Workspace: rawWorkspace,
+				Status: "running", CreatedAt: nowText, TaskID: &gateTaskID, Attempt: &attempt,
+			}
+			gateTask := state.Tasks[gateTaskID]
+			gateTask.Status = "running"
+			gateTask.AttemptCount = 1
+			gateTask.Assignment = &protocol.TaskAssignment{
+				RunID: "run-gate", InstanceID: "inst-gate", AllocationID: "alloc-gate", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			}
+			state.Tasks[gateTaskID] = gateTask
+
+			state.Instances["inst-session"] = protocol.AgentInstance{
+				ID: "inst-session", ThreadID: thread.ID, Status: "busy", AutoManaged: true, CreatedAt: nowText, UpdatedAt: nowText,
+				Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
+			}
+			state.Allocations["alloc-session"] = protocol.InstanceAllocation{
+				ID: "alloc-session", InstanceID: "inst-session", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+				Transport: "acp-v1", Workspace: rawWorkspace, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+				Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
+			}
+			state.SessionBindings["bind-session"] = protocol.HarnessSessionBinding{
+				ID: "bind-session", ThreadID: thread.ID, InstanceID: "inst-session", AllocationID: "alloc-session",
+				NodeID: "node-1", HarnessID: "claude-cli", Transport: "acp-v1", Workspace: rawWorkspace,
+				ProviderSessionID: "prov-sess-42", Status: "idle", CreatedByRunID: "run-session-1", LastRunID: "run-session-1",
+				CreatedAt: nowText, UpdatedAt: nowText,
+			}
+			state.Runs["run-session-1"] = protocol.Run{
+				ID: "run-session-1", ThreadID: thread.ID, InstanceID: "inst-session", AllocationID: "alloc-session", NodeID: "node-1",
+				HarnessID: "claude-cli", Model: "sonnet", Transport: "acp-v1", Workspace: rawWorkspace,
+				Status: "running", CreatedAt: nowText, TaskID: &sessionTaskID, Attempt: &attempt,
+			}
+			sessionTask := state.Tasks[sessionTaskID]
+			sessionTask.Status = "running"
+			sessionTask.AttemptCount = 1
+			sessionTask.Assignment = &protocol.TaskAssignment{
+				RunID: "run-session-1", InstanceID: "inst-session", AllocationID: "alloc-session", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			}
+			state.Tasks[sessionTaskID] = sessionTask
+
+			state.Instances["inst-fallback"] = protocol.AgentInstance{
+				ID: "inst-fallback", ThreadID: thread.ID, Status: "busy", AutoManaged: true, CreatedAt: nowText, UpdatedAt: nowText,
+				Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
+			}
+			state.Allocations["alloc-fallback"] = protocol.InstanceAllocation{
+				ID: "alloc-fallback", InstanceID: "inst-fallback", NodeID: "node-1", HarnessID: "claude-cli", Model: "sonnet",
+				Transport: protocol.TransportNativeCLI, Workspace: rawWorkspace, Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+				Lease: protocol.InstanceLease{IdleTimeoutSeconds: 600, ExpiresAt: extendLeaseTimestamp(nowText, 600)},
+			}
+			state.Runs["run-fallback-1"] = protocol.Run{
+				ID: "run-fallback-1", ThreadID: thread.ID, InstanceID: "inst-fallback", AllocationID: "alloc-fallback", NodeID: "node-1",
+				HarnessID: "claude-cli", Model: "sonnet", Transport: protocol.TransportNativeCLI, Workspace: rawWorkspace,
+				Status: "running", CreatedAt: nowText, TaskID: &fallbackTaskID, Attempt: &attempt,
+			}
+			fallbackTask := state.Tasks[fallbackTaskID]
+			fallbackTask.Status = "running"
+			fallbackTask.AttemptCount = 1
+			fallbackTask.Assignment = &protocol.TaskAssignment{
+				RunID: "run-fallback-1", InstanceID: "inst-fallback", AllocationID: "alloc-fallback", NodeID: "node-1", Attempt: 1, AssignedAt: nowText,
+			}
+			state.Tasks[fallbackTaskID] = fallbackTask
+			return nil
+		})
+		require.NoError(t, err)
+
+		gateCaller := CallerIdentity{Kind: "run", RunID: "run-gate", TaskID: gateTaskID, ThreadID: thread.ID, InstanceID: "inst-gate"}
+
+		initialWait, err := service.WaitForTaskEvents(context.Background(), gateCaller, WaitForTaskEventsInput{TimeoutMilliseconds: 0})
+		require.NoError(t, err)
+		waitDone := make(chan ThreadEventsResponse, 1)
+		go func() {
+			waited, waitErr := service.WaitForTaskEvents(context.Background(), gateCaller, WaitForTaskEventsInput{
+				Cursor:              initialWait.Cursor,
+				TimeoutMilliseconds: 3000,
+			})
+			if waitErr == nil {
+				waitDone <- waited
+			}
+		}()
+
+		synctest.Wait()
+		_, err = service.PostRoomMessage(orchestratorCaller, PostRoomMessageInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "orch-guidance-1",
+			Kind:           "guidance",
+			Topic:          "stop-and-align",
+			Body:           "Switch output format to YAML before completing",
+			Nudge:          true,
+		})
+		require.NoError(t, err)
+
+		select {
+		case waited := <-waitDone:
+			foundNudge := false
+			for _, event := range waited.Events {
+				if event.Type == "room.nudged" && event.TaskID == gateTaskID {
+					foundNudge = true
+				}
+			}
+			require.True(t, foundNudge, "expected wait_for_task_events to surface room.nudged")
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "timed out waiting for room.nudged event")
 		}
-		assert.Equal(t, 1, wakeCount, "single-shot follow-up must not spawn another wake task")
-		return nil
-	}))
 
-	httpServer := httptest.NewServer(service.Handler())
-	defer httpServer.Close()
+		_, err = service.UpdateTask(gateCaller, UpdateTaskInput{
+			IdempotencyKey: "complete-attempt-1",
+			Completion: &TaskCompletionInput{
+				Summary: "Completed without reading room",
+			},
+		})
+		assertOperationErrorCode(t, err, "unread_room_nudge")
 
-	unauthorizedRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/threads/"+thread.ID+"/room", nil)
-	require.NoError(t, err)
-	unauthorizedResponse, err := http.DefaultClient.Do(unauthorizedRequest)
-	require.NoError(t, err)
-	_ = unauthorizedResponse.Body.Close()
-	require.Equal(t, http.StatusUnauthorized, unauthorizedResponse.StatusCode)
+		readResult, err := service.ReadRoom(gateCaller, ReadRoomInput{})
+		require.NoError(t, err)
+		require.Equal(t, int64(1), readResult.LastReadSequence)
+		require.False(t, readResult.UnreadNudge)
 
-	postBody, _ := json.Marshal(map[string]any{
-		"idempotencyKey": "http-op-post-1",
-		"kind":           "decision",
-		"topic":          "operator-note",
-		"body":           "Ship YAML v2 schema",
+		completedGateTask, err := service.UpdateTask(gateCaller, UpdateTaskInput{
+			IdempotencyKey: "complete-attempt-2",
+			Completion: &TaskCompletionInput{
+				Summary: "Completed in YAML after reading room guidance",
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, "Completed in YAML after reading room guidance", completedGateTask.Summary)
+
+		turnOneOutput := "initial draft output before reading room"
+		service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+			Type:   "run.completed",
+			RunID:  "run-session-1",
+			Output: &turnOneOutput,
+		})
+
+		var sessionTaskSnapshot protocol.Task
+		var sessionFollowUpTask protocol.Task
+		var dispatchedSessionMessage protocol.MasterControlMessage
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			sessionTaskSnapshot = state.Tasks[sessionTaskID]
+			for _, candidate := range state.Tasks {
+				if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == sessionTaskID {
+					sessionFollowUpTask = candidate
+					break
+				}
+			}
+			if sessionFollowUpTask.ID != "" {
+				effectiveRequirements := mergeProjectProfileRequirements(state, sessionFollowUpTask.Requirements)
+				instance := state.Instances["inst-session"]
+				allocation := state.Allocations["alloc-session"]
+				dispatchedSessionMessage = service.assignTaskToResident(state, &sessionFollowUpTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "completed", sessionTaskSnapshot.Status)
+		require.Equal(t, int64(1), sessionTaskSnapshot.NudgedAtRoomSequence)
+		require.NotEmpty(t, sessionFollowUpTask.ID, "expected lightweight room-wake follow-up task")
+		require.Equal(t, "inst-session", sessionFollowUpTask.PlacementInstanceID)
+		require.Equal(t, "inst-session", sessionFollowUpTask.PreferredInstanceID)
+		require.Equal(t, 1, sessionFollowUpTask.MaxAttempts)
+		require.NotNil(t, dispatchedSessionMessage.SessionBinding)
+		require.Equal(t, "prov-sess-42", dispatchedSessionMessage.SessionBinding.ProviderSessionID)
+		require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "read_room")
+		require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "Do NOT re-run")
+		require.Contains(t, dispatchedSessionMessage.SessionBinding.ResumePrompt, "Switch output format to YAML")
+
+		followUpSessionCaller := CallerIdentity{
+			Kind: "run", RunID: dispatchedSessionMessage.RunID, TaskID: sessionFollowUpTask.ID, ThreadID: thread.ID, InstanceID: "inst-session",
+		}
+		_, err = service.ReadRoom(followUpSessionCaller, ReadRoomInput{})
+		require.NoError(t, err)
+		followUpOutput := "reconciled output after reading room"
+		service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+			Type:   "run.completed",
+			RunID:  dispatchedSessionMessage.RunID,
+			Output: &followUpOutput,
+		})
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			assert.Equal(t, "completed", state.Tasks[sessionTaskID].Status)
+			assert.Equal(t, "completed", state.Tasks[sessionFollowUpTask.ID].Status)
+			return nil
+		}))
+
+		fallbackTurnOneOutput := "fallback draft output"
+		service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+			Type:   "run.completed",
+			RunID:  "run-fallback-1",
+			Output: &fallbackTurnOneOutput,
+		})
+
+		var fallbackTaskSnapshot protocol.Task
+		var fallbackFollowUpTask protocol.Task
+		var dispatchedFallbackMessage protocol.MasterControlMessage
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			fallbackTaskSnapshot = state.Tasks[fallbackTaskID]
+			for _, candidate := range state.Tasks {
+				if candidate.Origin.Kind == "room-wake" && candidate.Origin.TaskID == fallbackTaskID {
+					fallbackFollowUpTask = candidate
+					break
+				}
+			}
+			if fallbackFollowUpTask.ID != "" {
+				effectiveRequirements := mergeProjectProfileRequirements(state, fallbackFollowUpTask.Requirements)
+				instance := state.Instances["inst-fallback"]
+				allocation := state.Allocations["alloc-fallback"]
+				dispatchedFallbackMessage = service.assignTaskToResident(state, &fallbackFollowUpTask, &instance, &allocation, effectiveRequirements, service.nowUTC())
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "completed", fallbackTaskSnapshot.Status)
+		require.Equal(t, int64(1), fallbackTaskSnapshot.NudgedAtRoomSequence)
+		require.NotEmpty(t, fallbackFollowUpTask.ID, "expected lightweight room-wake follow-up task for native CLI fallback")
+		require.Nil(t, dispatchedFallbackMessage.SessionBinding)
+		require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "fallback draft output")
+		require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "read_room")
+		require.Contains(t, dispatchedFallbackMessage.Run.Prompt, "Do NOT re-run")
+
+		ignoredOutput := "finished follow-up without calling read_room"
+		service.handleRunCompleted("node-1", protocol.SlaveControlMessage{
+			Type:   "run.completed",
+			RunID:  dispatchedFallbackMessage.RunID,
+			Output: &ignoredOutput,
+		})
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			assert.Equal(t, "completed", state.Tasks[fallbackTaskID].Status)
+			assert.Equal(t, "completed", state.Tasks[fallbackFollowUpTask.ID].Status)
+			wakeCount := 0
+			for _, candidate := range state.Tasks {
+				if candidate.Origin.Kind == "room-wake" && candidate.PlacementInstanceID == "inst-fallback" {
+					wakeCount++
+				}
+			}
+			assert.Equal(t, 1, wakeCount, "single-shot follow-up must not spawn another wake task")
+			return nil
+		}))
+
+		httpServer := newInMemoryServer(t, service.Handler())
+		defer httpServer.Close()
+
+		unauthorizedRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/threads/"+thread.ID+"/room", nil)
+		require.NoError(t, err)
+		unauthorizedResponse, err := httpServer.Client().Do(unauthorizedRequest)
+		require.NoError(t, err)
+		_ = unauthorizedResponse.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, unauthorizedResponse.StatusCode)
+
+		postBody, _ := json.Marshal(map[string]any{
+			"idempotencyKey": "http-op-post-1",
+			"kind":           "decision",
+			"topic":          "operator-note",
+			"body":           "Ship YAML v2 schema",
+		})
+		postRequest, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL+"/api/threads/"+thread.ID+"/room/messages", bytes.NewReader(postBody))
+		require.NoError(t, err)
+		postRequest.Header.Set("Authorization", "Bearer master-secret-token")
+		postRequest.Header.Set("Content-Type", "application/json")
+		postResponse, err := httpServer.Client().Do(postRequest)
+		require.NoError(t, err)
+		defer postResponse.Body.Close()
+		require.Equal(t, http.StatusCreated, postResponse.StatusCode)
+
+		getRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/threads/"+thread.ID+"/room?after=1&kind=decision", nil)
+		require.NoError(t, err)
+		getRequest.Header.Set("Authorization", "Bearer master-secret-token")
+		getResponse, err := httpServer.Client().Do(getRequest)
+		require.NoError(t, err)
+		defer getResponse.Body.Close()
+		require.Equal(t, http.StatusOK, getResponse.StatusCode)
+		var roomHTTPPayload struct {
+			Path     string                 `json:"path"`
+			Messages []protocol.RoomMessage `json:"messages"`
+		}
+		require.NoError(t, json.NewDecoder(getResponse.Body).Decode(&roomHTTPPayload))
+		require.NotEmpty(t, roomHTTPPayload.Path)
+		require.Len(t, roomHTTPPayload.Messages, 1)
+		require.Equal(t, int64(2), roomHTTPPayload.Messages[0].Sequence)
 	})
-	postRequest, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL+"/api/threads/"+thread.ID+"/room/messages", bytes.NewReader(postBody))
-	require.NoError(t, err)
-	postRequest.Header.Set("Authorization", "Bearer master-secret-token")
-	postRequest.Header.Set("Content-Type", "application/json")
-	postResponse, err := http.DefaultClient.Do(postRequest)
-	require.NoError(t, err)
-	defer postResponse.Body.Close()
-	require.Equal(t, http.StatusCreated, postResponse.StatusCode)
-
-	getRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/threads/"+thread.ID+"/room?after=1&kind=decision", nil)
-	require.NoError(t, err)
-	getRequest.Header.Set("Authorization", "Bearer master-secret-token")
-	getResponse, err := http.DefaultClient.Do(getRequest)
-	require.NoError(t, err)
-	defer getResponse.Body.Close()
-	require.Equal(t, http.StatusOK, getResponse.StatusCode)
-	var roomHTTPPayload struct {
-		Path     string                 `json:"path"`
-		Messages []protocol.RoomMessage `json:"messages"`
-	}
-	require.NoError(t, json.NewDecoder(getResponse.Body).Decode(&roomHTTPPayload))
-	require.NotEmpty(t, roomHTTPPayload.Path)
-	require.Len(t, roomHTTPPayload.Messages, 1)
-	require.Equal(t, int64(2), roomHTTPPayload.Messages[0].Sequence)
 }
 
 func TestRoomMirrorRecoverySingleShotNudgeRetryBoundAndAuthorRedaction(t *testing.T) {

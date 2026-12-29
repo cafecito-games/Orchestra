@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -15,135 +16,142 @@ import (
 )
 
 func TestReadMailWaiting_BlocksUntilMailArrivesForTheMailbox(t *testing.T) {
-	service, _, _ := openTestLobbyNotifyHarness(t, ServiceModeRelay)
-	operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
-	listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
-		Host: "work", RequestedName: "listener",
+	synctest.Test(t, func(t *testing.T) {
+		service, _, _ := openTestLobbyNotifyHarness(t, ServiceModeRelay)
+		operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+		listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
+			Host: "work", RequestedName: "listener",
+		})
+		require.NoError(t, err)
+		bystander, err := service.RegisterClientMailbox("client-bystander", "sess-bystander", &protocol.ClientMailRegistration{
+			Host: "work", RequestedName: "bystander",
+		})
+		require.NoError(t, err)
+
+		keepUnread := false
+		input := ReadMailInput{Address: listener.Address, UnreadOnly: true, MarkRead: &keepUnread}
+
+		startedAt := time.Now()
+		timedOut, err := service.ReadMailWaiting(t.Context(), operator, input, 60)
+		require.NoError(t, err)
+		assert.Empty(t, timedOut.Messages)
+		assert.Equal(t, 60*time.Millisecond, time.Since(startedAt))
+
+		type outcome struct {
+			result ReadMailResult
+			err    error
+		}
+		waited := make(chan outcome, 1)
+		go func() {
+			result, waitErr := service.ReadMailWaiting(context.Background(), operator, input, 10_000)
+			waited <- outcome{result: result, err: waitErr}
+		}()
+
+		_, err = service.SendMail(operator, SendMailInput{
+			IdempotencyKey: "to-bystander", To: bystander.Address, Body: "Not for the listener",
+		})
+		require.NoError(t, err)
+		synctest.Sleep(5 * time.Second)
+		select {
+		case early := <-waited:
+			require.Failf(t, "wait returned for another mailbox", "messages=%d err=%v", len(early.result.Messages), early.err)
+		default:
+		}
+
+		sent, err := service.SendMail(operator, SendMailInput{
+			IdempotencyKey: "to-listener", To: listener.Address, Body: "Please review",
+		})
+		require.NoError(t, err)
+
+		select {
+		case finished := <-waited:
+			require.NoError(t, finished.err)
+			require.Len(t, finished.result.Messages, 1)
+			assert.Equal(t, sent.Message.ID, finished.result.Messages[0].ID)
+			assert.False(t, finished.result.Messages[0].Read)
+			assert.Equal(t, listener.ID, finished.result.Mailbox.ID)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "timed out waiting for mail to wake the long poll")
+		}
 	})
-	require.NoError(t, err)
-	bystander, err := service.RegisterClientMailbox("client-bystander", "sess-bystander", &protocol.ClientMailRegistration{
-		Host: "work", RequestedName: "bystander",
-	})
-	require.NoError(t, err)
-
-	keepUnread := false
-	input := ReadMailInput{Address: listener.Address, UnreadOnly: true, MarkRead: &keepUnread}
-
-	startedAt := time.Now()
-	timedOut, err := service.ReadMailWaiting(t.Context(), operator, input, 60)
-	require.NoError(t, err)
-	assert.Empty(t, timedOut.Messages)
-	assert.GreaterOrEqual(t, time.Since(startedAt), 60*time.Millisecond)
-
-	type outcome struct {
-		result ReadMailResult
-		err    error
-	}
-	waited := make(chan outcome, 1)
-	go func() {
-		result, waitErr := service.ReadMailWaiting(context.Background(), operator, input, 10_000)
-		waited <- outcome{result: result, err: waitErr}
-	}()
-
-	_, err = service.SendMail(operator, SendMailInput{
-		IdempotencyKey: "to-bystander", To: bystander.Address, Body: "Not for the listener",
-	})
-	require.NoError(t, err)
-	select {
-	case early := <-waited:
-		require.Failf(t, "wait returned for another mailbox", "messages=%d err=%v", len(early.result.Messages), early.err)
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	sent, err := service.SendMail(operator, SendMailInput{
-		IdempotencyKey: "to-listener", To: listener.Address, Body: "Please review",
-	})
-	require.NoError(t, err)
-
-	select {
-	case finished := <-waited:
-		require.NoError(t, finished.err)
-		require.Len(t, finished.result.Messages, 1)
-		assert.Equal(t, sent.Message.ID, finished.result.Messages[0].ID)
-		assert.False(t, finished.result.Messages[0].Read)
-		assert.Equal(t, listener.ID, finished.result.Mailbox.ID)
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "timed out waiting for mail to wake the long poll")
-	}
 }
 
 func TestReadMailWaiting_ReturnsWhenContextEnds(t *testing.T) {
-	service, _, _ := openTestLobbyNotifyHarness(t, ServiceModeRelay)
-	operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
-	listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
-		Host: "work", RequestedName: "listener",
-	})
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		service, _, _ := openTestLobbyNotifyHarness(t, ServiceModeRelay)
+		operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+		listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
+			Host: "work", RequestedName: "listener",
+		})
+		require.NoError(t, err)
 
-	waitContext, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	startedAt := time.Now()
-	result, err := service.ReadMailWaiting(waitContext, operator, ReadMailInput{Address: listener.Address}, 10_000)
-	require.NoError(t, err)
-	assert.Empty(t, result.Messages)
-	assert.Less(t, time.Since(startedAt), 5*time.Second)
+		waitContext, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		startedAt := time.Now()
+		result, err := service.ReadMailWaiting(waitContext, operator, ReadMailInput{Address: listener.Address}, 10_000)
+		require.NoError(t, err)
+		assert.Empty(t, result.Messages)
+		assert.Equal(t, 50*time.Millisecond, time.Since(startedAt))
+	})
 }
 
 func TestAPIMailMessages_WaitMsLongPolls(t *testing.T) {
-	service, _, server := openTestLobbyNotifyHarness(t, ServiceModeRelay)
-	operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
-	listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
-		Host: "work", RequestedName: "listener",
-	})
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		service, _, server := openTestLobbyNotifyHarness(t, ServiceModeRelay)
+		operator := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+		listener, err := service.RegisterClientMailbox("client-listener", "sess-listener", &protocol.ClientMailRegistration{
+			Host: "work", RequestedName: "listener",
+		})
+		require.NoError(t, err)
 
-	get := func(query url.Values) (*http.Response, error) {
-		request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/mail/messages?"+query.Encode(), nil)
-		if requestErr != nil {
-			return nil, requestErr
+		get := func(query url.Values) (*http.Response, error) {
+			request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/mail/messages?"+query.Encode(), nil)
+			if requestErr != nil {
+				return nil, requestErr
+			}
+			request.Header.Set("Authorization", "Bearer lobby-notify-secret")
+			return server.Client().Do(request)
 		}
-		request.Header.Set("Authorization", "Bearer lobby-notify-secret")
-		return http.DefaultClient.Do(request)
-	}
 
-	invalid, err := get(url.Values{"address": {listener.Address}, "waitMs": {"soon"}})
-	require.NoError(t, err)
-	require.NoError(t, invalid.Body.Close())
-	assert.Equal(t, http.StatusBadRequest, invalid.StatusCode)
+		invalid, err := get(url.Values{"address": {listener.Address}, "waitMs": {"soon"}})
+		require.NoError(t, err)
+		require.NoError(t, invalid.Body.Close())
+		assert.Equal(t, http.StatusBadRequest, invalid.StatusCode)
 
-	type polled struct {
-		statusCode int
-		result     ReadMailResult
-		err        error
-	}
-	responses := make(chan polled, 1)
-	go func() {
-		response, getErr := get(url.Values{"address": {listener.Address}, "waitMs": {"10000"}})
-		if getErr != nil {
-			responses <- polled{err: getErr}
-			return
+		type polled struct {
+			statusCode int
+			result     ReadMailResult
+			err        error
 		}
-		defer response.Body.Close()
-		outcome := polled{statusCode: response.StatusCode}
-		outcome.err = json.NewDecoder(response.Body).Decode(&outcome.result)
-		responses <- outcome
-	}()
-	time.Sleep(100 * time.Millisecond)
-	sent, err := service.SendMail(operator, SendMailInput{
-		IdempotencyKey: "http-wait", To: listener.Address, Body: "Wake the poll",
-	})
-	require.NoError(t, err)
+		responses := make(chan polled, 1)
+		go func() {
+			response, getErr := get(url.Values{"address": {listener.Address}, "waitMs": {"10000"}})
+			if getErr != nil {
+				responses <- polled{err: getErr}
+				return
+			}
+			defer response.Body.Close()
+			outcome := polled{statusCode: response.StatusCode}
+			outcome.err = json.NewDecoder(response.Body).Decode(&outcome.result)
+			responses <- outcome
+		}()
+		synctest.Wait()
+		sent, err := service.SendMail(operator, SendMailInput{
+			IdempotencyKey: "http-wait", To: listener.Address, Body: "Wake the poll",
+		})
+		require.NoError(t, err)
 
-	select {
-	case outcome := <-responses:
-		require.NoError(t, outcome.err)
-		require.Equal(t, http.StatusOK, outcome.statusCode)
-		require.Len(t, outcome.result.Messages, 1)
-		assert.Equal(t, sent.Message.ID, outcome.result.Messages[0].ID)
-		assert.False(t, outcome.result.Messages[0].Read, "an operator read leaves mail unread by default")
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "timed out waiting for the long poll response")
-	}
+		select {
+		case outcome := <-responses:
+			require.NoError(t, outcome.err)
+			require.Equal(t, http.StatusOK, outcome.statusCode)
+			require.Len(t, outcome.result.Messages, 1)
+			assert.Equal(t, sent.Message.ID, outcome.result.Messages[0].ID)
+			assert.False(t, outcome.result.Messages[0].Read, "an operator read leaves mail unread by default")
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "timed out waiting for the long poll response")
+		}
+	})
 }
 
 func TestSendMail_ReportsWhenAnIdleRecipientWillNotBeWoken(t *testing.T) {

@@ -156,7 +156,7 @@ func TestReadMail_RejectsInvalidSentCursorsWithoutMarkingRead(t *testing.T) {
 		request, requestErr := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/mail/messages?"+query.Encode(), nil)
 		require.NoError(t, requestErr)
 		request.Header.Set("Authorization", "Bearer lobby-notify-secret")
-		response, requestErr := http.DefaultClient.Do(request)
+		response, requestErr := server.Client().Do(request)
 		require.NoError(t, requestErr)
 		defer response.Body.Close()
 		body, requestErr := io.ReadAll(response.Body)

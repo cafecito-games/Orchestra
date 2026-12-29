@@ -61,7 +61,7 @@ func TestLoadLayers(t *testing.T) {
 	assert.Equal(t, "paused", entries[1].Name)
 	assert.Equal(t, "team/paused", entries[1].Repository)
 	assert.Equal(t, Entry{Name: "release", Sources: []string{"~/" + sharedFile, sharedFile, localFile},
-		ContractWatch: protocol.ContractWatch{Repository: "team/engine", Events: []string{"ci_failing", "contract_changed"}, Paths: []string{}}}, entries[2])
+		Repository: "team/engine", Events: []string{"ci_failing", "contract_changed"}, Paths: []string{}}, entries[2])
 	assert.Equal(t, "unchanged", entries[3].Name)
 	assert.Equal(t, []string{"~/" + sharedFile}, entries[3].Sources)
 	global, err := Load(t.Context(), home, t.TempDir())

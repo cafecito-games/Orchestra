@@ -7,9 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -135,217 +135,219 @@ func TestAgentMailRegistrationNamingRenamingAliasesAndReclaim(t *testing.T) {
 }
 
 func TestAgentMailSendReadWaitIdempotencyRedactionAndThreadlessArtifacts(t *testing.T) {
-	openedStore, err := store.Open(t.TempDir())
-	require.NoError(t, err)
-	defer openedStore.Close()
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
 
-	service, err := NewService(ServiceOptions{
-		Store: openedStore,
-		Token: "master-secret-token",
-	})
-	require.NoError(t, err)
-	defer service.Close()
-
-	_, err = service.RegisterClientMailbox("claude-client", "sess-claude", &protocol.ClientMailRegistration{
-		RequestedName: "claude1234",
-		Host:          "fabrica",
-		Harness:       "claude-code",
-	})
-	require.NoError(t, err)
-
-	nowText := service.nowUTC()
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		state.Nodes["bunker"] = protocol.ComputeNode{
-			ID: "bunker", Name: "bunker", Kind: "remote", Platform: "linux-amd64", Status: "online", LastSeen: nowText, Concurrency: 2,
-		}
-		state.Instances["inst-leaf"] = protocol.AgentInstance{
-			ID: "inst-leaf", Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
-		}
-		state.Allocations["alloc-leaf"] = protocol.InstanceAllocation{
-			ID: "alloc-leaf", InstanceID: "inst-leaf", NodeID: "bunker", HarnessID: "codex-cli", Workspace: "/srv/repo", Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
-		}
-		state.Runs["run-leaf"] = protocol.Run{
-			ID: "run-leaf", InstanceID: "inst-leaf", AllocationID: "alloc-leaf", NodeID: "bunker", Status: "running", CreatedAt: nowText,
-		}
-		return nil
-	})
-	require.NoError(t, err)
-
-	leafCaller := CallerIdentity{
-		Kind:        "run",
-		RunID:       "run-leaf",
-		InstanceID:  "inst-leaf",
-		CanDelegate: false,
-	}
-	claudeCaller := CallerIdentity{
-		Kind:      "orchestrator-client",
-		ClientID:  "claude-client",
-		SessionID: "sess-claude",
-	}
-
-	leafMailbox, err := service.SetMailIdentity(leafCaller, SetMailIdentityInput{Name: "codex345"})
-	require.NoError(t, err)
-	require.Equal(t, "codex345@bunker", leafMailbox.Address)
-
-	_, err = service.SetMailIdentity(leafCaller, SetMailIdentityInput{
-		Address: "claude1234@fabrica",
-		Name:    "hijacked",
-	})
-	assertOperationErrorCode(t, err, "forbidden")
-
-	artifactPayload := []byte("diff --git a/api.go b/api.go\n+func NewEndpoint() {}\n")
-	sum := sha256.Sum256(artifactPayload)
-	digest := hex.EncodeToString(sum[:])
-
-	standaloneArtifactResult, err := service.PostArtifact(leafCaller, PostArtifactInput{
-		Name:      "api.patch",
-		Kind:      "patch",
-		MediaType: "text/x-diff",
-		SizeBytes: int64(len(artifactPayload)),
-		SHA256:    digest,
-		Summary:   "Proposed API endpoint patch",
-	})
-	require.NoError(t, err)
-	standaloneArtifact := standaloneArtifactResult.Artifact
-	require.Empty(t, standaloneArtifact.ThreadID)
-
-	sendResult, err := service.SendMail(leafCaller, SendMailInput{
-		IdempotencyKey: "mail-patch-1",
-		To:             "claude1234@fabrica",
-		Subject:        "Patch ready (token master-secret-token)",
-		Body:           "Please review attached patch; key sk-ant-api03-1234567890abcdef must never appear.",
-		ArtifactIDs:    []string{standaloneArtifact.ID},
-	})
-	require.NoError(t, err)
-	require.False(t, sendResult.Replayed)
-	require.Equal(t, "codex345@bunker", sendResult.Message.FromAddress)
-	require.Equal(t, "claude1234@fabrica", sendResult.Message.ToAddress)
-	require.NotContains(t, sendResult.Message.Subject, "master-secret-token")
-	require.NotContains(t, sendResult.Message.Body, "sk-ant-api03-1234567890abcdef")
-	require.Contains(t, sendResult.Message.Body, protocol.RedactionMarker)
-	require.Equal(t, []string{standaloneArtifact.ID}, sendResult.Message.ArtifactIDs)
-
-	replayedResult, err := service.SendMail(leafCaller, SendMailInput{
-		IdempotencyKey: "mail-patch-1",
-		To:             "claude1234@fabrica",
-		Subject:        "Patch ready (token master-secret-token)",
-		Body:           "Please review attached patch; key sk-ant-api03-1234567890abcdef must never appear.",
-		ArtifactIDs:    []string{standaloneArtifact.ID},
-	})
-	require.NoError(t, err)
-	require.True(t, replayedResult.Replayed)
-	require.Equal(t, sendResult.Message.ID, replayedResult.Message.ID)
-
-	_, err = service.SendMail(leafCaller, SendMailInput{
-		IdempotencyKey: "mail-patch-1",
-		To:             "claude1234@fabrica",
-		Subject:        "Different subject",
-		Body:           "Different body",
-	})
-	assertOperationErrorCode(t, err, "idempotency_conflict")
-
-	_, err = service.ReadMail(leafCaller, ReadMailInput{Address: "claude1234@fabrica"})
-	assertOperationErrorCode(t, err, "forbidden")
-
-	markReadFalse := false
-	peekInbox, err := service.ReadMail(claudeCaller, ReadMailInput{
-		UnreadOnly: true,
-		MarkRead:   &markReadFalse,
-	})
-	require.NoError(t, err)
-	require.Len(t, peekInbox.Messages, 1)
-	require.False(t, peekInbox.Messages[0].Read)
-	require.Equal(t, 1, peekInbox.Mailbox.UnreadCount)
-
-	readInbox, err := service.ReadMail(claudeCaller, ReadMailInput{
-		UnreadOnly: true,
-	})
-	require.NoError(t, err)
-	require.Len(t, readInbox.Messages, 1)
-	require.True(t, readInbox.Messages[0].Read)
-	require.Equal(t, 0, readInbox.Mailbox.UnreadCount)
-
-	sentBox, err := service.ReadMail(leafCaller, ReadMailInput{Box: "sent"})
-	require.NoError(t, err)
-	require.Len(t, sentBox.Messages, 1)
-	require.Equal(t, sendResult.Message.ID, sentBox.Messages[0].ID)
-
-	timedOutWait, err := service.WaitForMail(context.Background(), leafCaller, WaitForMailInput{
-		TimeoutMilliseconds: 40,
-	})
-	require.NoError(t, err)
-	require.True(t, timedOutWait.TimedOut)
-	require.Empty(t, timedOutWait.Messages)
-
-	waitDone := make(chan WaitForMailResult, 1)
-	go func() {
-		waited, waitErr := service.WaitForMail(context.Background(), leafCaller, WaitForMailInput{
-			TimeoutMilliseconds: 3000,
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: "master-secret-token",
 		})
-		if waitErr == nil {
-			waitDone <- waited
+		require.NoError(t, err)
+		defer service.Close()
+
+		_, err = service.RegisterClientMailbox("claude-client", "sess-claude", &protocol.ClientMailRegistration{
+			RequestedName: "claude1234",
+			Host:          "fabrica",
+			Harness:       "claude-code",
+		})
+		require.NoError(t, err)
+
+		nowText := service.nowUTC()
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			state.Nodes["bunker"] = protocol.ComputeNode{
+				ID: "bunker", Name: "bunker", Kind: "remote", Platform: "linux-amd64", Status: "online", LastSeen: nowText, Concurrency: 2,
+			}
+			state.Instances["inst-leaf"] = protocol.AgentInstance{
+				ID: "inst-leaf", Status: "busy", CreatedAt: nowText, UpdatedAt: nowText,
+			}
+			state.Allocations["alloc-leaf"] = protocol.InstanceAllocation{
+				ID: "alloc-leaf", InstanceID: "inst-leaf", NodeID: "bunker", HarnessID: "codex-cli", Workspace: "/srv/repo", Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
+			}
+			state.Runs["run-leaf"] = protocol.Run{
+				ID: "run-leaf", InstanceID: "inst-leaf", AllocationID: "alloc-leaf", NodeID: "bunker", Status: "running", CreatedAt: nowText,
+			}
+			return nil
+		})
+		require.NoError(t, err)
+
+		leafCaller := CallerIdentity{
+			Kind:        "run",
+			RunID:       "run-leaf",
+			InstanceID:  "inst-leaf",
+			CanDelegate: false,
 		}
-	}()
+		claudeCaller := CallerIdentity{
+			Kind:      "orchestrator-client",
+			ClientID:  "claude-client",
+			SessionID: "sess-claude",
+		}
 
-	time.Sleep(30 * time.Millisecond)
-	wakeFalse := false
-	replySent, err := service.SendMail(claudeCaller, SendMailInput{
-		IdempotencyKey: "reply-patch-1",
-		ReplyToID:      sendResult.Message.ID,
-		Body:           "LGTM, go ahead and merge.",
-		Wake:           &wakeFalse,
+		leafMailbox, err := service.SetMailIdentity(leafCaller, SetMailIdentityInput{Name: "codex345"})
+		require.NoError(t, err)
+		require.Equal(t, "codex345@bunker", leafMailbox.Address)
+
+		_, err = service.SetMailIdentity(leafCaller, SetMailIdentityInput{
+			Address: "claude1234@fabrica",
+			Name:    "hijacked",
+		})
+		assertOperationErrorCode(t, err, "forbidden")
+
+		artifactPayload := []byte("diff --git a/api.go b/api.go\n+func NewEndpoint() {}\n")
+		sum := sha256.Sum256(artifactPayload)
+		digest := hex.EncodeToString(sum[:])
+
+		standaloneArtifactResult, err := service.PostArtifact(leafCaller, PostArtifactInput{
+			Name:      "api.patch",
+			Kind:      "patch",
+			MediaType: "text/x-diff",
+			SizeBytes: int64(len(artifactPayload)),
+			SHA256:    digest,
+			Summary:   "Proposed API endpoint patch",
+		})
+		require.NoError(t, err)
+		standaloneArtifact := standaloneArtifactResult.Artifact
+		require.Empty(t, standaloneArtifact.ThreadID)
+
+		sendResult, err := service.SendMail(leafCaller, SendMailInput{
+			IdempotencyKey: "mail-patch-1",
+			To:             "claude1234@fabrica",
+			Subject:        "Patch ready (token master-secret-token)",
+			Body:           "Please review attached patch; key sk-ant-api03-1234567890abcdef must never appear.",
+			ArtifactIDs:    []string{standaloneArtifact.ID},
+		})
+		require.NoError(t, err)
+		require.False(t, sendResult.Replayed)
+		require.Equal(t, "codex345@bunker", sendResult.Message.FromAddress)
+		require.Equal(t, "claude1234@fabrica", sendResult.Message.ToAddress)
+		require.NotContains(t, sendResult.Message.Subject, "master-secret-token")
+		require.NotContains(t, sendResult.Message.Body, "sk-ant-api03-1234567890abcdef")
+		require.Contains(t, sendResult.Message.Body, protocol.RedactionMarker)
+		require.Equal(t, []string{standaloneArtifact.ID}, sendResult.Message.ArtifactIDs)
+
+		replayedResult, err := service.SendMail(leafCaller, SendMailInput{
+			IdempotencyKey: "mail-patch-1",
+			To:             "claude1234@fabrica",
+			Subject:        "Patch ready (token master-secret-token)",
+			Body:           "Please review attached patch; key sk-ant-api03-1234567890abcdef must never appear.",
+			ArtifactIDs:    []string{standaloneArtifact.ID},
+		})
+		require.NoError(t, err)
+		require.True(t, replayedResult.Replayed)
+		require.Equal(t, sendResult.Message.ID, replayedResult.Message.ID)
+
+		_, err = service.SendMail(leafCaller, SendMailInput{
+			IdempotencyKey: "mail-patch-1",
+			To:             "claude1234@fabrica",
+			Subject:        "Different subject",
+			Body:           "Different body",
+		})
+		assertOperationErrorCode(t, err, "idempotency_conflict")
+
+		_, err = service.ReadMail(leafCaller, ReadMailInput{Address: "claude1234@fabrica"})
+		assertOperationErrorCode(t, err, "forbidden")
+
+		markReadFalse := false
+		peekInbox, err := service.ReadMail(claudeCaller, ReadMailInput{
+			UnreadOnly: true,
+			MarkRead:   &markReadFalse,
+		})
+		require.NoError(t, err)
+		require.Len(t, peekInbox.Messages, 1)
+		require.False(t, peekInbox.Messages[0].Read)
+		require.Equal(t, 1, peekInbox.Mailbox.UnreadCount)
+
+		readInbox, err := service.ReadMail(claudeCaller, ReadMailInput{
+			UnreadOnly: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, readInbox.Messages, 1)
+		require.True(t, readInbox.Messages[0].Read)
+		require.Equal(t, 0, readInbox.Mailbox.UnreadCount)
+
+		sentBox, err := service.ReadMail(leafCaller, ReadMailInput{Box: "sent"})
+		require.NoError(t, err)
+		require.Len(t, sentBox.Messages, 1)
+		require.Equal(t, sendResult.Message.ID, sentBox.Messages[0].ID)
+
+		timedOutWait, err := service.WaitForMail(context.Background(), leafCaller, WaitForMailInput{
+			TimeoutMilliseconds: 40,
+		})
+		require.NoError(t, err)
+		require.True(t, timedOutWait.TimedOut)
+		require.Empty(t, timedOutWait.Messages)
+
+		waitDone := make(chan WaitForMailResult, 1)
+		go func() {
+			waited, waitErr := service.WaitForMail(context.Background(), leafCaller, WaitForMailInput{
+				TimeoutMilliseconds: 3000,
+			})
+			if waitErr == nil {
+				waitDone <- waited
+			}
+		}()
+
+		synctest.Wait()
+		wakeFalse := false
+		replySent, err := service.SendMail(claudeCaller, SendMailInput{
+			IdempotencyKey: "reply-patch-1",
+			ReplyToID:      sendResult.Message.ID,
+			Body:           "LGTM, go ahead and merge.",
+			Wake:           &wakeFalse,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "codex345@bunker", replySent.Message.ToAddress)
+		require.True(t, strings.HasPrefix(replySent.Message.Subject, "Re: "))
+
+		select {
+		case waited := <-waitDone:
+			require.False(t, waited.TimedOut)
+			require.Len(t, waited.Messages, 1)
+			require.Equal(t, replySent.Message.ID, waited.Messages[0].ID)
+			require.Equal(t, "LGTM, go ahead and merge.", waited.Messages[0].Body)
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "timed out waiting for WaitForMail to wake on incoming reply")
+		}
+
+		httpServer := newInMemoryServer(t, service.Handler())
+		defer httpServer.Close()
+
+		unauthorizedRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/mail/agents", nil)
+		require.NoError(t, err)
+		unauthorizedResponse, err := httpServer.Client().Do(unauthorizedRequest)
+		require.NoError(t, err)
+		_ = unauthorizedResponse.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, unauthorizedResponse.StatusCode)
+
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/mail/agents", nil)
+		require.NoError(t, err)
+		request.Header.Set("Authorization", "Bearer master-secret-token")
+		authorizedResponse, err := httpServer.Client().Do(request)
+		require.NoError(t, err)
+		defer authorizedResponse.Body.Close()
+		require.Equal(t, http.StatusOK, authorizedResponse.StatusCode)
+
+		var listed ListMailboxesResult
+		require.NoError(t, json.NewDecoder(authorizedResponse.Body).Decode(&listed))
+		require.Len(t, listed.Mailboxes, 2)
+
+		postBody, err := json.Marshal(SendMailInput{
+			IdempotencyKey: "http-op-mail-1",
+			To:             "claude1234@fabrica",
+			Subject:        "Operator ping",
+			Body:           "Status check from HTTP API",
+		})
+		require.NoError(t, err)
+		postRequest, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL+"/api/mail/messages", bytes.NewReader(postBody))
+		require.NoError(t, err)
+		postRequest.Header.Set("Authorization", "Bearer master-secret-token")
+		postRequest.Header.Set("Content-Type", "application/json")
+		postResponse, err := httpServer.Client().Do(postRequest)
+		require.NoError(t, err)
+		defer postResponse.Body.Close()
+		require.Equal(t, http.StatusCreated, postResponse.StatusCode)
 	})
-	require.NoError(t, err)
-	require.Equal(t, "codex345@bunker", replySent.Message.ToAddress)
-	require.True(t, strings.HasPrefix(replySent.Message.Subject, "Re: "))
-
-	select {
-	case waited := <-waitDone:
-		require.False(t, waited.TimedOut)
-		require.Len(t, waited.Messages, 1)
-		require.Equal(t, replySent.Message.ID, waited.Messages[0].ID)
-		require.Equal(t, "LGTM, go ahead and merge.", waited.Messages[0].Body)
-	case <-time.After(3 * time.Second):
-		require.FailNow(t, "timed out waiting for WaitForMail to wake on incoming reply")
-	}
-
-	httpServer := httptest.NewServer(service.Handler())
-	defer httpServer.Close()
-
-	unauthorizedRequest, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/mail/agents", nil)
-	require.NoError(t, err)
-	unauthorizedResponse, err := http.DefaultClient.Do(unauthorizedRequest)
-	require.NoError(t, err)
-	_ = unauthorizedResponse.Body.Close()
-	require.Equal(t, http.StatusUnauthorized, unauthorizedResponse.StatusCode)
-
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, httpServer.URL+"/api/mail/agents", nil)
-	require.NoError(t, err)
-	request.Header.Set("Authorization", "Bearer master-secret-token")
-	authorizedResponse, err := http.DefaultClient.Do(request)
-	require.NoError(t, err)
-	defer authorizedResponse.Body.Close()
-	require.Equal(t, http.StatusOK, authorizedResponse.StatusCode)
-
-	var listed ListMailboxesResult
-	require.NoError(t, json.NewDecoder(authorizedResponse.Body).Decode(&listed))
-	require.Len(t, listed.Mailboxes, 2)
-
-	postBody, err := json.Marshal(SendMailInput{
-		IdempotencyKey: "http-op-mail-1",
-		To:             "claude1234@fabrica",
-		Subject:        "Operator ping",
-		Body:           "Status check from HTTP API",
-	})
-	require.NoError(t, err)
-	postRequest, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL+"/api/mail/messages", bytes.NewReader(postBody))
-	require.NoError(t, err)
-	postRequest.Header.Set("Authorization", "Bearer master-secret-token")
-	postRequest.Header.Set("Content-Type", "application/json")
-	postResponse, err := http.DefaultClient.Do(postRequest)
-	require.NoError(t, err)
-	defer postResponse.Body.Close()
-	require.Equal(t, http.StatusCreated, postResponse.StatusCode)
 }
 
 func TestAgentMailInstanceWakeSchedulingSessionResumeAndBusyFlush(t *testing.T) {

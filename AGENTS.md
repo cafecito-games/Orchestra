@@ -6,7 +6,7 @@
 
 ## Build, Test, and Development Commands
 
-The project requires Go 1.26+, golangci-lint (v2), Node.js/npm (when modifying `web/`), and optionally [Task](https://taskfile.dev/).
+The project requires Go 1.27+, golangci-lint (v2), Node.js/npm (when modifying `web/`), and optionally [Task](https://taskfile.dev/).
 
 - `task build`: compile the local, CGo-free binary to `bin/orchestra`.
 - `task web:build`: install frontend dependencies and compile `web/` into `internal/webui/static/` (required whenever `web/` changes).

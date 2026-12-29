@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -233,104 +234,106 @@ func TestRoomOptimisticSequenceConcurrencyAndIdempotency(t *testing.T) {
 }
 
 func TestLabelFilteringAcrossThreadsRoomsAndWaitForActivity(t *testing.T) {
-	service := newLabelTestService(t)
-	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord", SessionID: "sess"}
-	_, err := service.RegisterClientMailbox(caller.ClientID, caller.SessionID, &protocol.ClientMailRegistration{
-		RequestedName: "coord",
-		Host:          "localhost",
-	})
-	require.NoError(t, err)
-
-	threadA, _, err := service.CreateThread(caller, CreateThreadInput{
-		Title:  "Thread A",
-		Labels: map[string]string{"stage": "draft", "team": "core"},
-	})
-	require.NoError(t, err)
-	threadB, _, err := service.CreateThread(caller, CreateThreadInput{
-		Title:  "Thread B",
-		Labels: map[string]string{"stage": "review", "team": "core"},
-	})
-	require.NoError(t, err)
-	_, _, err = service.CreateThread(caller, CreateThreadInput{
-		Title:  "Thread C",
-		Labels: map[string]string{"stage": "done", "team": "ui"},
-	})
-	require.NoError(t, err)
-
-	// ListThreads filter: alternation + conjunction.
-	matchedThreads, err := service.ListThreads(ListThreadsInput{
-		Labels: []string{"team=core", "stage=draft|review"},
-	})
-	require.NoError(t, err)
-	require.Len(t, matchedThreads, 2)
-	matchedIDs := []string{matchedThreads[0].ID, matchedThreads[1].ID}
-	assert.ElementsMatch(t, []string{threadA.ID, threadB.ID}, matchedIDs)
-
-	// ReadRoom label filtering.
-	_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
-		ThreadID:       threadA.ID,
-		IdempotencyKey: "rm-1",
-		Kind:           "finding",
-		Body:           "Draft finding",
-		Labels:         map[string]string{"stage": "draft", "verdict": "pending"},
-	})
-	require.NoError(t, err)
-	_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
-		ThreadID:       threadA.ID,
-		IdempotencyKey: "rm-2",
-		Kind:           "decision",
-		Body:           "Approved decision",
-		Labels:         map[string]string{"stage": "review", "verdict": "approved"},
-	})
-	require.NoError(t, err)
-
-	roomFiltered, err := service.ReadRoom(caller, ReadRoomInput{
-		ThreadID: threadA.ID,
-		Labels:   []string{"verdict=approved|rejected", "stage"},
-	})
-	require.NoError(t, err)
-	require.Len(t, roomFiltered.Messages, 1)
-	assert.Equal(t, "Approved decision", roomFiltered.Messages[0].Body)
-
-	// WaitForActivity label filtering ignores non-matching room message and wakes on matching one.
-	afterSeq := int64(2)
-	waitDone := make(chan WaitForActivityResult, 1)
-	go func() {
-		res, waitErr := service.WaitForActivity(t.Context(), caller, WaitForActivityInput{
-			ThreadID:            threadA.ID,
-			AfterRoomSequence:   &afterSeq,
-			Labels:              []string{"verdict=approved"},
-			TimeoutMilliseconds: 3000,
+	synctest.Test(t, func(t *testing.T) {
+		service := newLabelTestService(t)
+		caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord", SessionID: "sess"}
+		_, err := service.RegisterClientMailbox(caller.ClientID, caller.SessionID, &protocol.ClientMailRegistration{
+			RequestedName: "coord",
+			Host:          "localhost",
 		})
-		if waitErr == nil {
-			waitDone <- res
+		require.NoError(t, err)
+
+		threadA, _, err := service.CreateThread(caller, CreateThreadInput{
+			Title:  "Thread A",
+			Labels: map[string]string{"stage": "draft", "team": "core"},
+		})
+		require.NoError(t, err)
+		threadB, _, err := service.CreateThread(caller, CreateThreadInput{
+			Title:  "Thread B",
+			Labels: map[string]string{"stage": "review", "team": "core"},
+		})
+		require.NoError(t, err)
+		_, _, err = service.CreateThread(caller, CreateThreadInput{
+			Title:  "Thread C",
+			Labels: map[string]string{"stage": "done", "team": "ui"},
+		})
+		require.NoError(t, err)
+
+		// ListThreads filter: alternation + conjunction.
+		matchedThreads, err := service.ListThreads(ListThreadsInput{
+			Labels: []string{"team=core", "stage=draft|review"},
+		})
+		require.NoError(t, err)
+		require.Len(t, matchedThreads, 2)
+		matchedIDs := []string{matchedThreads[0].ID, matchedThreads[1].ID}
+		assert.ElementsMatch(t, []string{threadA.ID, threadB.ID}, matchedIDs)
+
+		// ReadRoom label filtering.
+		_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
+			ThreadID:       threadA.ID,
+			IdempotencyKey: "rm-1",
+			Kind:           "finding",
+			Body:           "Draft finding",
+			Labels:         map[string]string{"stage": "draft", "verdict": "pending"},
+		})
+		require.NoError(t, err)
+		_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
+			ThreadID:       threadA.ID,
+			IdempotencyKey: "rm-2",
+			Kind:           "decision",
+			Body:           "Approved decision",
+			Labels:         map[string]string{"stage": "review", "verdict": "approved"},
+		})
+		require.NoError(t, err)
+
+		roomFiltered, err := service.ReadRoom(caller, ReadRoomInput{
+			ThreadID: threadA.ID,
+			Labels:   []string{"verdict=approved|rejected", "stage"},
+		})
+		require.NoError(t, err)
+		require.Len(t, roomFiltered.Messages, 1)
+		assert.Equal(t, "Approved decision", roomFiltered.Messages[0].Body)
+
+		// WaitForActivity label filtering ignores non-matching room message and wakes on matching one.
+		afterSeq := int64(2)
+		waitDone := make(chan WaitForActivityResult, 1)
+		go func() {
+			res, waitErr := service.WaitForActivity(t.Context(), caller, WaitForActivityInput{
+				ThreadID:            threadA.ID,
+				AfterRoomSequence:   &afterSeq,
+				Labels:              []string{"verdict=approved"},
+				TimeoutMilliseconds: 3000,
+			})
+			if waitErr == nil {
+				waitDone <- res
+			}
+		}()
+
+		synctest.Wait()
+		_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
+			ThreadID:       threadA.ID,
+			IdempotencyKey: "rm-3",
+			Kind:           "finding",
+			Body:           "Not matching",
+			Labels:         map[string]string{"verdict": "pending"},
+		})
+		require.NoError(t, err)
+		synctest.Wait()
+		_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
+			ThreadID:       threadA.ID,
+			IdempotencyKey: "rm-4",
+			Kind:           "decision",
+			Body:           "Matching approved message",
+			Labels:         map[string]string{"verdict": "approved"},
+		})
+		require.NoError(t, err)
+
+		select {
+		case res := <-waitDone:
+			require.Len(t, res.RoomMessages, 1)
+			assert.Equal(t, "Matching approved message", res.RoomMessages[0].Body)
+		case <-time.After(3 * time.Second):
+			t.Fatal("wait_for_activity did not wake on matching labeled room message")
 		}
-	}()
-
-	time.Sleep(80 * time.Millisecond)
-	_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
-		ThreadID:       threadA.ID,
-		IdempotencyKey: "rm-3",
-		Kind:           "finding",
-		Body:           "Not matching",
-		Labels:         map[string]string{"verdict": "pending"},
 	})
-	require.NoError(t, err)
-	time.Sleep(80 * time.Millisecond)
-	_, err = service.PostRoomMessage(caller, PostRoomMessageInput{
-		ThreadID:       threadA.ID,
-		IdempotencyKey: "rm-4",
-		Kind:           "decision",
-		Body:           "Matching approved message",
-		Labels:         map[string]string{"verdict": "approved"},
-	})
-	require.NoError(t, err)
-
-	select {
-	case res := <-waitDone:
-		require.Len(t, res.RoomMessages, 1)
-		assert.Equal(t, "Matching approved message", res.RoomMessages[0].Body)
-	case <-time.After(3 * time.Second):
-		t.Fatal("wait_for_activity did not wake on matching labeled room message")
-	}
 }

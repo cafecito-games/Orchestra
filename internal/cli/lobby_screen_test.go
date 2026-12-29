@@ -21,7 +21,7 @@ import (
 
 func TestLobbyScreenControls(t *testing.T) {
 	m := lobbyScreen{
-		terminalDisplay: terminalDisplay{width: 90, height: 20},
+		width: 90, height: 20,
 		messages: []protocol.RoomMessage{
 			{Sequence: 1, Kind: "presence", Body: "alpha joined"},
 			{Sequence: 2, Kind: "question", Channel: "dev", Author: protocol.RoomAuthor{Kind: "task", Handle: "alpha"}, Body: "Ship today?", Pinned: true},
@@ -75,7 +75,7 @@ func TestLobbyScreenControls(t *testing.T) {
 }
 
 func TestLobbyScreenScrollbackAndResize(t *testing.T) {
-	m := lobbyScreen{terminalDisplay: terminalDisplay{width: 80, height: 10}, compact: true}
+	m := lobbyScreen{width: 80, height: 10, compact: true}
 	m.Update(lobbyBatch{messages: []protocol.RoomMessage{{Sequence: 1, Body: "first"}}})
 	m.navigate("home")
 	batch := make([]protocol.RoomMessage, lobbyScrollback+5)
