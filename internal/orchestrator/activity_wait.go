@@ -44,6 +44,9 @@ func (service *Service) WaitForActivity(
 	caller CallerIdentity,
 	input WaitForActivityInput,
 ) (WaitForActivityResult, error) {
+	if caller.Observer {
+		return WaitForActivityResult{}, observerForbiddenError("call wait_for_activity")
+	}
 	if err := requireScopeOperation(caller, protocol.AccessOpRead); err != nil {
 		return WaitForActivityResult{}, err
 	}

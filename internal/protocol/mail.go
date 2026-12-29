@@ -175,6 +175,7 @@ type ClientMailRegistration struct {
 	Workspace      string `json:"workspace,omitempty"`
 	Repository     string `json:"repository,omitempty"`
 	Branch         string `json:"branch,omitempty"`
+	Observer       bool   `json:"observer,omitempty"`
 	PushCapable    bool   `json:"pushCapable,omitempty"`
 	CheckpointHook bool   `json:"checkpointHook,omitempty"`
 	ProcessID      int    `json:"processId,omitempty"`

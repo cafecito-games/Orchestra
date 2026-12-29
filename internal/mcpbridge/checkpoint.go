@@ -129,7 +129,7 @@ func (bridge *Bridge) checkpointTimeout() time.Duration {
 }
 
 func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if request == nil || request.Params == nil || operationContext.Err() != nil {
+	if bridge.configuration.Observer || request == nil || request.Params == nil || operationContext.Err() != nil {
 		return emptyCheckpointToolResult(), nil
 	}
 	client, event, isSubagent, valid := validateInboxCheckpointCall(request.Params.Arguments, request.Params.Meta)
@@ -194,7 +194,7 @@ func (bridge *Bridge) evaluateCheckpointHook(
 	onRetract func(protocol.ClientMailRegistration),
 	formatHint func(text string) (string, bool),
 ) (string, bool) {
-	if operationContext.Err() != nil {
+	if bridge.configuration.Observer || operationContext.Err() != nil {
 		return "", false
 	}
 

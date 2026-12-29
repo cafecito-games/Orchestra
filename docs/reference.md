@@ -89,4 +89,6 @@ Each worker run receives an isolated `127.0.0.1` Streamable HTTP MCP server expo
 | `--token` | `ORCHESTRA_TOKEN` | Shared bearer token override (auto-discovered via `connection.json` if omitted) |
 | `--connection-file` | `ORCHESTRA_CONNECTION_FILE` | Local discovery file path (`none` to disable) |
 | `--name`, `--host` | `ORCHESTRA_MAIL_NAME`, `ORCHESTRA_MAIL_HOST` | Optional Agent Mail handle and host override (`<name>@<host>`) |
+| `--observer` | `ORCHESTRA_OBSERVER` | Connect in read-only observer mode without registering a mailbox, pool handle, lobby presence, or branch announcements |
 | `--client-id` | `ORCHESTRA_CLIENT_ID` | Stable client identifier across bridge restarts |
+| `--tls-ca`, `--tls-insecure` | `ORCHESTRA_TLS_CA`, `ORCHESTRA_TLS_INSECURE` | Custom CA bundle path or TLS verification skip |

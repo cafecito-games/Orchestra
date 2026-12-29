@@ -195,7 +195,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 		limit = protocol.MaximumRoomReadLimit
 	}
 
-	if protocol.IsLobbyThreadID(threadID) && (caller.Kind == "orchestrator-client" || caller.Kind == "run") {
+	if protocol.IsLobbyThreadID(threadID) && !caller.Observer && (caller.Kind == "orchestrator-client" || caller.Kind == "run") {
 		return service.readLobbyRoomForMember(caller, input, readChannel, labelFilters, limit)
 	}
 
@@ -321,7 +321,7 @@ func (service *Service) ReadRoom(caller CallerIdentity, input ReadRoomInput) (Re
 					result.LastReadSequence = lastRead
 				}
 			}
-		} else if caller.ClientID != "" {
+		} else if !caller.Observer && caller.ClientID != "" {
 			if attachment, attached := state.ActiveAttachmentForThread(threadID); attached && attachment.ClientID == caller.ClientID {
 				skippedUnread := readChannel != "" && readChannel != protocol.AllRoomChannels &&
 					hasOtherChannelRoomMessageBetween(allMessages, readChannel, attachment.LastReadRoomSequence, throughSequence)
@@ -530,6 +530,9 @@ func (service *Service) readLobbyRoomForMember(
 }
 
 func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMessageInput) (PostRoomMessageResult, error) {
+	if caller.Observer {
+		return PostRoomMessageResult{}, observerForbiddenError("call post_room_message")
+	}
 	threadID := strings.TrimSpace(input.ThreadID)
 	if caller.Kind == "run" {
 		if caller.RunID == "" || caller.ThreadID == "" {
@@ -916,7 +919,7 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 					state.Instances[callerInstance.ID] = callerInstance
 				}
 			}
-		} else if caller.ClientID != "" {
+		} else if !caller.Observer && caller.ClientID != "" {
 			if attachment, attached := state.ActiveAttachmentForThread(threadID); attached && attachment.ClientID == caller.ClientID {
 				if attachment.LastReadRoomSequence == nextSequence-1 {
 					attachment.LastReadRoomSequence = nextSequence
@@ -1167,6 +1170,9 @@ func (service *Service) PostRoomMessage(caller CallerIdentity, input PostRoomMes
 }
 
 func (service *Service) NudgeRoom(caller CallerIdentity, input NudgeRoomInput) (NudgeRoomResult, error) {
+	if caller.Observer {
+		return NudgeRoomResult{}, observerForbiddenError("call nudge_room")
+	}
 	if caller.Kind == "run" {
 		return NudgeRoomResult{}, forbiddenError("nudge_room is only available to orchestrator and operator callers")
 	}

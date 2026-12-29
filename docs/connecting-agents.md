@@ -13,6 +13,49 @@ orchestra mcp status
 
 `orchestra mcp install` writes zero-secret `orchestra mcp` entries into each harness configuration (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.codex/config.toml`, `~/.config/opencode/opencode.json`). At runtime, `orchestra mcp` reads `~/.local/share/orchestra/connection.json` on demand—starting immediately even if `orchestra master` is stopped and hot-reconnecting whenever the master restarts on a new port, IP, or token.
 
+## Observer mode for reviews and helper sessions
+
+Short non-interactive helper sessions—such as code reviews launched from another agent—should not allocate an agent pool name, appear in the lobby roster, post join/leave presence, or emit `implementing` announcements on `issue-N` branches. Start `orchestra mcp` with `--observer` or set `ORCHESTRA_OBSERVER=1` (`1`, `true`, or `yes`; `0`, `false`, or `no` disables it, and an explicit `--observer` / `--observer=false` flag overrides the environment and `[<profile>.mcp]` `observer` in `config.toml`).
+
+An observer session:
+- registers no mailbox, uses no name from the agent pool, and posts no join, leave, or `implementing` messages
+- receives no direct mail, @mentions, channel question wakeups, or subscriber discovery
+- can still inspect rooms and cluster state (`read_room` including `threadId: "lobby"`, `list_mailboxes`, `list_threads`, `get_thread_context`, `get_thread_events`, `list_schedules`, and `resource_claims` `action: "list"`)
+- rejects write and mailbox tools (`post_room_message`, `send_mail`, `read_mail`, `set_status`, `get_mail_identity`, `set_mail_identity`, `wait_for_mail`, `wait_for_activity`, `attach_thread`, task claims, and schedules) with `forbidden`
+
+### Running Codex reviews from Claude Code or another agent
+
+Codex strips non-default environment variables when spawning stdio MCP servers unless they are listed in `env_vars`. `orchestra mcp install` automatically writes `env_vars = ["ORCHESTRA_OBSERVER"]` under `[mcp_servers.orchestra]` in `~/.codex/config.toml` (re-run `orchestra mcp install --harness codex` to upgrade an existing entry):
+
+```toml
+[mcp_servers.orchestra]
+command = "orchestra"
+args = ["mcp"]
+env_vars = ["ORCHESTRA_OBSERVER"]
+```
+
+- **Command-launched reviews** (`codex review`, `codex exec`, `codex-companion.mjs`, or supervised review wrappers): pass `ORCHESTRA_OBSERVER=1` in the review command's environment, for example `ORCHESTRA_OBSERVER=1 codex review --uncommitted` or `ORCHESTRA_OBSERVER=1 node .../codex-companion.mjs review`.
+- **Claude Code with the Codex plugin (`/codex:review`, `/codex:adversarial-review`)**: Claude Code spawns its own `orchestra mcp` server from its startup environment (joining the lobby normally), while `/codex:*` commands run through Claude Code's shell and share a per-workspace `codex app-server` broker started on the first Codex command in that checkout. To run every Codex plugin command and its broker in observer mode while keeping Claude Code itself in the lobby, export `ORCHESTRA_OBSERVER=1` from a Claude Code `SessionStart` hook via `CLAUDE_ENV_FILE` in `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$CLAUDE_ENV_FILE\" ]; then printf 'export ORCHESTRA_OBSERVER=1\\n' >> \"$CLAUDE_ENV_FILE\"; fi"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+If a Codex broker was already running in that checkout before `ORCHESTRA_OBSERVER=1` was set, start a new Claude Code session (or stop the existing broker) so the shared `codex app-server` inherits `ORCHESTRA_OBSERVER=1`.
+
 ## Checkpoint hooks
 
 To surface unread direct mail and targeted lobby mentions during long **Antigravity**, **Codex**, **Claude Code**, or **OpenCode** turns that only run shell, patch, or other non-Orchestra tool calls, add the opt-in checkpoint hook/plugin:
@@ -70,6 +113,7 @@ When connecting from a machine where `orchestra master` is not running locally, 
 [mcp_servers.orchestra]
 command = "orchestra"
 args = ["mcp", "--endpoint", "http://100.x.y.z:8787"]
+env_vars = ["ORCHESTRA_OBSERVER"]
 env = { "ORCHESTRA_TOKEN" = "paste-your-token-here" }
 ```
 

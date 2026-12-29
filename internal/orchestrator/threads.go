@@ -100,6 +100,9 @@ func (service *Service) CreateThread(
 	caller CallerIdentity,
 	input CreateThreadInput,
 ) (protocol.Thread, *protocol.ThreadAttachment, error) {
+	if caller.Observer {
+		return protocol.Thread{}, nil, observerForbiddenError("call create_thread")
+	}
 	if caller.Scope != nil {
 		if err := requireScopeOperation(caller, protocol.AccessOpDelegate); err != nil {
 			return protocol.Thread{}, nil, err
@@ -240,6 +243,9 @@ func (service *Service) AttachThread(
 	caller CallerIdentity,
 	input AttachThreadInput,
 ) (protocol.ThreadAttachment, string, error) {
+	if caller.Observer {
+		return protocol.ThreadAttachment{}, "", observerForbiddenError("call attach_thread")
+	}
 	threadID := strings.TrimSpace(input.ThreadID)
 	if !protocol.IsIdentifier(threadID) {
 		return protocol.ThreadAttachment{}, "", invalidRequest("threadId is required")
@@ -335,6 +341,9 @@ func (service *Service) AttachThread(
 }
 
 func (service *Service) DetachThread(caller CallerIdentity, input DetachThreadInput) (bool, error) {
+	if caller.Observer {
+		return false, observerForbiddenError("call detach_thread")
+	}
 	if !protocol.IsIdentifier(input.ThreadID) {
 		return false, invalidRequest("threadId is required")
 	}
@@ -363,6 +372,9 @@ func (service *Service) DetachThread(caller CallerIdentity, input DetachThreadIn
 }
 
 func (service *Service) UpdateThread(caller CallerIdentity, input UpdateThreadInput) (protocol.Thread, error) {
+	if caller.Observer {
+		return protocol.Thread{}, observerForbiddenError("call update_thread")
+	}
 	threadID := strings.TrimSpace(input.ThreadID)
 	if threadID == "" && caller.Kind == "run" {
 		threadID = caller.ThreadID

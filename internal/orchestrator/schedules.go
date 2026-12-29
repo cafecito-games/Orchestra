@@ -65,6 +65,9 @@ func scheduleCreatorKey(caller CallerIdentity) string {
 }
 
 func (service *Service) ScheduleMessage(caller CallerIdentity, input ScheduleMessageInput) (ScheduleMessageResult, error) {
+	if caller.Observer {
+		return ScheduleMessageResult{}, observerForbiddenError("call schedule_message")
+	}
 	if err := requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
 		return ScheduleMessageResult{}, err
 	}
@@ -403,6 +406,9 @@ func (service *Service) ListSchedules(caller CallerIdentity, input ListSchedules
 }
 
 func (service *Service) CancelSchedule(caller CallerIdentity, input CancelScheduleInput) (protocol.ScheduledMessage, error) {
+	if caller.Observer {
+		return protocol.ScheduledMessage{}, observerForbiddenError("call cancel_schedule")
+	}
 	if err := requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
 		return protocol.ScheduledMessage{}, err
 	}

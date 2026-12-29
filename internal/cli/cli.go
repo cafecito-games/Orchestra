@@ -617,6 +617,7 @@ Bridge Flags (stdio MCP server):
   --client-id string        Stable orchestrator client identifier (env ORCHESTRA_CLIENT_ID)
   --name string             Optional agent mail handle, e.g. "auth-api" (env ORCHESTRA_MAIL_NAME)
   --host string             Optional agent mail host override (defaults to local hostname, env ORCHESTRA_MAIL_HOST)
+  --observer                Connect in read-only observer mode without registering a mailbox or lobby presence (env ORCHESTRA_OBSERVER)
   --tls-ca string           CA certificate PEM path for https:// and wss:// (env ORCHESTRA_TLS_CA)
   --tls-insecure            Skip TLS certificate verification (env ORCHESTRA_TLS_INSECURE)
 `)

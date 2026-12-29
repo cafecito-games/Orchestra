@@ -774,6 +774,7 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	)
 	var registerInitializedSession func(sessionID string, binding mcpSessionBinding)
 	var abortInitializedSession func(sessionID string)
+	var observerSessions sync.Map
 	protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			result, err := next(operationContext, method, request)
@@ -804,12 +805,18 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 				clientID := sessionID
 				requestedName := ""
 				requestedHost := ""
+				observerMode := false
 				if extra := request.GetExtra(); extra != nil && extra.Header != nil {
 					if headerClient := strings.TrimSpace(extra.Header.Get("X-Orchestra-Client-Id")); protocol.IsIdentifier(headerClient) {
 						clientID = headerClient
 					}
 					requestedName = strings.TrimSpace(extra.Header.Get("X-Orchestra-Mail-Name"))
 					requestedHost = strings.TrimSpace(extra.Header.Get("X-Orchestra-Mail-Host"))
+					observerMode = parseObserverHeader(extra.Header.Get("X-Orchestra-Observer"))
+				}
+				if observerMode {
+					observerSessions.Store(sessionID, true)
+					return result, err
 				}
 				harnessName := ""
 				if initializeParameters, ok := request.GetParams().(*mcp.InitializeParams); ok && initializeParameters != nil && initializeParameters.ClientInfo != nil {
@@ -837,6 +844,9 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			caller, callerErr := callerFromMCPRequest(operationContext, request)
 			if callerErr != nil {
 				return orchestratorMCPResult(nil, callerErr), nil
+			}
+			if _, isObserver := observerSessions.Load(caller.SessionID); isObserver {
+				caller.Observer = true
 			}
 			resultBytes, err := service.ExecuteOrchestratorTool(
 				operationContext,
@@ -1168,16 +1178,18 @@ func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToo
 	}
 	var requestHeader http.Header
 	clientID := ""
+	observerMode := false
 	if request.Extra != nil {
 		requestHeader = request.Extra.Header
 		if requestHeader != nil {
 			clientID = strings.TrimSpace(requestHeader.Get("X-Orchestra-Client-Id"))
+			observerMode = parseObserverHeader(requestHeader.Get("X-Orchestra-Observer"))
 		}
 	}
 	if !protocol.IsIdentifier(clientID) {
 		clientID = sessionID
 	}
-	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: clientID, SessionID: sessionID}
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: clientID, SessionID: sessionID, Observer: observerMode}
 	if auth, ok := authContextFromContext(operationContext); ok {
 		effectiveAuth, err := effectiveMCPAuthContext(auth, requestHeader)
 		if err != nil {
@@ -1246,6 +1258,9 @@ func (service *Service) ExecuteOrchestratorTool(
 	}
 	if service.mode == ServiceModeRelay && !protocol.IsRelayToolName(toolName) {
 		return nil, forbiddenError(fmt.Sprintf("tool %q is unavailable in relay mode", toolName))
+	}
+	if err := checkObserverToolAllowed(caller, toolName, rawArguments); err != nil {
+		return nil, err
 	}
 
 	var responseValue any

@@ -98,6 +98,7 @@ type orchestratorClientSession struct {
 	contracts  contractStream
 	clientID   string
 	sessionID  string
+	observer   bool
 	grantID    string
 	scope      *protocol.AccessGrantScope
 	connection *websocket.Conn
@@ -741,6 +742,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 	session := &orchestratorClientSession{
 		clientID:   clientID,
 		sessionID:  sessionID,
+		observer:   isObserverRegistration(registration),
 		grantID:    sessionGrantID,
 		scope:      sessionScope,
 		connection: connection,
@@ -765,12 +767,15 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		}
 		service.clientsMutex.Unlock()
 		if removedCurrent {
-			service.DisconnectClientMailbox(sessionID)
+			if !session.observer {
+				service.DisconnectClientMailbox(sessionID)
+			}
 			service.logger.Info(
 				"client",
 				"disconnected",
 				activitylog.String("client", clientID),
 				activitylog.String("session", sessionID),
+				activitylog.Bool("observer", session.observer),
 			)
 		}
 		_ = connection.Close(websocket.StatusNormalClosure, "closed")
@@ -778,9 +783,11 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 
 	var mailboxPointer *protocol.AgentMailbox
 	mailboxAddress := ""
-	if registeredMailbox, regErr := service.RegisterClientMailbox(clientID, sessionID, registration.Mail); regErr == nil {
-		mailboxPointer = &registeredMailbox
-		mailboxAddress = registeredMailbox.Address
+	if !session.observer {
+		if registeredMailbox, regErr := service.RegisterClientMailbox(clientID, sessionID, registration.Mail); regErr == nil {
+			mailboxPointer = &registeredMailbox
+			mailboxAddress = registeredMailbox.Address
+		}
 	}
 
 	welcome := protocol.OrchestratorServerMessage{
@@ -794,10 +801,11 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 			protocol.ServerCapabilityInboxCheckpoint,
 			protocol.ServerCapabilitySessionStatus,
 			protocol.ServerCapabilityStatusIssueClaim,
+			protocol.ServerCapabilityObserver,
 		},
 		At: service.nowUTC(),
 	}
-	if registration.ContractWatches != nil {
+	if registration.ContractWatches != nil && !session.observer {
 		err = service.sendContractUpdate(sessionContext, session, registration, welcome)
 	} else {
 		err = session.send(sessionContext, welcome)
@@ -821,12 +829,14 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		activitylog.String("client", clientID),
 		activitylog.String("harness", harnessLabel),
 		activitylog.String("mail", mailboxAddress),
+		activitylog.Bool("observer", session.observer),
 	)
 
 	caller := CallerIdentity{
 		Kind:      "orchestrator-client",
 		ClientID:  clientID,
 		SessionID: sessionID,
+		Observer:  session.observer,
 	}
 	if auth, ok := authContextFromContext(requestContext); ok {
 		caller = callerWithAuthContext(caller, auth)
@@ -892,12 +902,16 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 				_ = session.send(sessionContext, response)
 			}
 		case "mail.identify":
-			identifiedMailbox, identifyErr := service.RegisterClientMailbox(clientID, sessionID, message.Mail)
 			response := protocol.OrchestratorServerMessage{
 				Type:      "mail.identified",
 				RequestID: message.RequestID,
 				At:        service.nowUTC(),
 			}
+			if session.observer {
+				_ = session.send(sessionContext, response)
+				continue
+			}
+			identifiedMailbox, identifyErr := service.RegisterClientMailbox(clientID, sessionID, message.Mail)
 			if identifyErr != nil {
 				response.Error = toHubRPCError(identifyErr)
 			} else {
@@ -922,6 +936,15 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 			}
 		case "tool.call":
 			if message.Tool == "watch_contract" {
+				if session.observer {
+					_ = session.send(sessionContext, protocol.OrchestratorServerMessage{
+						Type:      "tool.result",
+						RequestID: message.RequestID,
+						Error:     toHubRPCError(observerForbiddenError("call watch_contract")),
+						At:        service.nowUTC(),
+					})
+					continue
+				}
 				if err := service.sendContractUpdate(sessionContext, session, message, protocol.OrchestratorServerMessage{Type: "tool.result", RequestID: message.RequestID, At: service.nowUTC()}); err != nil {
 					return
 				}

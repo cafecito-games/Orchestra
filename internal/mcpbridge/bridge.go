@@ -52,6 +52,7 @@ type Configuration struct {
 	ClientID                 string
 	MailName                 string
 	MailHost                 string
+	Observer                 bool
 	Workspace                string
 	ProcessID                int
 	BridgePID                int
@@ -90,6 +91,8 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 	defaultMailName := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_MAIL_NAME", "ORCHESTRA_AGENT_NAME")
 	defaultMailHost := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_MAIL_HOST")
+	environmentObserverRaw := firstEnvironmentValue(lookupEnvironment, ObserverEnvironmentVariable)
+	defaultObserver, environmentObserverErr := ParseObserverValue(environmentObserverRaw)
 
 	defaultTLSCACert := environmentTLSCACert
 	defaultTLSInsecure := environmentTLSInsecureRaw == "1" || strings.EqualFold(environmentTLSInsecureRaw, "true")
@@ -119,6 +122,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet.StringVar(&configuration.ClientID, "client-id", defaultClientID, "Stable orchestrator client identifier")
 	flagSet.StringVar(&configuration.MailName, "name", defaultMailName, "Optional agent mail handle (for example \"auth-api\")")
 	flagSet.StringVar(&configuration.MailHost, "host", defaultMailHost, "Optional agent mail host override (defaults to local hostname)")
+	flagSet.BoolVar(&configuration.Observer, "observer", defaultObserver, "Connect in read-only observer mode without registering a mailbox or lobby presence")
 	flagSet.StringVar(&tlsCACert, "tls-ca", defaultTLSCACert, "Optional CA certificate PEM path for wss:// / https://")
 	flagSet.BoolVar(&tlsInsecure, "tls-insecure", defaultTLSInsecure, "Skip TLS certificate verification")
 
@@ -133,6 +137,9 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	flagSet.Visit(func(visited *flag.Flag) {
 		cliFlags[visited.Name] = true
 	})
+	if !cliFlags["observer"] && environmentObserverErr != nil {
+		return Configuration{}, environmentObserverErr
+	}
 
 	appliedProfile, profileErr := localstate.ApplyProfileToFlagSet(flagSet, localstate.ProfileOptions{
 		Subcommand:        localstate.SubcommandMCP,
@@ -283,6 +290,7 @@ type Bridge struct {
 	checkpointClearedGeneration   uint64
 	hubSupportsCheckpoint         bool
 	hubSupportsStatusIssueClaim   bool
+	hubSupportsObserver           bool
 	openCodeSession               openCodeSessionState
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
@@ -335,6 +343,7 @@ func NewBridge(configuration Configuration) *Bridge {
 			Workspace:     workspaceDirectory,
 			Repository:    repository,
 			Branch:        branch,
+			Observer:      configuration.Observer,
 			ProcessID:     processID,
 		},
 	}
@@ -563,6 +572,9 @@ func (bridge *Bridge) recordMCPClient(operationContext context.Context, method s
 	} else {
 		bridge.releaseHubConnectGate()
 	}
+	if bridge.configuration.Observer {
+		return
+	}
 	switch protocol.NormalizeHarnessMailSlug(effectiveHarness) {
 	case "antigravity":
 		bridge.ensureAntigravityCheckpointServer()
@@ -588,7 +600,7 @@ func (bridge *Bridge) newProtocolServer() *mcp.Server {
 	protocolServer := mcp.NewServer(
 		&mcp.Implementation{Name: "orchestra", Version: protocol.EffectiveBuildVersion()},
 		&mcp.ServerOptions{
-			Instructions: bridgeInstructions,
+			Instructions: bridge.protocolInstructions(),
 			Capabilities: &mcp.ServerCapabilities{
 				Tools:        &mcp.ToolCapabilities{},
 				Experimental: map[string]any{"claude/channel": map[string]any{}},
@@ -719,9 +731,12 @@ func (bridge *Bridge) invokeTool(
 	checkpoint *protocol.InboxCheckpoint,
 ) (json.RawMessage, *protocol.HubRPCError) {
 	if toolName == "post_artifact" {
+		if bridge.configuration.Observer {
+			return nil, observerBridgeToolError("call post_artifact")
+		}
 		return bridge.invokePostArtifact(operationContext, rawArguments, checkpoint)
 	}
-	if toolName == "set_status" {
+	if toolName == "set_status" && !bridge.configuration.Observer {
 		return bridge.invokeSetStatus(operationContext, rawArguments, checkpoint)
 	}
 
@@ -919,6 +934,11 @@ func (bridge *Bridge) callOverWebSocketWithTarget(
 			Retryable: true,
 		}
 	}
+	if bridge.configuration.Observer && !bridge.supportsHubObserver() {
+		if observerErr := checkObserverBridgeToolAllowed(toolName, rawArguments); observerErr != nil {
+			return nil, connectionTarget{}, observerErr
+		}
+	}
 
 	requestID := fmt.Sprintf("mcp-req-%d", bridge.requestSequence.Add(1))
 	responseChannel := make(chan protocol.OrchestratorServerMessage, 1)
@@ -1054,13 +1074,18 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 
 	bridge.refreshGitRegistration(operationContext)
 	initialRegistration, wasIdentified := bridge.snapshotMailRegistration()
+	var contractWatches *protocol.ContractWatchState
+	if !bridge.configuration.Observer {
+		contractWatches = bridge.contracts.registration(operationContext, bridge.configuration.SubscriptionHome, initialRegistration.Workspace, targetEndpoint, targetToken)
+	}
 	registrationBytes, _ := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:            "register",
 		ProtocolVersion: protocol.ProtocolVersion,
 		ClientID:        bridge.configuration.ClientID,
 		SessionID:       bridge.sessionID,
+		Observer:        bridge.configuration.Observer,
 		Mail:            &initialRegistration,
-		ContractWatches: bridge.contracts.registration(operationContext, bridge.configuration.SubscriptionHome, initialRegistration.Workspace, targetEndpoint, targetToken),
+		ContractWatches: contractWatches,
 		At:              time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	writeContext, cancelWrite := context.WithTimeout(operationContext, 10*time.Second)
@@ -1092,15 +1117,17 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	close(bridge.connected)
 	bridge.connectionMutex.Unlock()
 
-	if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable ||
-		latest.CheckpointHook != initialRegistration.CheckpointHook ||
-		(nowIdentified && !wasIdentified) {
-		go bridge.identifyMailbox(operationContext)
+	if !bridge.configuration.Observer {
+		if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable ||
+			latest.CheckpointHook != initialRegistration.CheckpointHook ||
+			(nowIdentified && !wasIdentified) {
+			go bridge.identifyMailbox(operationContext)
+		}
 	}
-	if reattach {
+	if reattach && !bridge.configuration.Observer {
 		go bridge.reattachRememberedThreads(operationContext)
 	}
-	if welcome.Mailbox != nil {
+	if welcome.Mailbox != nil && !bridge.configuration.Observer {
 		watchContext, cancelWatch := context.WithCancel(operationContext)
 		var watch sync.WaitGroup
 		watch.Go(func() { bridge.watchIssueBranch(watchContext) })
@@ -1203,7 +1230,8 @@ func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.Orchestrator
 	bridge.mailMutex.Lock()
 	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
 	bridge.hubSupportsStatusIssueClaim = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityStatusIssueClaim)
-	if welcome.Mailbox != nil {
+	bridge.hubSupportsObserver = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityObserver)
+	if welcome.Mailbox != nil && !bridge.configuration.Observer {
 		copyValue := cloneAgentMailbox(*welcome.Mailbox)
 		bridge.mailbox = &copyValue
 	}
@@ -1316,7 +1344,7 @@ func (bridge *Bridge) identifyMailboxWithRegistration(
 	operationContext context.Context,
 	registration protocol.ClientMailRegistration,
 ) bool {
-	if operationContext.Err() != nil {
+	if bridge.configuration.Observer || operationContext.Err() != nil {
 		return false
 	}
 	waitContext, cancelWait := context.WithTimeout(operationContext, 2*time.Second)
