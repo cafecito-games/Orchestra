@@ -3,13 +3,17 @@ package mcpbridge
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -306,4 +310,258 @@ func TestContractPaths(t *testing.T) {
 		run("remote", "set-url", "origin", remote)
 		assert.Equal(t, "Uzir", contractRepository(t.Context(), directory, "Uzir"))
 	}
+}
+
+func TestLegacyHubIssueClaimFallback(t *testing.T) {
+	directory, run := contractTestRepo(t, "Uzir")
+	worktree := filepath.Join(t.TempDir(), "work")
+	run("worktree", "add", "-b", "issue-7575", worktree)
+
+	git, err := workspace.FindGit()
+	require.NoError(t, err)
+	database, err := store.Open(t.TempDir())
+	require.NoError(t, err)
+	defer database.Close()
+	service, err := orchestrator.NewService(orchestrator.ServiceOptions{
+		Store: database,
+		Token: "legacy-token",
+		Mode:  orchestrator.ServiceModeRelay,
+	})
+	require.NoError(t, err)
+	defer service.Close()
+	upstreamServer := httptest.NewServer(service.Handler())
+	defer upstreamServer.Close()
+
+	// Proxy simulates an older hub that omits ServerCapabilityStatusIssueClaim on welcome
+	// and strictly rejects issue-claim fields on set_status.
+	var legacySetStatusCalls atomic.Int32
+	legacyHub := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/orchestrator-client" {
+			service.Handler().ServeHTTP(writer, request)
+			return
+		}
+		downstreamConnection, acceptErr := websocket.Accept(writer, request, nil)
+		if acceptErr != nil {
+			return
+		}
+		defer downstreamConnection.Close(websocket.StatusNormalClosure, "closing")
+
+		upstreamURL := "ws" + strings.TrimPrefix(upstreamServer.URL, "http") + "/orchestrator-client"
+		upstreamConnection, upstreamResponse, dialErr := websocket.Dial(request.Context(), upstreamURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{request.Header.Get("Authorization")}},
+		})
+		if upstreamResponse != nil && upstreamResponse.Body != nil {
+			_ = upstreamResponse.Body.Close()
+		}
+		if dialErr != nil {
+			return
+		}
+		defer upstreamConnection.Close(websocket.StatusNormalClosure, "closing")
+
+		proxyContext, cancelProxy := context.WithCancel(request.Context())
+		defer cancelProxy()
+
+		go func() {
+			defer cancelProxy()
+			for {
+				messageType, rawPayload, readErr := upstreamConnection.Read(proxyContext)
+				if readErr != nil {
+					return
+				}
+				var serverMessage protocol.OrchestratorServerMessage
+				if json.Unmarshal(rawPayload, &serverMessage) == nil && serverMessage.Type == "welcome" {
+					serverMessage.Capabilities = slices.DeleteFunc(serverMessage.Capabilities, func(capability string) bool {
+						return capability == protocol.ServerCapabilityStatusIssueClaim
+					})
+					rawPayload, _ = json.Marshal(serverMessage)
+				}
+				if downstreamConnection.Write(proxyContext, messageType, rawPayload) != nil {
+					return
+				}
+			}
+		}()
+
+		for {
+			messageType, rawPayload, readErr := downstreamConnection.Read(proxyContext)
+			if readErr != nil {
+				return
+			}
+			var clientMessage protocol.OrchestratorClientMessage
+			if json.Unmarshal(rawPayload, &clientMessage) == nil && clientMessage.Type == "tool.call" && clientMessage.Tool == "set_status" {
+				legacySetStatusCalls.Add(1)
+				var rawFields map[string]json.RawMessage
+				if json.Unmarshal(clientMessage.Arguments, &rawFields) == nil {
+					if _, hasRepo := rawFields["repository"]; hasRepo {
+						reply, _ := json.Marshal(protocol.OrchestratorServerMessage{
+							Type:      "tool.result",
+							RequestID: clientMessage.RequestID,
+							Error:     &protocol.HubRPCError{Code: "invalid_request", Message: "legacy hub rejects repository"},
+						})
+						_ = downstreamConnection.Write(proxyContext, websocket.MessageText, reply)
+						continue
+					}
+					if _, hasIssue := rawFields["issue"]; hasIssue {
+						reply, _ := json.Marshal(protocol.OrchestratorServerMessage{
+							Type:      "tool.result",
+							RequestID: clientMessage.RequestID,
+							Error:     &protocol.HubRPCError{Code: "invalid_request", Message: "legacy hub rejects issue"},
+						})
+						_ = downstreamConnection.Write(proxyContext, websocket.MessageText, reply)
+						continue
+					}
+					if _, hasBranch := rawFields["branch"]; hasBranch {
+						reply, _ := json.Marshal(protocol.OrchestratorServerMessage{
+							Type:      "tool.result",
+							RequestID: clientMessage.RequestID,
+							Error:     &protocol.HubRPCError{Code: "invalid_request", Message: "legacy hub rejects branch"},
+						})
+						_ = downstreamConnection.Write(proxyContext, websocket.MessageText, reply)
+						continue
+					}
+				}
+			}
+			if upstreamConnection.Write(proxyContext, messageType, rawPayload) != nil {
+				return
+			}
+		}
+	}))
+	defer legacyHub.Close()
+
+	// Connect an online subscriber watching cafecito-games/uzir.
+	subscriberDirectory := filepath.Join(t.TempDir(), "subscriber")
+	require.NoError(t, os.MkdirAll(subscriberDirectory, 0o700))
+	_, err = git.Run(t.Context(), subscriberDirectory, "init", "-b", "main")
+	require.NoError(t, err)
+	watchJSON := `{"subscriptions":[{"repository":"cafecito-games/uzir","events":["implementing","merged"]}]}`
+	require.NoError(t, os.WriteFile(filepath.Join(subscriberDirectory, subscriptions.LegacyFile), []byte(watchJSON), 0o600))
+	subscriberBridge := NewBridge(Configuration{
+		Workspace: subscriberDirectory,
+		Endpoint:  legacyHub.URL,
+		Token:     "legacy-token",
+		ClientID:  "subscriber-client",
+		MailName:  "subscriber",
+		MailHost:  "fabrica",
+	})
+	subscriberContext, cancelSubscriber := context.WithCancel(t.Context())
+	subscriberDone := make(chan struct{})
+	go func() {
+		defer close(subscriberDone)
+		subscriberBridge.maintainWebSocketLoop(subscriberContext)
+	}()
+	defer func() { cancelSubscriber(); <-subscriberDone }()
+	require.Eventually(t, func() bool { return subscriberBridge.Mailbox() != nil }, 5*time.Second, 10*time.Millisecond)
+
+	// Connect the author bridge in the issue-7575 worktree and a plain non-Git bridge.
+	authorBridge := NewBridge(Configuration{
+		Workspace: worktree,
+		Endpoint:  legacyHub.URL,
+		Token:     "legacy-token",
+		ClientID:  "author-client",
+		MailName:  "author",
+		MailHost:  "fabrica",
+	})
+	authorContext, cancelAuthor := context.WithCancel(t.Context())
+	authorDone := make(chan struct{})
+	go func() {
+		defer close(authorDone)
+		authorBridge.maintainWebSocketLoop(authorContext)
+	}()
+	defer func() { cancelAuthor(); <-authorDone }()
+	require.Eventually(t, func() bool {
+		mailbox := authorBridge.Mailbox()
+		return mailbox != nil && mailbox.Branch == "issue-7575"
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.False(t, authorBridge.supportsStatusIssueClaim())
+
+	plainBridge := NewBridge(Configuration{
+		Workspace: t.TempDir(),
+		Endpoint:  legacyHub.URL,
+		Token:     "legacy-token",
+		ClientID:  "plain-client",
+		MailName:  "plain",
+		MailHost:  "fabrica",
+	})
+	plainContext, cancelPlain := context.WithCancel(t.Context())
+	plainDone := make(chan struct{})
+	go func() {
+		defer close(plainDone)
+		plainBridge.maintainWebSocketLoop(plainContext)
+	}()
+	defer func() { cancelPlain(); <-plainDone }()
+	require.Eventually(t, func() bool { return plainBridge.Mailbox() != nil }, 5*time.Second, 10*time.Millisecond)
+
+	contractPosts := func() []protocol.RoomMessage {
+		var messages []protocol.RoomMessage
+		_ = database.Read(func(state *store.State) error {
+			for _, message := range state.RoomMessages[protocol.LobbyThreadID] {
+				if message.Kind == "contract" {
+					messages = append(messages, message)
+				}
+			}
+			return nil
+		})
+		return messages
+	}
+
+	// Malformed claims must fail closed locally before calling set_status on the legacy hub.
+	for _, invalidArguments := range []string{
+		`{"summary":"Zero issue","issue":0}`,
+		`{"summary":"Negative issue","issue":-2}`,
+		`{"summary":"Repository without issue","repository":"cafecito-games/uzir"}`,
+		`{"summary":"Branch without issue","branch":"issue-7575"}`,
+		`{"summary":"URL repository","repository":"https://github.com/cafecito-games/uzir","issue":7575}`,
+		`{"summary":"Secret branch","issue":7575,"branch":"feat/sk-ant-api03-1234567890abcdef"}`,
+		`{"summary":"Broadcast mention branch","issue":7575,"branch":"@all"}`,
+		`{"summary":"Handle mention branch","issue":7575,"branch":"@subscriber"}`,
+		`{"summary":"Whitespace branch","issue":7575,"branch":"feat branch"}`,
+	} {
+		_, rpcErr := authorBridge.invokeTool(t.Context(), "set_status", json.RawMessage(invalidArguments), nil)
+		require.NotNil(t, rpcErr, "expected error for %s", invalidArguments)
+		assert.Equal(t, "invalid_request", rpcErr.Code)
+	}
+	_, plainErr := plainBridge.invokeTool(t.Context(), "set_status", json.RawMessage(`{"summary":"Missing repo","issue":7575}`), nil)
+	require.NotNil(t, plainErr)
+	assert.Equal(t, "invalid_request", plainErr.Code)
+	assert.Zero(t, legacySetStatusCalls.Load(), "failed local validation must not mutate status on legacy hub")
+	assert.Empty(t, authorBridge.Mailbox().Summary)
+	assert.Empty(t, contractPosts())
+
+	// Valid claim against the legacy hub strips claim fields for set_status, posts implementing, and surfaces subscribers.
+	localTransport, remoteTransport := mcp.NewInMemoryTransports()
+	protocolServer, err := authorBridge.newProtocolServer().Connect(t.Context(), localTransport, nil)
+	require.NoError(t, err)
+	defer protocolServer.Close()
+	mcpClient, err := mcp.NewClient(&mcp.Implementation{Name: "codex-legacy", Version: "1"}, nil).Connect(t.Context(), remoteTransport, nil)
+	require.NoError(t, err)
+	defer mcpClient.Close()
+
+	claimCall, err := mcpClient.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "set_status",
+		Arguments: json.RawMessage(`{"summary":"Implementing #7575 against legacy hub","issue":7575}`),
+	})
+	require.NoError(t, err)
+	require.False(t, claimCall.IsError)
+	require.Len(t, claimCall.Content, 2)
+
+	var decodedResult orchestrator.SetStatusResult
+	require.NoError(t, json.Unmarshal([]byte(claimCall.Content[0].(*mcp.TextContent).Text), &decodedResult))
+	assert.Equal(t, "Implementing #7575 against legacy hub", decodedResult.Mailbox.Summary)
+	assert.Equal(t, []string{"subscriber@fabrica"}, decodedResult.InterestedConsumers)
+	assert.Contains(t, claimCall.Content[1].(*mcp.TextContent).Text, "Repository subscribers for cafecito-games/uzir#7575: subscriber@fabrica")
+
+	posts := contractPosts()
+	require.Len(t, posts, 1)
+	assert.Equal(t, "uzir", protocol.EffectiveRoomChannel(posts[0].Channel))
+	assert.Equal(t, "Implementing cafecito-games/uzir#7575 on issue-7575", posts[0].Body)
+	assert.NotContains(t, posts[0].Body, directory)
+
+	// Repeating the claim in the same session—even with a changed branch and updated summary—must not duplicate or fail.
+	followUpCall, err := mcpClient.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      "set_status",
+		Arguments: json.RawMessage(`{"summary":"Implementing #7575: renamed branch","issue":7575,"branch":"feat/renamed-7575"}`),
+	})
+	require.NoError(t, err)
+	require.False(t, followUpCall.IsError)
+	assert.Equal(t, "Implementing #7575: renamed branch", authorBridge.Mailbox().Summary)
+	require.Len(t, contractPosts(), 1)
 }

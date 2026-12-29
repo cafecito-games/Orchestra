@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -40,6 +41,9 @@ func (service *Service) SetStatusWithResult(
 	}
 	posted, postErr := service.PostRoomMessage(claim.caller, claim.postInput())
 	if postErr != nil {
+		if operationError, ok := errors.AsType[*OperationError](postErr); ok && operationError.Code == "idempotency_conflict" {
+			return result, nil
+		}
 		return SetStatusResult{}, postErr
 	}
 	result.InterestedConsumers = posted.InterestedConsumers
@@ -144,7 +148,7 @@ func (service *Service) resolveIssueClaimInState(
 
 	sessionScope := issueClaimSessionScope(effectiveCaller, target)
 	keyDigest := sha256.Sum256([]byte(
-		sessionScope + "\x00" + strings.ToLower(repository) + "\x00" + strconv.Itoa(issue) + "\x00" + branch,
+		sessionScope + "\x00" + strings.ToLower(repository) + "\x00" + strconv.Itoa(issue),
 	))
 	idempotencyKey := fmt.Sprintf("implementing-%x", keyDigest)
 

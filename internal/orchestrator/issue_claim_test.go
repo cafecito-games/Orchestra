@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -129,6 +130,57 @@ func TestSetStatusIssueClaims_ExplicitOnlySeparateWorktreeAndDeduplication(t *te
 	assert.Contains(t, updatedClaim.Mailbox.Channels, "backend")
 	require.Len(t, contractMessages(), 1)
 
+	// Updating summary in the same main-checkout session while omitting branch (or passing a different branch) must not duplicate the post.
+	omittedBranchFollowUp, err := service.SetStatusWithResult(authorCaller, SetStatusInput{
+		Summary:    "Implementing #114: omitted branch follow-up",
+		Repository: "cafecito-games/orchestra",
+		Issue:      new(114),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Implementing #114: omitted branch follow-up", omittedBranchFollowUp.Mailbox.Summary)
+	require.Len(t, contractMessages(), 1)
+
+	// Claiming an issue on main before switching to issue-N and calling set_status again must not duplicate the post.
+	_, err = service.SetStatusWithResult(authorCaller, SetStatusInput{
+		Summary: "Starting #222 before branch creation",
+		Issue:   new(222),
+	})
+	require.NoError(t, err)
+	require.Len(t, contractMessages(), 2)
+	_, err = service.RegisterClientMailbox("author-client", "author-session-1", &protocol.ClientMailRegistration{
+		RequestedName: "author",
+		Host:          "fabrica",
+		Repository:    "Orchestra",
+		Branch:        "issue-222",
+	})
+	require.NoError(t, err)
+	afterBranchSwitch, err := service.SetStatusWithResult(authorCaller, SetStatusInput{
+		Summary: "Continuing #222 after switching to issue-222",
+		Issue:   new(222),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "Continuing #222 after switching to issue-222", afterBranchSwitch.Mailbox.Summary)
+	require.Len(t, contractMessages(), 2)
+
+	// Concurrent set_status calls in the same session for the same issue with different branches must both succeed with one post.
+	var concurrentGroup sync.WaitGroup
+	concurrentErrors := make([]error, 2)
+	for index, branchName := range []string{"issue-333-a", "issue-333-b"} {
+		concurrentGroup.Go(func() {
+			_, callErr := service.SetStatusWithResult(authorCaller, SetStatusInput{
+				Summary:    "Concurrent #333 on " + branchName,
+				Repository: "cafecito-games/orchestra",
+				Issue:      new(333),
+				Branch:     branchName,
+			})
+			concurrentErrors[index] = callErr
+		})
+	}
+	concurrentGroup.Wait()
+	require.NoError(t, concurrentErrors[0])
+	require.NoError(t, concurrentErrors[1])
+	require.Len(t, contractMessages(), 3)
+
 	// Claiming an issue in a different repository whose name is not a room channel falls back to main.
 	_, err = service.SetStatusWithResult(authorCaller, SetStatusInput{
 		Summary:    "Implementing cross-repo fix",
@@ -137,10 +189,10 @@ func TestSetStatusIssueClaims_ExplicitOnlySeparateWorktreeAndDeduplication(t *te
 	})
 	require.NoError(t, err)
 	posted = contractMessages()
-	require.Len(t, posted, 2)
-	assert.Equal(t, protocol.DefaultRoomChannel, protocol.EffectiveRoomChannel(posted[1].Channel))
-	assert.Equal(t, "Implementing cafecito-games/foo.js#42", posted[1].Body)
-	secondEvent, err := protocol.ParseContractEvent(posted[1].Blocks[0])
+	require.Len(t, posted, 4)
+	assert.Equal(t, protocol.DefaultRoomChannel, protocol.EffectiveRoomChannel(posted[3].Channel))
+	assert.Equal(t, "Implementing cafecito-games/foo.js#42", posted[3].Body)
+	secondEvent, err := protocol.ParseContractEvent(posted[3].Blocks[0])
 	require.NoError(t, err)
 	assert.Equal(t, protocol.ContractEvent{
 		Repository: "cafecito-games/foo.js",
@@ -165,7 +217,7 @@ func TestSetStatusIssueClaims_ExplicitOnlySeparateWorktreeAndDeduplication(t *te
 		Branch:     "issue-114",
 	})
 	require.NoError(t, err)
-	require.Len(t, contractMessages(), 3)
+	require.Len(t, contractMessages(), 5)
 }
 
 func TestSetStatusIssueClaims_SubscriberDiscoveryAndResidentInstance(t *testing.T) {
@@ -204,6 +256,7 @@ func TestSetStatusIssueClaims_SubscriberDiscoveryAndResidentInstance(t *testing.
 			var welcome protocol.OrchestratorServerMessage
 			require.NoError(t, json.Unmarshal(welcomeBytes, &welcome))
 			require.Equal(t, "welcome", welcome.Type)
+			assert.Contains(t, welcome.Capabilities, protocol.ServerCapabilityStatusIssueClaim)
 			return connection
 		}
 
@@ -321,13 +374,22 @@ func TestSetStatusIssueClaims_SubscriberDiscoveryAndResidentInstance(t *testing.
 			allocation := protocol.InstanceAllocation{
 				ID: "alloc-1", InstanceID: "inst-resident", NodeID: "node-1", HarnessID: "codex-cli", Workspace: "/srv/repos/Uzir", Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
 			}
+			leaseOne := "lease-1"
+			leaseTwo := "lease-2"
 			state.Instances[instance.ID] = instance
 			state.Allocations[allocation.ID] = allocation
 			state.Runs["run-1"] = protocol.Run{
-				ID: "run-1", ThreadID: "thread-work", InstanceID: "inst-resident", AllocationID: "alloc-1", NodeID: "node-1", Status: "running", CreatedAt: nowText,
+				ID: "run-1", ThreadID: "thread-work", InstanceID: "inst-resident", AllocationID: "alloc-1", NodeID: "node-1", Status: "running", WorkspaceLeaseID: &leaseOne, CreatedAt: nowText,
 			}
 			state.Runs["run-2"] = protocol.Run{
-				ID: "run-2", ThreadID: "thread-work", InstanceID: "inst-resident", AllocationID: "alloc-1", NodeID: "node-1", Status: "running", CreatedAt: nowText,
+				ID: "run-2", ThreadID: "thread-work", InstanceID: "inst-resident", AllocationID: "alloc-1", NodeID: "node-1", Status: "running", WorkspaceLeaseID: &leaseTwo, CreatedAt: nowText,
+			}
+			state.WorkspaceLeases[leaseOne] = protocol.WorkspaceLease{
+				ID: leaseOne, ThreadID: "thread-work", RunID: "run-1", NodeID: "node-1",
+				Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+				Repository: "https://github.com/cafecito-games/Uzir", SourcePath: "/srv/repos/Uzir",
+				Branch: "orchestra/task-1/run-1", WorktreePath: "/srv/repos/.orchestra/worktrees/lease-1",
+				Status: "active", CreatedAt: nowText, UpdatedAt: nowText,
 			}
 			service.ensureInstanceMailboxInState(state, instance, allocation, nowText)
 			return nil
@@ -339,19 +401,36 @@ func TestSetStatusIssueClaims_SubscriberDiscoveryAndResidentInstance(t *testing.
 			"node-1",
 			"run-1",
 			"set_status",
-			json.RawMessage(`{"summary":"Resident implementing #7576","repository":"cafecito-games/uzir","issue":7576,"branch":"issue-7576"}`),
+			json.RawMessage(`{"summary":"Resident implementing #7576","repository":"cafecito-games/uzir","issue":7576}`),
 		)
 		require.NoError(t, err)
 		var residentFirst SetStatusResult
 		require.NoError(t, json.Unmarshal(rawResidentFirst, &residentFirst))
 		assert.Equal(t, []string{"editor@fabrica"}, residentFirst.InterestedConsumers)
 
+		// Advance the resident instance to a new task run with a different workspace lease branch.
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			lease := state.WorkspaceLeases["lease-1"]
+			lease.Status = "cleaned"
+			state.WorkspaceLeases["lease-1"] = lease
+			state.WorkspaceLeases["lease-2"] = protocol.WorkspaceLease{
+				ID: "lease-2", ThreadID: "thread-work", RunID: "run-2", NodeID: "node-1",
+				Policy: protocol.WorkspaceIsolationGitWorktree, Cleanup: protocol.WorkspaceCleanupRetain,
+				Repository: "https://github.com/cafecito-games/Uzir", SourcePath: "/srv/repos/Uzir",
+				Branch: "orchestra/task-2/run-2", WorktreePath: "/srv/repos/.orchestra/worktrees/lease-2",
+				Status: "active", CreatedAt: "2099-01-01T00:00:00Z", UpdatedAt: "2099-01-01T00:00:00Z",
+			}
+			service.syncInstanceMailboxInState(state, "inst-resident", service.nowUTC())
+			return nil
+		})
+		require.NoError(t, err)
+
 		rawResidentSecond, err := service.executeHubToolForSlave(
 			t.Context(),
 			"node-1",
 			"run-2",
 			"set_status",
-			json.RawMessage(`{"summary":"Resident finishing #7576","repository":"cafecito-games/uzir","issue":7576,"branch":"issue-7576"}`),
+			json.RawMessage(`{"summary":"Resident finishing #7576","repository":"cafecito-games/uzir","issue":7576}`),
 		)
 		require.NoError(t, err)
 		var residentSecond SetStatusResult

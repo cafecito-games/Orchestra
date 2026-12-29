@@ -15,7 +15,7 @@ Starting a session on an `issue-7575` branch does not publish an `implementing` 
 }
 ```
 
-When `repository` is omitted, the stdio bridge supplies the lowercased `owner/name` from a recognized network origin, or falls back to the session's registered checkout name when that identity is unavailable, keeping origin URLs and credentials local. When `branch` is omitted for the session's registered repository on a non-default branch, it defaults to that branch. Repeating the same `(repository, issue, branch)` claim from the same session—including when updating `summary` or `channels`, or after reconnecting the same bridge while the post is retained—updates the mailbox status without creating duplicate Lobby posts. A new bridge process starts a new session.
+When `repository` is omitted, the stdio bridge supplies the lowercased `owner/name` from a recognized network origin, or falls back to the session's registered checkout name when that identity is unavailable, keeping origin URLs and credentials local. When `branch` is omitted for the session's registered repository on a non-default branch, it defaults to that branch. Repeating the same `(repository, issue)` claim from the same session—including when updating `summary`, `channels`, or `branch`, or after reconnecting the same bridge while the post is retained—updates the mailbox status without creating duplicate Lobby posts. A new bridge process starts a new session.
 
 The post goes to the claimed repository's channel, falling back to `main` for invalid channel names such as `foo.js`. It uses `wake: false`.
 

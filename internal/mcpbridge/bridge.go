@@ -282,6 +282,7 @@ type Bridge struct {
 	checkpointPendingGeneration   uint64
 	checkpointClearedGeneration   uint64
 	hubSupportsCheckpoint         bool
+	hubSupportsStatusIssueClaim   bool
 	openCodeSession               openCodeSessionState
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
@@ -720,14 +721,12 @@ func (bridge *Bridge) invokeTool(
 	if toolName == "post_artifact" {
 		return bridge.invokePostArtifact(operationContext, rawArguments, checkpoint)
 	}
+	if toolName == "set_status" {
+		return bridge.invokeSetStatus(operationContext, rawArguments, checkpoint)
+	}
 
-	var claimedRepository string
-	var claimedIssue int
-	switch toolName {
-	case "post_room_message":
+	if toolName == "post_room_message" {
 		rawArguments = bridge.withContractPaths(operationContext, rawArguments)
-	case "set_status":
-		rawArguments, claimedRepository, claimedIssue = bridge.withIssueClaimDefaults(operationContext, rawArguments)
 	}
 	// Fencing is added only once the outgoing connection is known, so a claim
 	// is never sent to a hub other than the one that issued it.
@@ -788,14 +787,6 @@ func (bridge *Bridge) invokeTool(
 				bridge.storeMailbox(updated.Mailbox)
 			}
 		}
-	case "set_status":
-		var updated struct {
-			Mailbox protocol.AgentMailbox `json:"mailbox"`
-		}
-		if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.ID != "" {
-			bridge.storeMailbox(updated.Mailbox)
-		}
-		bridge.recordIssueClaimSubscribers(claimedRepository, claimedIssue, resultBytes)
 	}
 
 	return resultBytes, nil
@@ -1211,6 +1202,7 @@ func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.Orchestrator
 	bridge.statusCache.recordWelcome(slices.Contains(welcome.Capabilities, protocol.ServerCapabilitySessionStatus))
 	bridge.mailMutex.Lock()
 	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
+	bridge.hubSupportsStatusIssueClaim = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityStatusIssueClaim)
 	if welcome.Mailbox != nil {
 		copyValue := cloneAgentMailbox(*welcome.Mailbox)
 		bridge.mailbox = &copyValue

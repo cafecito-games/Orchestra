@@ -790,8 +790,12 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		SessionID:       sessionID,
 		Mailbox:         mailboxPointer,
 		Scopes:          service.toolNames(),
-		Capabilities:    []string{protocol.ServerCapabilityInboxCheckpoint, protocol.ServerCapabilitySessionStatus},
-		At:              service.nowUTC(),
+		Capabilities: []string{
+			protocol.ServerCapabilityInboxCheckpoint,
+			protocol.ServerCapabilitySessionStatus,
+			protocol.ServerCapabilityStatusIssueClaim,
+		},
+		At: service.nowUTC(),
 	}
 	if registration.ContractWatches != nil {
 		err = service.sendContractUpdate(sessionContext, session, registration, welcome)

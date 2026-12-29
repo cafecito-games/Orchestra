@@ -3,13 +3,17 @@ package mcpbridge
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cafecito-games/Orchestra/internal/orchestrator"
 	"github.com/cafecito-games/Orchestra/internal/protocol"
 	"github.com/cafecito-games/Orchestra/internal/workspace"
 )
@@ -50,6 +54,287 @@ func (bridge *Bridge) syncGitRegistration(
 		bridge.identifyMailbox(operationContext)
 	}
 	return registration
+}
+
+func (bridge *Bridge) supportsStatusIssueClaim() bool {
+	bridge.mailMutex.RLock()
+	defer bridge.mailMutex.RUnlock()
+	return bridge.hubSupportsStatusIssueClaim
+}
+
+func (bridge *Bridge) invokeSetStatus(
+	operationContext context.Context,
+	rawArguments json.RawMessage,
+	checkpoint *protocol.InboxCheckpoint,
+) (json.RawMessage, *protocol.HubRPCError) {
+	waitConnectContext, cancelWait := context.WithTimeout(operationContext, 10*time.Second)
+	_, _, waitErr := bridge.awaitConnectionWithTarget(waitConnectContext)
+	cancelWait()
+	if waitErr != nil {
+		return nil, &protocol.HubRPCError{
+			Code:      "master_unavailable",
+			Message:   "not connected to Orchestra master daemon",
+			Retryable: true,
+		}
+	}
+
+	if bridge.supportsStatusIssueClaim() {
+		enrichedArguments, claimedRepository, claimedIssue := bridge.withIssueClaimDefaults(operationContext, rawArguments)
+		resultBytes, rpcErr := bridge.callOverWebSocket(operationContext, "set_status", enrichedArguments, checkpoint)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		bridge.storeUpdatedMailboxFromStatus(resultBytes)
+		bridge.recordIssueClaimSubscribers(claimedRepository, claimedIssue, resultBytes)
+		return resultBytes, nil
+	}
+
+	strippedArguments, legacyClaim, claimErr := bridge.prepareLegacyIssueClaim(operationContext, rawArguments)
+	if claimErr != nil {
+		return nil, claimErr
+	}
+	resultBytes, rpcErr := bridge.callOverWebSocket(operationContext, "set_status", strippedArguments, checkpoint)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	bridge.storeUpdatedMailboxFromStatus(resultBytes)
+	if legacyClaim == nil {
+		return resultBytes, nil
+	}
+
+	consumers, postErr := bridge.publishLegacyIssueClaim(operationContext, *legacyClaim)
+	if postErr != nil {
+		return nil, postErr
+	}
+	if len(consumers) > 0 {
+		resultBytes = mergeInterestedConsumers(resultBytes, consumers)
+		bridge.recordIssueClaimSubscribers(legacyClaim.repository, legacyClaim.issue, resultBytes)
+	}
+	return resultBytes, nil
+}
+
+func (bridge *Bridge) storeUpdatedMailboxFromStatus(resultBytes json.RawMessage) {
+	var updated struct {
+		Mailbox protocol.AgentMailbox `json:"mailbox"`
+	}
+	if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.ID != "" {
+		bridge.storeMailbox(updated.Mailbox)
+	}
+}
+
+type legacyIssueClaim struct {
+	repository string
+	issue      int
+	branch     string
+}
+
+func (bridge *Bridge) prepareLegacyIssueClaim(
+	operationContext context.Context,
+	rawArguments json.RawMessage,
+) (json.RawMessage, *legacyIssueClaim, *protocol.HubRPCError) {
+	if len(bytes.TrimSpace(rawArguments)) == 0 {
+		return rawArguments, nil, nil
+	}
+	var arguments map[string]json.RawMessage
+	if json.Unmarshal(rawArguments, &arguments) != nil {
+		return rawArguments, nil, &protocol.HubRPCError{Code: "invalid_request", Message: "malformed set_status arguments"}
+	}
+
+	rawRepositoryField, hasRepositoryField := arguments["repository"]
+	rawIssueField, hasIssueField := arguments["issue"]
+	rawBranchField, hasBranchField := arguments["branch"]
+	if !hasRepositoryField && !hasIssueField && !hasBranchField {
+		return rawArguments, nil, nil
+	}
+
+	var repositoryPointer *string
+	if hasRepositoryField {
+		if json.Unmarshal(rawRepositoryField, &repositoryPointer) != nil {
+			return nil, nil, &protocol.HubRPCError{Code: "invalid_request", Message: "repository must be a string"}
+		}
+	}
+	var issuePointer *int
+	if hasIssueField {
+		if json.Unmarshal(rawIssueField, &issuePointer) != nil {
+			return nil, nil, &protocol.HubRPCError{Code: "invalid_request", Message: "issue must be an integer"}
+		}
+	}
+	var branchPointer *string
+	if hasBranchField {
+		if json.Unmarshal(rawBranchField, &branchPointer) != nil {
+			return nil, nil, &protocol.HubRPCError{Code: "invalid_request", Message: "branch must be a string"}
+		}
+	}
+
+	delete(arguments, "repository")
+	delete(arguments, "issue")
+	delete(arguments, "branch")
+	strippedArguments, marshalErr := json.Marshal(arguments)
+	if marshalErr != nil {
+		return nil, nil, &protocol.HubRPCError{Code: "internal_error", Message: marshalErr.Error()}
+	}
+
+	rawRepository := ""
+	if repositoryPointer != nil {
+		rawRepository = strings.TrimSpace(*repositoryPointer)
+	}
+	rawBranch := ""
+	if branchPointer != nil {
+		rawBranch = strings.TrimSpace(*branchPointer)
+	}
+
+	if issuePointer == nil {
+		if rawRepository != "" || rawBranch != "" {
+			return nil, nil, &protocol.HubRPCError{
+				Code:    "invalid_request",
+				Message: "issue is required when repository or branch is specified",
+			}
+		}
+		return strippedArguments, nil, nil
+	}
+
+	issue := *issuePointer
+	if issue <= 0 || issue > 1<<31-1 {
+		return nil, nil, &protocol.HubRPCError{
+			Code:    "invalid_request",
+			Message: "issue must be a positive 32-bit integer",
+		}
+	}
+	if rawRepository != "" && !protocol.IsContractRepository(rawRepository) {
+		return nil, nil, &protocol.HubRPCError{
+			Code:    "invalid_request",
+			Message: "repository must be a repository name or owner/name without secrets",
+		}
+	}
+
+	bridge.refreshGitRegistration(operationContext)
+	registration, _ := bridge.snapshotMailRegistration()
+	inspectContext, cancel := context.WithTimeout(operationContext, gitInspectionTimeout)
+	defer cancel()
+	localRepository := contractRepository(inspectContext, registration.Workspace, registration.Repository)
+
+	explicitRepository := rawRepository != ""
+	effectiveRepository := rawRepository
+	if !explicitRepository {
+		if protocol.IsContractRepository(localRepository) {
+			effectiveRepository = localRepository
+		} else if mailbox := bridge.Mailbox(); mailbox != nil && protocol.IsContractRepository(strings.TrimSpace(mailbox.Repository)) {
+			effectiveRepository = strings.TrimSpace(mailbox.Repository)
+		}
+	}
+	if effectiveRepository == "" || !protocol.IsContractRepository(effectiveRepository) {
+		return nil, nil, &protocol.HubRPCError{
+			Code:    "invalid_request",
+			Message: "repository is required when claiming an issue outside a registered repository",
+		}
+	}
+	if strings.Contains(effectiveRepository, "/") {
+		effectiveRepository = strings.ToLower(effectiveRepository)
+	}
+
+	effectiveBranch := ""
+	if rawBranch != "" {
+		if branchErr := validateBridgeClaimBranch(effectiveRepository, issue, rawBranch); branchErr != nil {
+			return nil, nil, &protocol.HubRPCError{
+				Code:    "invalid_request",
+				Message: branchErr.Error(),
+			}
+		}
+		effectiveBranch = rawBranch
+	} else if registration.Branch != "" &&
+		registration.Branch != "main" && registration.Branch != "master" &&
+		(!explicitRepository ||
+			strings.EqualFold(rawRepository, localRepository) ||
+			strings.EqualFold(rawRepository, registration.Repository)) &&
+		canUseDetectedClaimBranch(effectiveRepository, issue, registration.Branch) {
+		effectiveBranch = registration.Branch
+	}
+
+	return strippedArguments, &legacyIssueClaim{
+		repository: effectiveRepository,
+		issue:      issue,
+		branch:     effectiveBranch,
+	}, nil
+}
+
+func (bridge *Bridge) publishLegacyIssueClaim(
+	operationContext context.Context,
+	claim legacyIssueClaim,
+) ([]string, *protocol.HubRPCError) {
+	wake := false
+	keyDigest := sha256.Sum256([]byte(
+		bridge.sessionID + "\x00" + strings.ToLower(claim.repository) + "\x00" + strconv.Itoa(claim.issue),
+	))
+	blockData := map[string]any{
+		"event":      "implementing",
+		"repository": claim.repository,
+		"issue":      claim.issue,
+	}
+	body := fmt.Sprintf("Implementing %s#%d", claim.repository, claim.issue)
+	if claim.branch != "" {
+		blockData["branch"] = claim.branch
+		body = fmt.Sprintf("Implementing %s#%d on %s", claim.repository, claim.issue, claim.branch)
+	}
+	post := orchestrator.PostRoomMessageInput{
+		ThreadID:       protocol.LobbyThreadID,
+		Channel:        legacyContractRepositoryChannel(claim.repository),
+		Kind:           "contract",
+		IdempotencyKey: fmt.Sprintf("implementing-%x", keyDigest),
+		Body:           body,
+		Wake:           &wake,
+		Blocks: []protocol.StructuredBlock{{
+			Schema:  protocol.BlockSchemaContractEvent,
+			Version: 1,
+			Data:    blockData,
+		}},
+	}
+	payload, marshalErr := json.Marshal(post)
+	if marshalErr != nil {
+		return nil, &protocol.HubRPCError{Code: "internal_error", Message: marshalErr.Error()}
+	}
+	response, rpcErr := bridge.callOverWebSocket(operationContext, "post_room_message", payload, nil)
+	if rpcErr != nil {
+		if rpcErr.Code == "idempotency_conflict" {
+			return nil, nil
+		}
+		return nil, rpcErr
+	}
+	var result orchestrator.PostRoomMessageResult
+	if json.Unmarshal(response, &result) != nil || result.Replayed {
+		return nil, nil
+	}
+	return result.InterestedConsumers, nil
+}
+
+func legacyContractRepositoryChannel(repository string) string {
+	shortName := repository
+	if _, afterSlash, hasSlash := strings.Cut(repository, "/"); hasSlash {
+		shortName = afterSlash
+	}
+	if channel, err := protocol.NormalizeRoomChannel(shortName); err == nil {
+		return channel
+	}
+	return protocol.DefaultRoomChannel
+}
+
+func mergeInterestedConsumers(resultBytes json.RawMessage, consumers []string) json.RawMessage {
+	if len(consumers) == 0 {
+		return resultBytes
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(resultBytes, &fields) != nil {
+		return resultBytes
+	}
+	encodedConsumers, err := json.Marshal(consumers)
+	if err != nil {
+		return resultBytes
+	}
+	fields["interestedConsumers"] = encodedConsumers
+	merged, err := json.Marshal(fields)
+	if err != nil {
+		return resultBytes
+	}
+	return merged
 }
 
 // withIssueClaimDefaults enriches an explicit set_status issue claim with the
@@ -115,9 +400,12 @@ func (bridge *Bridge) withIssueClaimDefaults(
 	return payload, displayRepository, issue
 }
 
-func canUseDetectedClaimBranch(repository string, issue int, branch string) bool {
-	if branch == "" || strings.IndexFunc(branch, unicode.IsSpace) != -1 {
-		return false
+func validateBridgeClaimBranch(repository string, issue int, branch string) error {
+	if branch == "" {
+		return nil
+	}
+	if strings.IndexFunc(branch, unicode.IsSpace) != -1 {
+		return errors.New("branch must not contain whitespace")
 	}
 	validationRepository := repository
 	if !protocol.IsContractRepository(validationRepository) {
@@ -134,10 +422,20 @@ func canUseDetectedClaimBranch(repository string, issue int, branch string) bool
 		},
 	}
 	if _, err := protocol.ParseContractEvent(block); err != nil {
-		return false
+		return err
 	}
 	mentions, err := protocol.ParseRoomMentions(fmt.Sprintf("Implementing %s#%d on %s", validationRepository, issue, branch), nil)
-	return err == nil && !mentions.All && len(mentions.Tokens) == 0
+	if err != nil {
+		return err
+	}
+	if mentions.All || len(mentions.Tokens) > 0 {
+		return errors.New("branch must not contain room mentions")
+	}
+	return nil
+}
+
+func canUseDetectedClaimBranch(repository string, issue int, branch string) bool {
+	return branch != "" && validateBridgeClaimBranch(repository, issue, branch) == nil
 }
 
 func (bridge *Bridge) recordIssueClaimSubscribers(
