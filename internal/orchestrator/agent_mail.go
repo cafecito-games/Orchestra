@@ -1245,7 +1245,7 @@ func (service *Service) upsertClientMailboxWithWarningsAndOwnerInState(
 
 	var existingID string
 	for mailboxID, candidate := range state.Mailboxes {
-		if canMatchMailboxBySessionID(candidate, sessionID, owner) {
+		if canMatchMailboxBySessionID(candidate, sessionID, clientID, owner, isRegistration) {
 			existingID = mailboxID
 			break
 		}

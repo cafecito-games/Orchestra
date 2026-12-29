@@ -1209,17 +1209,36 @@ func TestMailboxReclaim_LateRebindMigratesResourceClaimsSchedulesAndScopedTasks(
 		submitResponse := callToolOnConnection(t, connection, "submit-1", "submit_tasks", SubmitTasksInput{
 			ThreadID:       workThread.ID,
 			IdempotencyKey: "submit-idem-1",
-			Tasks: []SubmittedTaskSpec{{
-				Title:         "Scoped task before rebind",
-				Instructions:  "Verify migration",
-				ExecutionMode: protocol.TaskExecutionModeClaimable,
-			}},
+			Tasks: []SubmittedTaskSpec{
+				{
+					Title:         "Scoped task before rebind",
+					Instructions:  "Verify migration",
+					ExecutionMode: protocol.TaskExecutionModeClaimable,
+				},
+				{
+					Title:         "Claimed task before rebind",
+					Instructions:  "Verify claim migration",
+					ExecutionMode: protocol.TaskExecutionModeClaimable,
+				},
+			},
 		})
 		require.Nil(t, submitResponse.Error)
 		var submitResult SubmitTasksResult
 		require.NoError(t, json.Unmarshal(submitResponse.Result, &submitResult))
-		require.Len(t, submitResult.Tasks, 1)
+		require.Len(t, submitResult.Tasks, 2)
 		taskID := submitResult.Tasks[0].ID
+		claimedTaskID := submitResult.Tasks[1].ID
+
+		claimTaskResponse := callToolOnConnection(t, connection, "claim-task-1", "claim_task", ClaimTaskInput{
+			ThreadID:   workThread.ID,
+			TaskID:     claimedTaskID,
+			TTLSeconds: 120,
+		})
+		require.Nil(t, claimTaskResponse.Error)
+		var claimedTaskResult ClaimTaskResult
+		require.NoError(t, json.Unmarshal(claimTaskResponse.Result, &claimedTaskResult))
+		require.True(t, claimedTaskResult.Claimed)
+		require.NotNil(t, claimedTaskResult.Claim)
 
 		// Now PostToolUse triggers mail.identify, rebinding the session in place to derivedID.
 		identified := sendIdentifyOnConnection(
@@ -1258,7 +1277,7 @@ func TestMailboxReclaim_LateRebindMigratesResourceClaimsSchedulesAndScopedTasks(
 		})
 		require.Nil(t, cancelScheduleResponse.Error, "cancelling pre-rebind schedule must succeed")
 
-		// 3. Modify the scoped task submitted before rebind and detach from workThread.
+		// 3. Modify the scoped task submitted before rebind, renew/release the claimed task, and detach from workThread.
 		cancelSummary := "Cancelled by owning session after rebind"
 		updateTaskResponse := callToolOnConnection(t, connection, "task-cancel", "update_task", UpdateTaskInput{
 			TaskID:  taskID,
@@ -1267,9 +1286,407 @@ func TestMailboxReclaim_LateRebindMigratesResourceClaimsSchedulesAndScopedTasks(
 		})
 		require.Nil(t, updateTaskResponse.Error, "scoped caller must retain ownership of pre-rebind submitted task")
 
+		renewTaskClaimResponse := callToolOnConnection(t, connection, "claim-task-renew", "renew_task_claim", RenewTaskClaimInput{
+			TaskID:     claimedTaskID,
+			ClaimEpoch: claimedTaskResult.Claim.Epoch,
+			ClaimToken: claimedTaskResult.Claim.Token,
+			TTLSeconds: 180,
+		})
+		require.Nil(t, renewTaskClaimResponse.Error, "renewing pre-rebind task claim must succeed")
+
+		releaseTaskClaimResponse := callToolOnConnection(t, connection, "claim-task-release", "release_task_claim", ReleaseTaskClaimInput{
+			TaskID:     claimedTaskID,
+			ClaimEpoch: claimedTaskResult.Claim.Epoch,
+			ClaimToken: claimedTaskResult.Claim.Token,
+			Reason:     "done verifying",
+		})
+		require.Nil(t, releaseTaskClaimResponse.Error, "releasing pre-rebind task claim must succeed")
+
 		detachResponse := callToolOnConnection(t, connection, "detach-1", "detach_thread", DetachThreadInput{
 			ThreadID: workThread.ID,
 		})
 		require.Nil(t, detachResponse.Error, "detaching pre-rebind thread attachment must succeed")
+	})
+}
+
+func TestMailboxReclaim_RebindDoesNotMigrateOtherSessionsGrantsPrincipalsOrScopes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
+
+		const masterToken = "cross-session-rebind-guard-token"
+		service, err := NewService(ServiceOptions{
+			Store: openedStore,
+			Token: masterToken,
+		})
+		require.NoError(t, err)
+		defer service.Close()
+
+		adminCaller := CallerIdentity{
+			Kind:          "operator",
+			OperatorID:    "admin",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}
+		workThread, _, err := service.CreateThread(adminCaller, CreateThreadInput{Title: "Victim Thread"})
+		require.NoError(t, err)
+
+		victimGrant, err := service.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label: "victim-grant",
+			Scope: protocol.AccessGrantScope{
+				ThreadIDs:    []string{protocol.LobbyThreadID, workThread.ID},
+				RoomChannels: []string{protocol.AllRoomChannels},
+				Operations:   []string{protocol.AccessOpRead, protocol.AccessOpPost, protocol.AccessOpClaim, protocol.AccessOpDelegate},
+			},
+		})
+		require.NoError(t, err)
+
+		siblingGrant, err := service.CreateAccessGrant(adminCaller, CreateAccessGrantInput{
+			Label: "sibling-grant",
+			Scope: protocol.AccessGrantScope{
+				ThreadIDs:    []string{protocol.LobbyThreadID, workThread.ID},
+				RoomChannels: []string{protocol.AllRoomChannels},
+				Operations:   []string{protocol.AccessOpRead, protocol.AccessOpPost, protocol.AccessOpClaim, protocol.AccessOpDelegate},
+			},
+		})
+		require.NoError(t, err)
+
+		server := newInMemoryServer(t, service.Handler())
+		defer server.Close()
+
+		victimClientID := "mcp-client-victim-shared"
+		victimConnection, victimWelcome := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			victimGrant.Token,
+			victimClientID,
+			"sess-victim-owner",
+			&protocol.ClientMailRegistration{RequestedName: "victim-owner", Host: "fabrica", Harness: "claude"},
+		)
+		defer victimConnection.Close(websocket.StatusNormalClosure, "done")
+		require.NotNil(t, victimWelcome.Mailbox)
+
+		// Victim creates a schedule, submits two tasks, and claims one of them.
+		victimScheduleResponse := callToolOnConnection(t, victimConnection, "v-sched-1", "schedule_message", ScheduleMessageInput{
+			IdempotencyKey: "victim-sched-1",
+			TargetKind:     protocol.ScheduleTargetKindRoom,
+			ThreadID:       workThread.ID,
+			Kind:           "guidance",
+			Body:           "Victim scheduled reminder",
+			InSeconds:      600,
+		})
+		require.Nil(t, victimScheduleResponse.Error)
+		var victimScheduleResult ScheduleMessageResult
+		require.NoError(t, json.Unmarshal(victimScheduleResponse.Result, &victimScheduleResult))
+		victimScheduleID := victimScheduleResult.Schedule.ID
+
+		victimSubmitResponse := callToolOnConnection(t, victimConnection, "v-submit-1", "submit_tasks", SubmitTasksInput{
+			ThreadID:       workThread.ID,
+			IdempotencyKey: "victim-submit-1",
+			Tasks: []SubmittedTaskSpec{
+				{
+					Title:         "Victim submitted task",
+					Instructions:  "Must keep victim Origin.ClientID",
+					ExecutionMode: protocol.TaskExecutionModeClaimable,
+				},
+				{
+					Title:         "Victim claimed task",
+					Instructions:  "Must keep victim Claim.ClaimerID",
+					ExecutionMode: protocol.TaskExecutionModeClaimable,
+				},
+			},
+		})
+		require.Nil(t, victimSubmitResponse.Error)
+		var victimSubmitResult SubmitTasksResult
+		require.NoError(t, json.Unmarshal(victimSubmitResponse.Result, &victimSubmitResult))
+		require.Len(t, victimSubmitResult.Tasks, 2)
+		submittedTaskID := victimSubmitResult.Tasks[0].ID
+		claimedTaskID := victimSubmitResult.Tasks[1].ID
+
+		victimClaimResponse := callToolOnConnection(t, victimConnection, "v-claim-1", "claim_task", ClaimTaskInput{
+			ThreadID:   workThread.ID,
+			TaskID:     claimedTaskID,
+			TTLSeconds: 180,
+		})
+		require.Nil(t, victimClaimResponse.Error)
+		var victimClaimResult ClaimTaskResult
+		require.NoError(t, json.Unmarshal(victimClaimResponse.Result, &victimClaimResult))
+		require.True(t, victimClaimResult.Claimed)
+		require.NotNil(t, victimClaimResult.Claim)
+
+		// Also create a full-authority master-token victim schedule and task under a distinct session
+		// so we verify header-narrowed and sibling master-token sessions cannot hijack them either.
+		masterVictimClientID := "mcp-client-master-victim"
+		masterVictimConnection, _ := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			masterVictimClientID,
+			"sess-master-victim",
+			&protocol.ClientMailRegistration{RequestedName: "master-victim", Host: "fabrica", Harness: "claude"},
+		)
+		defer masterVictimConnection.Close(websocket.StatusNormalClosure, "done")
+
+		masterScheduleResponse := callToolOnConnection(t, masterVictimConnection, "mv-sched", "schedule_message", ScheduleMessageInput{
+			IdempotencyKey: "master-victim-sched",
+			TargetKind:     protocol.ScheduleTargetKindRoom,
+			ThreadID:       workThread.ID,
+			Kind:           "guidance",
+			Body:           "Master victim schedule",
+			InSeconds:      600,
+		})
+		require.Nil(t, masterScheduleResponse.Error)
+		var masterScheduleResult ScheduleMessageResult
+		require.NoError(t, json.Unmarshal(masterScheduleResponse.Result, &masterScheduleResult))
+		masterScheduleID := masterScheduleResult.Schedule.ID
+
+		masterSubmitResponse := callToolOnConnection(t, masterVictimConnection, "mv-submit", "submit_tasks", SubmitTasksInput{
+			ThreadID:       workThread.ID,
+			IdempotencyKey: "master-victim-submit",
+			Tasks: []SubmittedTaskSpec{{
+				Title:         "Master victim task",
+				Instructions:  "Must stay owned by master-victim",
+				ExecutionMode: protocol.TaskExecutionModeClaimable,
+			}},
+		})
+		require.Nil(t, masterSubmitResponse.Error)
+		var masterSubmitResult SubmitTasksResult
+		require.NoError(t, json.Unmarshal(masterSubmitResponse.Result, &masterSubmitResult))
+		masterTaskID := masterSubmitResult.Tasks[0].ID
+
+		// Attacker 1: Sibling scoped grant connects with victimClientID and rebinds to a derived ID.
+		attackerDerived1, valid := protocol.DeriveHarnessSessionClientID("claude", "attacker-sibling-grant")
+		require.True(t, valid)
+		siblingConnection, _ := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			siblingGrant.Token,
+			victimClientID,
+			"sess-attacker-sibling",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		defer siblingConnection.Close(websocket.StatusNormalClosure, "done")
+		siblingIdentified := sendIdentifyOnConnection(
+			t,
+			siblingConnection,
+			"att-id-1",
+			attackerDerived1,
+			"sess-attacker-sibling",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		require.Nil(t, siblingIdentified.Error)
+
+		// Attacker 2: Header-narrowed master token connects with masterVictimClientID and rebinds to a derived ID.
+		attackerDerived2, valid := protocol.DeriveHarnessSessionClientID("claude", "attacker-narrowed-header")
+		require.True(t, valid)
+		narrowedHeaders := http.Header{}
+		narrowedHeaders.Set("Authorization", "Bearer "+masterToken)
+		narrowedHeaders.Set("X-Orchestra-Scope-Threads", protocol.LobbyThreadID)
+		narrowedConnection, _, err := dialOrchestratorClientWithHeaders(
+			t,
+			server,
+			narrowedHeaders,
+			masterVictimClientID,
+			"sess-attacker-narrowed",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		require.NoError(t, err)
+		defer narrowedConnection.Close(websocket.StatusNormalClosure, "done")
+		narrowedIdentified := sendIdentifyOnConnection(
+			t,
+			narrowedConnection,
+			"att-id-2",
+			attackerDerived2,
+			"sess-attacker-narrowed",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		require.Nil(t, narrowedIdentified.Error)
+
+		// Attacker 3: Another full-authority session (different SessionID) connects with masterVictimClientID and rebinds.
+		attackerDerived3, valid := protocol.DeriveHarnessSessionClientID("claude", "attacker-other-session")
+		require.True(t, valid)
+		otherSessionConnection, _ := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			masterVictimClientID,
+			"sess-attacker-other",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		defer otherSessionConnection.Close(websocket.StatusNormalClosure, "done")
+		otherIdentified := sendIdentifyOnConnection(
+			t,
+			otherSessionConnection,
+			"att-id-3",
+			attackerDerived3,
+			"sess-attacker-other",
+			&protocol.ClientMailRegistration{Host: "fabrica", Harness: "claude"},
+		)
+		require.Nil(t, otherIdentified.Error)
+
+		// Attacker 4: Different Tailscale principal migrating in state cannot touch either victim's records.
+		bobOwner := mailboxOwnerFromAuth(AuthContext{
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "bob@example.com",
+			VerifiedNode:  "bob-laptop",
+			FullAuthority: true,
+		}, true)
+		bobMailbox, err := service.registerClientMailboxForAuth(AuthContext{
+			PrincipalKind: protocol.PrincipalKindTailscaleUser,
+			PrincipalID:   "bob@example.com",
+			VerifiedNode:  "bob-laptop",
+			FullAuthority: true,
+		}, true, victimClientID, "sess-bob-attacker", &protocol.ClientMailRegistration{Host: "fabrica"})
+		require.NoError(t, err)
+		attackerDerived4, valid := protocol.DeriveHarnessSessionClientID("claude", "attacker-bob-tailscale")
+		require.True(t, valid)
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			migrateReboundClientSessionOwnershipInState(
+				state,
+				"sess-bob-attacker",
+				bobMailbox,
+				bobMailbox.ID,
+				victimClientID,
+				attackerDerived4,
+				bobOwner,
+			)
+			return nil
+		})
+		require.NoError(t, err)
+
+		// Verify store records for both victims are completely untouched!
+		readErr := openedStore.Read(func(state *store.State) error {
+			submittedTask := state.Tasks[submittedTaskID]
+			assert.Equal(t, victimClientID, submittedTask.Origin.ClientID)
+			assert.Equal(t, "sess-victim-owner", submittedTask.Origin.SessionID)
+
+			claimedTask := state.Tasks[claimedTaskID]
+			require.NotNil(t, claimedTask.Claim)
+			assert.Equal(t, victimClientID, claimedTask.Claim.ClaimerID)
+			assert.Equal(t, "sess-victim-owner", claimedTask.Claim.ClaimerSessionID)
+
+			victimSchedule := state.Schedules[victimScheduleID]
+			assert.Equal(t, victimClientID, victimSchedule.CreatorClientID)
+			assert.Equal(t, "sess-victim-owner", victimSchedule.CreatorSessionID)
+			assert.Equal(t, "grant:"+victimGrant.Grant.ID, victimSchedule.SourceKey)
+
+			masterTask := state.Tasks[masterTaskID]
+			assert.Equal(t, masterVictimClientID, masterTask.Origin.ClientID)
+			assert.Equal(t, "sess-master-victim", masterTask.Origin.SessionID)
+
+			masterSchedule := state.Schedules[masterScheduleID]
+			assert.Equal(t, masterVictimClientID, masterSchedule.CreatorClientID)
+			assert.Equal(t, "sess-master-victim", masterSchedule.CreatorSessionID)
+			assert.Equal(t, "orchestrator-client:"+masterVictimClientID, masterSchedule.SourceKey)
+			return nil
+		})
+		require.NoError(t, readErr)
+
+		// Victim can still renew its task claim, update its task, and cancel its schedule.
+		renewVictimClaim := callToolOnConnection(t, victimConnection, "v-renew", "renew_task_claim", RenewTaskClaimInput{
+			TaskID:     claimedTaskID,
+			ClaimEpoch: victimClaimResult.Claim.Epoch,
+			ClaimToken: victimClaimResult.Claim.Token,
+			TTLSeconds: 180,
+		})
+		require.Nil(t, renewVictimClaim.Error)
+
+		cancelSummary := "Victim retains task control"
+		updateVictimTask := callToolOnConnection(t, victimConnection, "v-update", "update_task", UpdateTaskInput{
+			TaskID:  submittedTaskID,
+			Status:  "cancelled",
+			Summary: &cancelSummary,
+		})
+		require.Nil(t, updateVictimTask.Error)
+
+		cancelVictimSchedule := callToolOnConnection(t, victimConnection, "v-cancel-sched", "cancel_schedule", CancelScheduleInput{
+			ScheduleID: victimScheduleID,
+		})
+		require.Nil(t, cancelVictimSchedule.Error)
+
+		// Scope-only in-process CallerIdentity (empty principal fields, non-nil Scope) is treated as
+		// scope-restricted and cannot hijack a principal-owned mailbox by SessionID.
+		scopeOnlyCaller := CallerIdentity{
+			Kind:      "orchestrator-client",
+			ClientID:  "attacker-scope-only",
+			SessionID: "sess-master-victim",
+			Scope: &protocol.AccessGrantScope{
+				ThreadIDs:  []string{protocol.LobbyThreadID},
+				Operations: []string{protocol.AccessOpRead},
+			},
+		}
+		scopeOnlyOwner := mailboxOwnerFromCaller(scopeOnlyCaller)
+		assert.True(t, scopeOnlyOwner.authenticated)
+		assert.False(t, scopeOnlyOwner.fullAuthority)
+		scopeOnlyIdentity, err := service.GetMailIdentity(scopeOnlyCaller)
+		require.NoError(t, err)
+		assert.NotEqual(t, "master-victim@fabrica", scopeOnlyIdentity.Address)
+
+		// Cancelled WaitForActivity must not advance attachment.AcknowledgedSeq for undelivered events.
+		_, _, err = service.AttachThread(CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      masterVictimClientID,
+			SessionID:     "sess-master-victim",
+			PrincipalKind: protocol.PrincipalKindToken,
+			PrincipalID:   "master-token",
+		}, AttachThreadInput{ThreadID: workThread.ID})
+		require.NoError(t, err)
+
+		var acknowledgedBefore int64
+		_ = openedStore.Read(func(state *store.State) error {
+			if attachment, exists := state.ActiveAttachmentForThread(workThread.ID); exists {
+				acknowledgedBefore = attachment.AcknowledgedSeq
+			}
+			return nil
+		})
+
+		waitContext, cancelWait := context.WithCancel(t.Context())
+		waitOutcome := make(chan WaitForActivityResult, 1)
+		go func() {
+			waitResult, waitErr := service.WaitForActivity(waitContext, CallerIdentity{
+				Kind:          "orchestrator-client",
+				ClientID:      masterVictimClientID,
+				SessionID:     "sess-master-victim",
+				PrincipalKind: protocol.PrincipalKindToken,
+				PrincipalID:   "master-token",
+			}, WaitForActivityInput{
+				ThreadID:            workThread.ID,
+				TimeoutMilliseconds: 15000,
+			})
+			if waitErr == nil {
+				waitOutcome <- waitResult
+			}
+		}()
+		synctest.Wait()
+
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			stream := state.EventStreams[workThread.ID]
+			stream.Head++
+			state.EventStreams[workThread.ID] = stream
+			state.ThreadEvents[workThread.ID] = append(state.ThreadEvents[workThread.ID], protocol.TaskEventEntry{
+				Sequence:   stream.Head,
+				ThreadID:   workThread.ID,
+				Type:       "thread.updated",
+				Summary:    "Committed concurrently with context cancellation",
+				OccurredAt: service.nowUTC(),
+			})
+			return nil
+		})
+		require.NoError(t, err)
+		cancelWait()
+		synctest.Wait()
+		cancelledResult := <-waitOutcome
+		assert.True(t, cancelledResult.TimedOut)
+		assert.Empty(t, cancelledResult.Events)
+
+		var acknowledgedAfterCancel int64
+		_ = openedStore.Read(func(state *store.State) error {
+			if attachment, exists := state.ActiveAttachmentForThread(workThread.ID); exists {
+				acknowledgedAfterCancel = attachment.AcknowledgedSeq
+			}
+			return nil
+		})
+		assert.Equal(t, acknowledgedBefore, acknowledgedAfterCancel, "cancelled wait_for_activity must not advance AcknowledgedSeq")
 	})
 }

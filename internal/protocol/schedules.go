@@ -27,6 +27,7 @@ type ScheduledMessage struct {
 	Digest              string            `json:"digest"`
 	CreatorKind         string            `json:"creatorKind"`
 	CreatorClientID     string            `json:"creatorClientId,omitempty"`
+	CreatorSessionID    string            `json:"creatorSessionId,omitempty"`
 	CreatorOperatorID   string            `json:"creatorOperatorId,omitempty"`
 	CreatorRunID        string            `json:"creatorRunId,omitempty"`
 	CreatorInstanceID   string            `json:"creatorInstanceId,omitempty"`

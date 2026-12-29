@@ -314,6 +314,7 @@ func (service *Service) SubmitTasks(caller CallerIdentity, input SubmitTasksInpu
 			Kind:          caller.Kind,
 			SubmissionID:  submissionID,
 			ClientID:      caller.ClientID,
+			SessionID:     caller.SessionID,
 			RunID:         caller.RunID,
 			TaskID:        parentTaskID,
 			InstanceID:    caller.InstanceID,
