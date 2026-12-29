@@ -593,6 +593,8 @@ func runMCPBridge(
 			return runMCPStatus(operationContext, arguments[1:], standardOutput, standardError, lookupEnvironment)
 		case "hook":
 			return runMCPHook(operationContext, arguments[1:], standardInput, standardOutput, standardError, lookupEnvironment)
+		case "statusline":
+			return runMCPStatusLine(operationContext, arguments[1:], standardInput, standardOutput, standardError, lookupEnvironment)
 		}
 	}
 	if hasHelpFlag(arguments) {
@@ -601,7 +603,8 @@ func runMCPBridge(
   orchestra mcp <install|uninstall|status> [flags]
 
 Subcommands:
-  install     Register Orchestra MCP once across local harnesses (Antigravity, Claude Code, Codex, OpenCode)
+  install     Register Orchestra MCP once across local harnesses (Antigravity, Claude Code, Codex, OpenCode);
+              --checkpoint-hook and --status-line add optional integrations
   uninstall   Remove Orchestra MCP entries from local harness config files
   status      Inspect local master discovery state and per-harness MCP registration
 

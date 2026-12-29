@@ -1,0 +1,5 @@
+{
+  "name": "orchestra-status",
+  "version": "0.1.0",
+  "description": "Shows this session's Orchestra name and unread counts in the status line. Managed by Orchestra: `orchestra mcp uninstall --harness claude` removes it."
+}

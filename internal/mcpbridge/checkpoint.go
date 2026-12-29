@@ -358,7 +358,21 @@ func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, con
 	if operationContext.Err() != nil {
 		return nil, false
 	}
-	requestID := fmt.Sprintf("checkpoint-%d", bridge.requestSequence.Add(1))
+	response, ok := bridge.requestFromHub(operationContext, connection, "inbox.checkpoint")
+	if !ok {
+		return nil, false
+	}
+	return response.Checkpoint, true
+}
+
+// requestFromHub sends an argument-free request of messageType over connection
+// and waits for its correlated reply until operationContext ends.
+func (bridge *Bridge) requestFromHub(
+	operationContext context.Context,
+	connection *websocket.Conn,
+	messageType string,
+) (protocol.OrchestratorServerMessage, bool) {
+	requestID := fmt.Sprintf("%s-%d", messageType, bridge.requestSequence.Add(1))
 	responseChannel := make(chan protocol.OrchestratorServerMessage, 1)
 
 	bridge.pendingMutex.Lock()
@@ -372,12 +386,12 @@ func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, con
 	}()
 
 	encoded, err := json.Marshal(protocol.OrchestratorClientMessage{
-		Type:      "inbox.checkpoint",
+		Type:      messageType,
 		RequestID: requestID,
 		At:        time.Now().UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
-		return nil, false
+		return protocol.OrchestratorServerMessage{}, false
 	}
 
 	// Decouple WebSocket write context from hook deadline so a short timeout
@@ -386,17 +400,17 @@ func (bridge *Bridge) fetchInboxCheckpoint(operationContext context.Context, con
 	writeErr := connection.Write(writeContext, websocket.MessageText, encoded)
 	cancelWrite()
 	if writeErr != nil {
-		return nil, false
+		return protocol.OrchestratorServerMessage{}, false
 	}
 
 	select {
 	case response := <-responseChannel:
 		if response.Error != nil {
-			return nil, false
+			return protocol.OrchestratorServerMessage{}, false
 		}
-		return response.Checkpoint, true
+		return response, true
 	case <-operationContext.Done():
-		return nil, false
+		return protocol.OrchestratorServerMessage{}, false
 	}
 }
 

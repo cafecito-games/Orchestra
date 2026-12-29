@@ -245,7 +245,7 @@ func TestAntigravityCheckpoint_EndToEndAndZeroIdleTraffic(t *testing.T) {
 	assert.Equal(t, seqBefore, agyHarness.bridge.requestSequence.Load(), "100 idle checkpoints must send 0 hub requests")
 
 	// Shutdown removes the bridge registration file.
-	agyHarness.bridge.stopAntigravityCheckpointServer()
+	agyHarness.bridge.antigravityHook.stop()
 	_, statErr := os.Stat(recordPath)
 	require.ErrorIs(t, statErr, os.ErrNotExist)
 }

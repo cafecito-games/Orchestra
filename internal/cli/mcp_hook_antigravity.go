@@ -195,21 +195,40 @@ func queryAntigravityBridgeCheckpoint(
 	record localstate.AntigravityBridgeRecord,
 	hookRequest mcpbridge.AntigravityHookRequest,
 ) (string, bool) {
-	if !isValidLoopbackAddress(record.Address) {
+	var hookResponse mcpbridge.AntigravityHookResponse
+	if !postToAntigravityBridge(operationContext, record, mcpbridge.AntigravityHookEndpointPath, hookRequest, &hookResponse) {
 		return "", false
 	}
-	encodedRequest, err := json.Marshal(hookRequest)
-	if err != nil {
+	if hookResponse.BridgePID != record.BridgePID || hookResponse.HostPID != hookRequest.HostPID {
 		return "", false
+	}
+	return hookResponse.Hint, true
+}
+
+// postToAntigravityBridge sends request to one endpoint of the bridge described
+// by record and decodes a successful reply into response.
+func postToAntigravityBridge(
+	operationContext context.Context,
+	record localstate.AntigravityBridgeRecord,
+	endpointPath string,
+	request any,
+	response any,
+) bool {
+	if !isValidLoopbackAddress(record.Address) {
+		return false
+	}
+	encodedRequest, err := json.Marshal(request)
+	if err != nil {
+		return false
 	}
 
 	callContext, cancel := context.WithTimeout(operationContext, antigravityHookHTTPTimeout)
 	defer cancel()
 
-	endpointURL := "http://" + strings.TrimSpace(record.Address) + mcpbridge.AntigravityHookEndpointPath
+	endpointURL := "http://" + strings.TrimSpace(record.Address) + endpointPath
 	httpRequest, err := http.NewRequestWithContext(callContext, http.MethodPost, endpointURL, bytes.NewReader(encodedRequest))
 	if err != nil {
-		return "", false
+		return false
 	}
 	httpRequest.Header.Set("Authorization", "Bearer "+record.Token)
 	httpRequest.Header.Set("Content-Type", "application/json")
@@ -226,27 +245,20 @@ func queryAntigravityBridgeCheckpoint(
 			return http.ErrUseLastResponse
 		},
 	}
-	response, err := httpClient.Do(httpRequest)
+	httpResponse, err := httpClient.Do(httpRequest)
 	if err != nil {
-		return "", false
+		return false
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return "", false
+	defer httpResponse.Body.Close()
+	if httpResponse.StatusCode != http.StatusOK {
+		return false
 	}
 
-	responseBytes, readErr := io.ReadAll(io.LimitReader(response.Body, antigravityHookResponseMaxBytes+1))
+	responseBytes, readErr := io.ReadAll(io.LimitReader(httpResponse.Body, antigravityHookResponseMaxBytes+1))
 	if readErr != nil || len(responseBytes) > antigravityHookResponseMaxBytes {
-		return "", false
+		return false
 	}
-	var hookResponse mcpbridge.AntigravityHookResponse
-	if json.Unmarshal(responseBytes, &hookResponse) != nil {
-		return "", false
-	}
-	if hookResponse.BridgePID != record.BridgePID || hookResponse.HostPID != hookRequest.HostPID {
-		return "", false
-	}
-	return hookResponse.Hint, true
+	return json.Unmarshal(responseBytes, response) == nil
 }
 
 func writeAntigravityNoOp(output io.Writer) {

@@ -2,17 +2,11 @@ package mcpbridge
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -44,19 +38,6 @@ type AntigravityHookResponse struct {
 	BridgePID int    `json:"bridgePid"`
 	HostPID   int    `json:"hostPid"`
 	Hint      string `json:"hint,omitempty"`
-}
-
-type antigravityHookState struct {
-	mutex       sync.Mutex
-	started     bool
-	closed      bool
-	listener    net.Listener
-	httpServer  *http.Server
-	token       string
-	registryDir string
-	bridgePID   int
-	hostPID     int
-	address     string
 }
 
 func (bridge *Bridge) antigravityRegistryDir() string {
@@ -98,140 +79,20 @@ func (bridge *Bridge) currentHostParentPID() int {
 // AntigravityHookRecord returns the active local hook IPC registration record,
 // if the Antigravity checkpoint endpoint has been started.
 func (bridge *Bridge) AntigravityHookRecord() (localstate.AntigravityBridgeRecord, bool) {
-	bridge.antigravityHook.mutex.Lock()
-	defer bridge.antigravityHook.mutex.Unlock()
-	if !bridge.antigravityHook.started || bridge.antigravityHook.closed {
-		return localstate.AntigravityBridgeRecord{}, false
-	}
-	return localstate.AntigravityBridgeRecord{
-		BridgePID: bridge.antigravityHook.bridgePID,
-		HostPID:   bridge.antigravityHook.hostPID,
-		Address:   bridge.antigravityHook.address,
-		Token:     bridge.antigravityHook.token,
-	}, true
-}
-
-func (bridge *Bridge) resetAntigravityHookState() {
-	bridge.antigravityHook.mutex.Lock()
-	bridge.antigravityHook.closed = false
-	bridge.antigravityHook.mutex.Unlock()
+	return bridge.antigravityHook.record()
 }
 
 func (bridge *Bridge) ensureAntigravityCheckpointServer() {
-	registryDir := bridge.antigravityRegistryDir()
-	hostPID := bridge.antigravityHostPID()
-	if registryDir == "" || hostPID <= 0 {
-		return
-	}
-
-	bridge.antigravityHook.mutex.Lock()
-	if bridge.antigravityHook.started || bridge.antigravityHook.closed {
-		bridge.antigravityHook.mutex.Unlock()
-		return
-	}
-	bridge.antigravityHook.started = true
-	bridge.antigravityHook.mutex.Unlock()
-
-	tokenBytes := make([]byte, 32)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		bridge.revertAntigravityStartFailed()
-		return
-	}
-	token := hex.EncodeToString(tokenBytes)
-
-	var listenConfig net.ListenConfig
-	listener, err := listenConfig.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		bridge.revertAntigravityStartFailed()
-		return
-	}
-
 	bridgePID := bridge.antigravityBridgePID()
-	address := listener.Addr().String()
-	mux := http.NewServeMux()
-	mux.HandleFunc(AntigravityHookEndpointPath, func(writer http.ResponseWriter, request *http.Request) {
-		bridge.handleAntigravityHookHTTP(writer, request, token, bridgePID, hostPID)
+	hostPID := bridge.antigravityHostPID()
+	bridge.antigravityHook.start(bridge.antigravityRegistryDir(), bridgePID, hostPID, func(mux *http.ServeMux, token string) {
+		mux.HandleFunc(AntigravityHookEndpointPath, func(writer http.ResponseWriter, request *http.Request) {
+			bridge.handleAntigravityHookHTTP(writer, request, token, bridgePID, hostPID)
+		})
+		mux.HandleFunc(StatusEndpointPath, func(writer http.ResponseWriter, request *http.Request) {
+			bridge.handleStatusHTTP(writer, request, token, bridgePID, hostPID)
+		})
 	})
-	httpServer := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 1 * time.Second,
-		ReadTimeout:       2 * time.Second,
-		IdleTimeout:       5 * time.Second,
-	}
-
-	bridge.antigravityHook.mutex.Lock()
-	if bridge.antigravityHook.closed {
-		bridge.antigravityHook.mutex.Unlock()
-		_ = listener.Close()
-		return
-	}
-	bridge.antigravityHook.listener = listener
-	bridge.antigravityHook.httpServer = httpServer
-	bridge.antigravityHook.token = token
-	bridge.antigravityHook.registryDir = registryDir
-	bridge.antigravityHook.bridgePID = bridgePID
-	bridge.antigravityHook.hostPID = hostPID
-	bridge.antigravityHook.address = address
-	bridge.antigravityHook.mutex.Unlock()
-
-	go func() {
-		if serveErr := httpServer.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			return
-		}
-	}()
-
-	record := localstate.AntigravityBridgeRecord{
-		BridgePID: bridgePID,
-		HostPID:   hostPID,
-		Address:   address,
-		Token:     token,
-	}
-	if _, writeErr := localstate.WriteAntigravityBridgeRecord(registryDir, record); writeErr != nil {
-		bridge.stopAntigravityCheckpointServer()
-		return
-	}
-
-	// Guard against stopAntigravityCheckpointServer racing with the record write.
-	bridge.antigravityHook.mutex.Lock()
-	closedDuringWrite := bridge.antigravityHook.closed
-	bridge.antigravityHook.mutex.Unlock()
-	if closedDuringWrite {
-		_ = localstate.RemoveAntigravityBridgeRecord(registryDir, bridgePID)
-	}
-}
-
-func (bridge *Bridge) revertAntigravityStartFailed() {
-	bridge.antigravityHook.mutex.Lock()
-	bridge.antigravityHook.started = false
-	bridge.antigravityHook.mutex.Unlock()
-}
-
-func (bridge *Bridge) stopAntigravityCheckpointServer() {
-	bridge.antigravityHook.mutex.Lock()
-	bridge.antigravityHook.closed = true
-	httpServer := bridge.antigravityHook.httpServer
-	listener := bridge.antigravityHook.listener
-	registryDir := bridge.antigravityHook.registryDir
-	bridgePID := bridge.antigravityHook.bridgePID
-	bridge.antigravityHook.started = false
-	bridge.antigravityHook.httpServer = nil
-	bridge.antigravityHook.listener = nil
-	bridge.antigravityHook.token = ""
-	bridge.antigravityHook.address = ""
-	bridge.antigravityHook.mutex.Unlock()
-
-	if httpServer != nil {
-		shutdownContext, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		if shutdownErr := httpServer.Shutdown(shutdownContext); shutdownErr != nil {
-			_ = httpServer.Close()
-		}
-		cancel()
-	} else if listener != nil {
-		_ = listener.Close()
-	}
-	if registryDir != "" && bridgePID > 0 {
-		_ = localstate.RemoveAntigravityBridgeRecord(registryDir, bridgePID)
-	}
 }
 
 func (bridge *Bridge) noteAntigravityToolMeta(meta mcp.Meta) {
@@ -304,14 +165,7 @@ func (bridge *Bridge) handleAntigravityHookHTTP(
 	bridgePID int,
 	hostPID int,
 ) {
-	if request.Method != http.MethodPost {
-		writer.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	expectedHeader := "Bearer " + expectedToken
-	actualHeader := request.Header.Get("Authorization")
-	if subtle.ConstantTimeCompare([]byte(actualHeader), []byte(expectedHeader)) != 1 {
-		writer.WriteHeader(http.StatusUnauthorized)
+	if !authorizeLoopbackRequest(writer, request, expectedToken) {
 		return
 	}
 

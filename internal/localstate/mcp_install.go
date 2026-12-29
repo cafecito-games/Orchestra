@@ -37,6 +37,7 @@ type HarnessMCPStatus struct {
 	Arguments      []string              `json:"args,omitempty"`
 	Action         string                `json:"action,omitempty"`
 	CheckpointHook *CheckpointHookStatus `json:"checkpointHook,omitempty"`
+	StatusLine     *StatusLineStatus     `json:"statusLine,omitempty"`
 }
 
 type MCPInstallOptions struct {
@@ -44,6 +45,7 @@ type MCPInstallOptions struct {
 	BinaryPath        string
 	MailName          string
 	CheckpointHook    bool
+	StatusLine        bool
 	DryRun            bool
 	LookupEnvironment func(string) (string, bool)
 	LookPath          func(string) (string, error)
@@ -91,6 +93,10 @@ func InspectHarnessMCPConfigs(
 		} else {
 			hookStatus = &CheckpointHookStatus{Supported: false}
 		}
+		statusLineStatus := &StatusLineStatus{Supported: false}
+		if descriptor.statusLine != nil {
+			statusLineStatus = inspectStatusLine(*descriptor.statusLine, configured)
+		}
 		statuses = append(statuses, HarnessMCPStatus{
 			Target:         descriptor.target,
 			Label:          descriptor.label,
@@ -100,6 +106,7 @@ func InspectHarnessMCPConfigs(
 			Command:        command,
 			Arguments:      arguments,
 			CheckpointHook: hookStatus,
+			StatusLine:     statusLineStatus,
 		})
 	}
 	return statuses, nil
@@ -189,6 +196,21 @@ func InstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, er
 				}
 			}
 		}
+		var statusLineStatus *StatusLineStatus
+		if options.StatusLine {
+			if descriptor.statusLine != nil {
+				var statusLineErr error
+				statusLineStatus, statusLineErr = installStatusLine(*descriptor.statusLine, descriptor.label, binaryPath, versionProbe, options.DryRun)
+				if statusLineErr != nil {
+					return nil, fmt.Errorf("configure %s status line (%s): %w", descriptor.label, descriptor.statusLine.configPath, statusLineErr)
+				}
+			} else {
+				statusLineStatus = &StatusLineStatus{
+					Action: "unavailable",
+					Reason: "status line is not supported for " + descriptor.label,
+				}
+			}
+		}
 		results = append(results, HarnessMCPStatus{
 			Target:         descriptor.target,
 			Label:          descriptor.label,
@@ -199,6 +221,7 @@ func InstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, er
 			Arguments:      slices.Clone(bridgeArguments),
 			Action:         action,
 			CheckpointHook: hookStatus,
+			StatusLine:     statusLineStatus,
 		})
 	}
 	return results, nil
@@ -232,7 +255,8 @@ func UninstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, 
 			}
 			hookConfiguredBefore = inspectedHook.Configured
 		}
-		if !explicitSelection && !configuredBefore && !hookConfiguredBefore && !descriptor.detected {
+		statusLineConfiguredBefore := descriptor.statusLine != nil && inspectStatusLine(*descriptor.statusLine, configuredBefore).Configured
+		if !explicitSelection && !configuredBefore && !hookConfiguredBefore && !statusLineConfiguredBefore && !descriptor.detected {
 			continue
 		}
 
@@ -256,6 +280,14 @@ func UninstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, 
 			}
 			hookStatus = removedHook
 		}
+		var statusLineStatus *StatusLineStatus
+		if descriptor.statusLine != nil {
+			var statusLineErr error
+			statusLineStatus, statusLineErr = uninstallStatusLine(*descriptor.statusLine, configuredBefore, options.DryRun)
+			if statusLineErr != nil {
+				return nil, fmt.Errorf("remove %s status line (%s): %w", descriptor.label, descriptor.statusLine.configPath, statusLineErr)
+			}
+		}
 		results = append(results, HarnessMCPStatus{
 			Target:         descriptor.target,
 			Label:          descriptor.label,
@@ -264,6 +296,7 @@ func UninstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, 
 			Configured:     options.DryRun && configuredBefore,
 			Action:         action,
 			CheckpointHook: hookStatus,
+			StatusLine:     statusLineStatus,
 		})
 	}
 	return results, nil
@@ -306,6 +339,8 @@ type harnessDescriptor struct {
 	detected   bool
 	hasHook    bool
 	hookSpec   checkpointHookSpec
+	// statusLine is nil for harnesses without a supported status line.
+	statusLine *statusLineSpec
 	inspect    func() (bool, string, []string, error)
 	install    func(binaryPath string, arguments []string, dryRun bool) (bool, error)
 	uninstall  func(dryRun bool) (bool, error)
@@ -353,7 +388,7 @@ func buildHarnessDescriptors(
 	codexHookSpec, codexHasHook := checkpointHookSpecForTarget(HarnessTargetCodex, homeDirectory)
 	openCodeHookSpec := openCodeCheckpointHookSpec(openCodeDirectory)
 
-	return []harnessDescriptor{
+	descriptors := []harnessDescriptor{
 		{
 			target:     HarnessTargetAntigravity,
 			label:      "Antigravity",
@@ -414,7 +449,13 @@ func buildHarnessDescriptors(
 				return uninstallOpenCodeJSONMCP(openCodePath, dryRun)
 			},
 		},
-	}, nil
+	}
+	for index := range descriptors {
+		if spec, supported := statusLineSpecForTarget(descriptors[index].target, homeDirectory); supported {
+			descriptors[index].statusLine = &spec
+		}
+	}
+	return descriptors, nil
 }
 
 func inspectStandardJSONMCP(configPath string) (bool, string, []string, error) {

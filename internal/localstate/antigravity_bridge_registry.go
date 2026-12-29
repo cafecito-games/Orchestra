@@ -66,6 +66,15 @@ func AntigravityBridgeRegistryDirForConnectionFile(connectionFilePath string) st
 	return filepath.Join(filepath.Dir(strings.TrimSpace(connectionFilePath)), "antigravity-bridges")
 }
 
+// ClaudeBridgeRegistryDir returns the directory for Claude Code bridge records.
+// It sits beside the Antigravity one so both follow the same overrides.
+func ClaudeBridgeRegistryDir(antigravityRegistryDirectory string) string {
+	if strings.TrimSpace(antigravityRegistryDirectory) == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(antigravityRegistryDirectory), "claude-bridges")
+}
+
 // AntigravityBridgeRecordPath returns the per-bridge record file path.
 func AntigravityBridgeRecordPath(registryDirectory string, bridgePID int) string {
 	trimmedDir := strings.TrimSpace(registryDirectory)

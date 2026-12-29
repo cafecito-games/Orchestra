@@ -790,7 +790,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 		SessionID:       sessionID,
 		Mailbox:         mailboxPointer,
 		Scopes:          service.toolNames(),
-		Capabilities:    []string{protocol.ServerCapabilityInboxCheckpoint},
+		Capabilities:    []string{protocol.ServerCapabilityInboxCheckpoint, protocol.ServerCapabilitySessionStatus},
 		At:              service.nowUTC(),
 	}
 	if registration.ContractWatches != nil {
@@ -856,6 +856,21 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 				}
 				if checkpointErr != nil {
 					response.Error = toHubRPCError(checkpointErr)
+				}
+				_ = session.send(sessionContext, response)
+			}()
+		case "session.status":
+			requestID := message.RequestID
+			go func() {
+				status, statusErr := service.sessionStatus(session)
+				response := protocol.OrchestratorServerMessage{
+					Type:          "session.status",
+					RequestID:     requestID,
+					SessionStatus: status,
+					At:            service.nowUTC(),
+				}
+				if statusErr != nil {
+					response.Error = toHubRPCError(statusErr)
 				}
 				_ = session.send(sessionContext, response)
 			}()
