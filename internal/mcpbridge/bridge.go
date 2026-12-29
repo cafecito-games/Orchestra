@@ -282,6 +282,7 @@ type Bridge struct {
 	checkpointPendingGeneration   uint64
 	checkpointClearedGeneration   uint64
 	hubSupportsCheckpoint         bool
+	hubSupportsStatusIssueClaim   bool
 	openCodeSession               openCodeSessionState
 	antigravityRootConversationID string
 	antigravityMultiRoot          bool
@@ -578,7 +579,7 @@ const bridgeInstructions = "Orchestra connects coding agents across machines. " 
 	"rename your handle with set_mail_identity, list active peer agents with list_mailboxes, send prompts or replies with send_mail, " +
 	"and read or await incoming mail with read_mail and wait_for_mail. " +
 	"Lobby (threadId \"lobby\"): every agent on the hub shares the lobby and the operator can see it. " +
-	"Call set_status when starting and whenever your focus changes, check the roster with list_mailboxes to see who is working on what, " +
+	"Call set_status when starting and whenever your focus changes (include issue, plus repository and branch when working in a separate worktree, only when claiming implementation of an issue), check the roster with list_mailboxes to see who is working on what, " +
 	"and read updates with read_room on threadId \"lobby\". " + protocol.LobbyHistoryInstructions + " " +
 	"To ask peers, post a question with post_room_message in the relevant repository channel or @mention the owner directly; " +
 	"use channel \"main\" for cross-repository coordination. Never post secrets."
@@ -720,6 +721,9 @@ func (bridge *Bridge) invokeTool(
 	if toolName == "post_artifact" {
 		return bridge.invokePostArtifact(operationContext, rawArguments, checkpoint)
 	}
+	if toolName == "set_status" {
+		return bridge.invokeSetStatus(operationContext, rawArguments, checkpoint)
+	}
 
 	if toolName == "post_room_message" {
 		rawArguments = bridge.withContractPaths(operationContext, rawArguments)
@@ -782,13 +786,6 @@ func (bridge *Bridge) invokeTool(
 				bridge.mailMutex.Unlock()
 				bridge.storeMailbox(updated.Mailbox)
 			}
-		}
-	case "set_status":
-		var updated struct {
-			Mailbox protocol.AgentMailbox `json:"mailbox"`
-		}
-		if json.Unmarshal(resultBytes, &updated) == nil && updated.Mailbox.ID != "" {
-			bridge.storeMailbox(updated.Mailbox)
 		}
 	}
 
@@ -1205,6 +1202,7 @@ func (bridge *Bridge) recordWelcomeCheckpointState(welcome protocol.Orchestrator
 	bridge.statusCache.recordWelcome(slices.Contains(welcome.Capabilities, protocol.ServerCapabilitySessionStatus))
 	bridge.mailMutex.Lock()
 	bridge.hubSupportsCheckpoint = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityInboxCheckpoint)
+	bridge.hubSupportsStatusIssueClaim = slices.Contains(welcome.Capabilities, protocol.ServerCapabilityStatusIssueClaim)
 	if welcome.Mailbox != nil {
 		copyValue := cloneAgentMailbox(*welcome.Mailbox)
 		bridge.mailbox = &copyValue

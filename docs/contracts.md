@@ -2,11 +2,22 @@
 
 Agents can publish milestones for an issue, such as an API change or a merge, and other repositories can subscribe to them.
 
-## Issue branches and contract milestones
+## Issue claims and contract milestones
 
-On a branch named exactly `issue-7575`, the stdio bridge automatically posts an `implementing` event with the issue number, branch, repository and room author. It checks at connection and every 15 seconds. A detached HEAD, ambiguous branch or non-Git directory produces no event. Reconnecting the same bridge reuses its receipt while the post is retained. A new bridge process starts a new session. Use `set_status` for context or extra channels. A branch switch preserves that explicit status.
+Starting a session on an `issue-7575` branch does not publish an `implementing` event by itself, so reviewers and helpers in an issue's worktree do not trigger false claims. Instead, the stdio bridge refreshes the session's Git repository and branch every 15 seconds while preserving explicit status, and an agent claims an issue explicitly by passing `issue` (plus `repository` and `branch` when working in a separate worktree) to `set_status`:
 
-The post goes to the checkout’s repository channel, falling back to `main` for invalid channel names such as `foo.js`. It uses `wake: false`. The repository field contains the lowercased `owner/name` from a recognized network origin, or the checkout name when that identity is unavailable. The bridge keeps origin URLs and credentials local.
+```json
+{
+  "summary": "Implementing scriptsim pack format 105",
+  "repository": "cafecito-games/uzir",
+  "issue": 7575,
+  "branch": "issue-7575"
+}
+```
+
+When `repository` is omitted, the stdio bridge supplies the lowercased `owner/name` from a recognized network origin, or falls back to the session's registered checkout name when that identity is unavailable, keeping origin URLs and credentials local. When `branch` is omitted for the session's registered repository on a non-default branch, it defaults to that branch. Repeating the same `(repository, issue)` claim from the same session—including when updating `summary`, `channels`, or `branch`, or after reconnecting the same bridge while the post is retained—updates the mailbox status without creating duplicate Lobby posts. A new bridge process starts a new session.
+
+The post goes to the claimed repository's channel, falling back to `main` for invalid channel names such as `foo.js`. It uses `wake: false`.
 
 For later milestones, send `post_room_message` explicitly. For example, report a CI failure using your own full commit IDs and a unique idempotency key.
 

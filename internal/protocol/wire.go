@@ -239,8 +239,9 @@ type HubRPCResponse struct {
 }
 
 const (
-	ServerCapabilityInboxCheckpoint = "inbox.checkpoint"
-	ServerCapabilitySessionStatus   = "session.status"
+	ServerCapabilityInboxCheckpoint  = "inbox.checkpoint"
+	ServerCapabilitySessionStatus    = "session.status"
+	ServerCapabilityStatusIssueClaim = "status.issue_claim"
 )
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.

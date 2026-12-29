@@ -432,7 +432,7 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 		},
 		{
 			Name:        "set_status",
-			Description: "Update this agent mailbox's one-line summary (1 to 280 bytes after trimming) and optional additional lobby channel subscriptions (at most 16 entries; main and the automatic repository channel are always retained).",
+			Description: "Update this agent mailbox's one-line summary (1 to 280 bytes after trimming), optional additional lobby channel subscriptions (at most 16 entries; main and the automatic repository channel are always retained), and optional implementing issue claim for contract subscribers.",
 			InputSchema: objectSchema(map[string]any{
 				"summary": map[string]any{
 					"type":        "string",
@@ -442,6 +442,19 @@ func OrchestratorToolDefinitions() []MCPToolDefinition {
 					"type":        "array",
 					"description": "Optional additional lobby channel subscriptions (at most 16 normalized channel names); replaces prior agent-added channels while always keeping main and any automatic repository channel.",
 					"items":       map[string]any{"type": "string"},
+				},
+				"repository": map[string]any{
+					"type":        "string",
+					"description": "Optional repository for an implementing issue claim (prefer owner/name, for example \"cafecito-games/orchestra\"). Defaults to the session's registered repository.",
+				},
+				"issue": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"description": "Optional positive issue number to claim as implementing in the lobby. Omit when reviewing, researching, or not implementing an issue.",
+				},
+				"branch": map[string]any{
+					"type":        "string",
+					"description": "Optional Git branch for the claimed issue (for example \"issue-114\"). Pass explicitly when working in a separate worktree.",
 				},
 			}, []string{"summary"}),
 		},
@@ -1582,11 +1595,11 @@ func (service *Service) ExecuteOrchestratorTool(
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		mailbox, setErr := service.SetStatus(caller, input)
+		result, setErr := service.SetStatusWithResult(caller, input)
 		if setErr != nil {
 			return nil, setErr
 		}
-		responseValue = map[string]any{"mailbox": mailbox}
+		responseValue = result
 	case "list_mailboxes":
 		if err = requireScopeOperation(caller, protocol.AccessOpRead); err != nil {
 			return nil, err
