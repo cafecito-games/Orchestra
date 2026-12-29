@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Orchestra">
+<title>Orchestra</title>
+<path d="M17.6 121.2A108 108 0 0 1 187.5 52.6" fill="none" stroke="#8b94ff" stroke-opacity=".4" stroke-width="4" stroke-linecap="round"/>
+<g fill="#8b94ff"><circle cx="17.6" cy="121.2" r="6"/><circle cx="32.4" cy="82.8" r="7.5"/><circle cx="62.1" cy="51.5" r="9"/><circle cx="101.5" cy="34.4" r="10.5"/><circle cx="144.6" cy="34.0" r="12"/></g>
+<ellipse cx="122" cy="96" rx="17" ry="20" fill="#eceef1"/>
+<path d="M136 122.5C143 123.5 149 124.5 154 125C168 122 178 108 184 88L200 93C197 122 184 146 160 157C156 174 154 184 158 198C162 214 168 228 178 244C152 238 134 222 122 200C110 222 92 238 66 244C76 228 82 214 86 198C90 184 88 172 85 158C66 166 48 162 34 142L46 131C58 143 68 142 78 132C86 125 97 123 108 122.5L122 170Z" fill="#eceef1"/>
+<path d="M122 131L108 123V139ZM122 131L136 123V139Z" fill="#e8b34b" stroke="#e8b34b" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="192" cy="87" r="10.5" fill="#eceef1"/>
+<circle cx="41" cy="136" r="10.5" fill="#eceef1"/>
+<path d="M190 92L222 18" stroke="#e8b34b" stroke-width="5.5" stroke-linecap="round"/>
+</svg>
