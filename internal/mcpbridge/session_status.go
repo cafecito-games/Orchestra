@@ -29,6 +29,9 @@ type sessionStatusCache struct {
 	everConnected bool
 	status        *protocol.SessionStatus
 	generation    uint64
+	// identityGeneration changes when the bridge learns a new identity, so a
+	// status requested before then cannot bring the old name back.
+	identityGeneration uint64
 	// attemptedAt and attemptedGeneration describe the last refresh whether or
 	// not it succeeded, so a failing hub is not asked again on every read.
 	attemptedAt         time.Time
@@ -39,6 +42,14 @@ type sessionStatusCache struct {
 func (cache *sessionStatusCache) invalidate() {
 	cache.mutex.Lock()
 	cache.generation++
+	cache.mutex.Unlock()
+}
+
+func (cache *sessionStatusCache) discardIdentity() {
+	cache.mutex.Lock()
+	cache.generation++
+	cache.identityGeneration++
+	cache.status = nil
 	cache.mutex.Unlock()
 }
 
@@ -68,10 +79,11 @@ func (cache *sessionStatusCache) refresh(fetch func() (*protocol.SessionStatus, 
 	done := make(chan struct{})
 	cache.refreshing = done
 	generation := cache.generation
+	identityGeneration := cache.identityGeneration
 	go func() {
 		status, ok := fetch()
 		cache.mutex.Lock()
-		if ok {
+		if ok && identityGeneration == cache.identityGeneration {
 			cache.status = status
 		}
 		cache.attemptedAt = time.Now()
@@ -99,6 +111,10 @@ func (bridge *Bridge) sessionStatusSnapshot(operationContext context.Context) Se
 		case <-refreshed:
 		case <-wait.C:
 		case <-operationContext.Done():
+		}
+		// A lost connection also ends the refresh, leaving outdated counts.
+		if bridge.currentConnection() == nil {
+			return bridge.disconnectedStatusSnapshot()
 		}
 	}
 

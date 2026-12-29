@@ -95,7 +95,7 @@ func InspectHarnessMCPConfigs(
 		}
 		statusLineStatus := &StatusLineStatus{Supported: false}
 		if descriptor.statusLine != nil {
-			statusLineStatus = inspectStatusLine(*descriptor.statusLine, configured)
+			statusLineStatus = inspectStatusLine(*descriptor.statusLine, descriptor.label, configured, defaultClientVersionProbe(lookPath))
 		}
 		statuses = append(statuses, HarnessMCPStatus{
 			Target:         descriptor.target,
@@ -255,7 +255,7 @@ func UninstallHarnessMCPConfigs(options MCPInstallOptions) ([]HarnessMCPStatus, 
 			}
 			hookConfiguredBefore = inspectedHook.Configured
 		}
-		statusLineConfiguredBefore := descriptor.statusLine != nil && inspectStatusLine(*descriptor.statusLine, configuredBefore).Configured
+		statusLineConfiguredBefore := descriptor.statusLine != nil && inspectStatusLine(*descriptor.statusLine, descriptor.label, configuredBefore, defaultClientVersionProbe(options.LookPath)).Configured
 		if !explicitSelection && !configuredBefore && !hookConfiguredBefore && !statusLineConfiguredBefore && !descriptor.detected {
 			continue
 		}

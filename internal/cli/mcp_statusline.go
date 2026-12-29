@@ -6,10 +6,15 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/cafecito-games/Orchestra/internal/localstate"
 	"github.com/cafecito-games/Orchestra/internal/mcpbridge"
 )
+
+// statusLineTimeout covers the whole command and leaves room for process startup
+// within the 1.5 seconds a harness should wait for its status line.
+const statusLineTimeout = 1300 * time.Millisecond
 
 func runMCPStatusLine(
 	operationContext context.Context,
@@ -24,19 +29,31 @@ func runMCPStatusLine(
 		return 0
 	}
 	registryDirectory := localstate.ResolveAntigravityBridgeRegistryDir(lookupEnvironment)
-	conversationID := ""
+	readConversationID := func() string { return "" }
 	switch strings.Join(arguments, " ") {
 	case localstate.HarnessTargetAntigravity:
-		conversationID = antigravityConversationID(standardInput)
+		readConversationID = func() string { return antigravityConversationID(standardInput) }
 	case localstate.HarnessTargetClaude:
 		registryDirectory = localstate.ClaudeBridgeRegistryDir(registryDirectory)
 	default:
 		fmt.Fprintf(standardError, "orchestra mcp statusline: unknown target %q (expected antigravity or claude)\n", strings.Join(arguments, " "))
 		return 2
 	}
-	text := bridgeStatusLine(operationContext, registryDirectory, localstate.ResolveHookHostPID(), conversationID)
-	if text != "" {
-		fmt.Fprintln(standardOutput, text)
+	deadlineContext, cancel := context.WithTimeout(operationContext, statusLineTimeout)
+	defer cancel()
+	// Reading input and finding the host process cannot be cancelled, so they
+	// run apart from the deadline. The process exits soon after it passes.
+	result := make(chan string, 1)
+	go func() {
+		conversationID := readConversationID()
+		result <- bridgeStatusLine(deadlineContext, registryDirectory, localstate.ResolveHookHostPID(), conversationID)
+	}()
+	select {
+	case text := <-result:
+		if text != "" {
+			fmt.Fprintln(standardOutput, text)
+		}
+	case <-deadlineContext.Done():
 	}
 	return 0
 }

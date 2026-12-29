@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -128,6 +130,9 @@ func TestStatusLine_AntigravityLifecycleAndForeignSettings(t *testing.T) {
 		{name: "no file", expectedInstall: "configured", expectedRemove: "removed"},
 		{name: "unrelated settings", settings: `{"largeId":9007199254740993}`, expectedInstall: "configured", expectedRemove: "removed"},
 		{name: "custom command", settings: `{"statusLine":{"command":"~/mine.sh"}}`, expectedInstall: "skipped", expectedRemove: "skipped"},
+		{name: "command composed around Orchestra", settings: `{"statusLine":{"command":"~/mine.sh && /usr/local/bin/orchestra mcp statusline antigravity"}}`, expectedInstall: "skipped", expectedRemove: "skipped"},
+		{name: "quoted parts around Orchestra", settings: `{"statusLine":{"command":"'/bin/echo' hi; '/usr/local/bin/orchestra' mcp statusline antigravity"}}`, expectedInstall: "skipped", expectedRemove: "skipped"},
+		{name: "earlier Orchestra binary", settings: `{"statusLine":{"command":"/old/orchestra mcp statusline antigravity","stack_with_default":true}}`, expectedInstall: "configured", expectedRemove: "removed"},
 		{name: "options without a command", settings: `{"statusLine":{"enabled":false}}`, expectedInstall: "skipped", expectedRemove: "skipped"},
 		{name: "malformed", settings: `{"statusLine":`, expectedInstall: "skipped", expectedRemove: "skipped"},
 	}
@@ -156,7 +161,7 @@ func TestStatusLine_AntigravityLifecycleAndForeignSettings(t *testing.T) {
 				return
 			}
 			assert.NotContains(t, string(content), "statusLine")
-			if testCase.settings != "" {
+			if strings.Contains(testCase.settings, "largeId") {
 				assert.Contains(t, string(content), "9007199254740993")
 			}
 		})
@@ -168,7 +173,28 @@ func TestStatusLine_CodexOpenCodeAndOldClients(t *testing.T) {
 	codex := fixture.install(t, "codex", false)
 	assert.Equal(t, "available", codex.Action)
 	assert.Contains(t, codex.Notice, "/statusline")
-	assert.True(t, fixture.inspect(t, "codex").Configured)
+	if runtime.GOOS != "windows" {
+		for _, testCase := range []struct {
+			version   string
+			available bool
+		}{{version: "0.179.0"}, {version: "0.180.0", available: true}} {
+			binaryPath := filepath.Join(t.TempDir(), "codex")
+			require.NoError(t, os.WriteFile(binaryPath, []byte("#!/bin/sh\necho codex-cli "+testCase.version+"\n"), 0o700))
+			statuses, err := localstate.InspectHarnessMCPConfigs(fixture.options("codex").LookupEnvironment, func(name string) (string, error) {
+				if name == "codex" {
+					return binaryPath, nil
+				}
+				return "", errors.New("not found")
+			})
+			require.NoError(t, err)
+			for _, status := range statuses {
+				if status.Target == localstate.HarnessTargetCodex {
+					assert.Equal(t, testCase.available, status.StatusLine.Configured, testCase.version)
+					assert.Equal(t, testCase.available, status.StatusLine.Notice != "", testCase.version)
+				}
+			}
+		}
+	}
 	assert.Contains(t, fixture.uninstall(t, "codex").Notice, "Default status line")
 
 	openCode := fixture.install(t, "opencode", false)

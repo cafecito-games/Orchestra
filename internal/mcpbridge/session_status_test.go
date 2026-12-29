@@ -251,7 +251,18 @@ func TestSessionStatus_OlderHubThenSlowHubThenOffline(t *testing.T) {
 	assert.Less(t, time.Since(startedAt), 2*time.Second, "an unanswered request must not hold up the display")
 
 	hub.Listener.Close()
-	_ = second.Close(websocket.StatusNormalClosure, "")
+	// The connection drops while a read waits for its refresh.
+	require.Eventually(t, func() bool {
+		harness.bridge.statusCache.mutex.Lock()
+		defer harness.bridge.statusCache.mutex.Unlock()
+		return harness.bridge.statusCache.refreshing == nil
+	}, 2*sessionStatusRequestTimeout, 20*time.Millisecond)
+	harness.bridge.statusCache.mutex.Lock()
+	harness.bridge.statusCache.status = &protocol.SessionStatus{MailboxID: "mbox-1", Handle: "valentin", UnreadMailCount: 4}
+	harness.bridge.statusCache.mutex.Unlock()
+	harness.bridge.statusCache.invalidate()
+	time.AfterFunc(50*time.Millisecond, func() { _ = second.CloseNow() })
+	assert.Equal(t, "♪ valentin · offline", harness.statusText(t))
 	require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · offline" }, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -303,4 +314,21 @@ func TestStatusEndpoint_AuthorizationAndConversationOwnership(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSessionStatusCache_RenameDiscardsEarlierIdentity(t *testing.T) {
+	bridge := NewBridge(Configuration{Workspace: t.TempDir()})
+	bridge.statusCache.recordWelcome(true)
+	bridge.storeMailbox(protocol.AgentMailbox{ID: "mbox-1", Handle: "valentin"})
+	release := make(chan struct{})
+	oldIdentity := &protocol.SessionStatus{MailboxID: "mbox-1", Handle: "valentin"}
+	<-bridge.statusCache.refresh(func() (*protocol.SessionStatus, bool) { return oldIdentity, true })
+	bridge.statusCache.invalidate()
+	pending := bridge.statusCache.refresh(func() (*protocol.SessionStatus, bool) { <-release; return oldIdentity, true })
+
+	bridge.storeMailbox(protocol.AgentMailbox{ID: "mbox-1", Handle: "clara"})
+	assert.Equal(t, "♪ clara · offline", bridge.sessionStatusSnapshot(context.Background()).Text())
+	close(release)
+	<-pending
+	assert.Equal(t, "♪ clara · offline", bridge.sessionStatusSnapshot(context.Background()).Text())
 }

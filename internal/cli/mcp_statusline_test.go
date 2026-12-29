@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,9 +66,11 @@ func TestBridgeStatusLine(t *testing.T) {
 			})
 			require.NoError(t, err)
 			startedAt := time.Now()
-			text := bridgeStatusLine(context.Background(), registryDirectory, testCase.hostPID, antigravityConversationID(strings.NewReader(testCase.input)))
+			deadlineContext, cancel := context.WithTimeout(context.Background(), statusLineTimeout)
+			defer cancel()
+			text := bridgeStatusLine(deadlineContext, registryDirectory, testCase.hostPID, antigravityConversationID(strings.NewReader(testCase.input)))
 			assert.Equal(t, testCase.expected, text)
-			assert.Less(t, time.Since(startedAt), 4*time.Second)
+			assert.Less(t, time.Since(startedAt), 1500*time.Millisecond)
 		})
 	}
 }
@@ -91,4 +94,16 @@ func TestRunMCPStatusLine_ExitCodes(t *testing.T) {
 			assert.Equal(t, testCase.expected, code)
 		})
 	}
+}
+
+func TestRunMCPStatusLine_BlockedInputMeetsDeadline(t *testing.T) {
+	t.Parallel()
+	blockedInput, inputWriter := io.Pipe()
+	defer inputWriter.Close()
+	var standardOutput, standardError bytes.Buffer
+	startedAt := time.Now()
+	code := runMCPStatusLine(context.Background(), []string{"antigravity"}, blockedInput, &standardOutput, &standardError, func(string) (string, bool) { return "", false })
+	assert.Zero(t, code)
+	assert.Empty(t, standardOutput.String())
+	assert.Less(t, time.Since(startedAt), 1500*time.Millisecond)
 }

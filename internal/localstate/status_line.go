@@ -89,8 +89,13 @@ func (spec statusLineSpec) newStatus() *StatusLineStatus {
 
 // inspectStatusLine reports an unreadable or foreign configuration in Reason,
 // because the status line is optional and must not fail MCP inspection.
-// mcpConfigured matters only for Codex, which needs nothing but the MCP entry.
-func inspectStatusLine(spec statusLineSpec, mcpConfigured bool) *StatusLineStatus {
+// Codex needs nothing but the MCP entry and a client that supports providers.
+func inspectStatusLine(
+	spec statusLineSpec,
+	label string,
+	mcpConfigured bool,
+	versionProbe func(target string, binaryName string) (string, error),
+) *StatusLineStatus {
 	status := spec.newStatus()
 	var err error
 	switch spec.target {
@@ -101,8 +106,12 @@ func inspectStatusLine(spec statusLineSpec, mcpConfigured bool) *StatusLineStatu
 	case HarnessTargetClaude:
 		status.Configured, err = isClaudeStatusLineManaged(spec.configPath)
 	case HarnessTargetCodex:
-		status.Configured = mcpConfigured
-		if mcpConfigured {
+		if !mcpConfigured {
+			break
+		}
+		status.ClientVersion, status.Reason = statusLineClientVersion(spec, label, versionProbe)
+		if status.Reason == "" {
+			status.Configured = true
 			status.Notice = codexStatusLineSelectNotice
 		}
 	}
@@ -347,7 +356,26 @@ func readAntigravityStatusLine(settingsPath string) (antigravityStatusLineSettin
 
 func (settings antigravityStatusLineSettings) isManaged() bool {
 	command, _ := settings.entry["command"].(string)
-	return strings.HasSuffix(strings.TrimSpace(command), antigravityStatusLineCommandSuffix)
+	return isGeneratedAntigravityStatusLineCommand(command, runtime.GOOS)
+}
+
+// isGeneratedAntigravityStatusLineCommand accepts only one absolute binary path,
+// quoted as install writes it, followed by the status line arguments. A command
+// a user composed around Orchestra stays theirs.
+func isGeneratedAntigravityStatusLineCommand(command string, goos string) bool {
+	quotedPath, hasSuffix := strings.CutSuffix(command, " "+antigravityStatusLineCommandSuffix)
+	if !hasSuffix {
+		return false
+	}
+	binaryPath := quotedPath
+	quote, escapedQuote := "'", `'\''`
+	if goos == "windows" {
+		quote, escapedQuote = `"`, `""`
+	}
+	if len(quotedPath) >= 2 && strings.HasPrefix(quotedPath, quote) && strings.HasSuffix(quotedPath, quote) {
+		binaryPath = strings.ReplaceAll(quotedPath[1:len(quotedPath)-1], escapedQuote, quote)
+	}
+	return filepath.IsAbs(binaryPath) && quoteHookBinaryPath(binaryPath, goos) == quotedPath
 }
 
 // install keeps the options a user changed on an entry Orchestra wrote.

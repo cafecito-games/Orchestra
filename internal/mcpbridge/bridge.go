@@ -1188,7 +1188,10 @@ func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 		clearRegistration = &copyReg
 	}
 	bridge.mailMutex.Unlock()
-	if changed || renamed {
+	switch {
+	case renamed:
+		bridge.statusCache.discardIdentity()
+	case changed:
 		bridge.statusCache.invalidate()
 	}
 	if clearRegistration != nil {
