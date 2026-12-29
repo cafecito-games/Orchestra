@@ -1306,6 +1306,65 @@ func TestMailboxReclaim_LateRebindMigratesResourceClaimsSchedulesAndScopedTasks(
 			ThreadID: workThread.ID,
 		})
 		require.Nil(t, detachResponse.Error, "detaching pre-rebind thread attachment must succeed")
+
+		// 4. Explicit set_status issue claim made before in-place ClientID rebind (without GrantID)
+		// must remain deduplicated when set_status is called again after rebind in the same session.
+		tokenProvisionalID := protocol.NewIdentifier("mcp-client")
+		tokenDerivedID, valid := protocol.DeriveHarnessSessionClientID("claude", "claude-issue-claim-rebind")
+		require.True(t, valid)
+		tokenConnection, _ := dialOrchestratorClientForReclaimTest(
+			t,
+			server,
+			masterToken,
+			tokenProvisionalID,
+			"sess-issue-claim-rebind",
+			&protocol.ClientMailRegistration{
+				Host:       "fabrica",
+				Harness:    "claude",
+				Repository: "cafecito-games/Orchestra",
+				Branch:     "issue-115",
+			},
+		)
+		defer tokenConnection.Close(websocket.StatusNormalClosure, "done")
+
+		firstStatusResponse := callToolOnConnection(t, tokenConnection, "status-pre-rebind", "set_status", SetStatusInput{
+			Summary: "Starting #115",
+			Issue:   new(115),
+		})
+		require.Nil(t, firstStatusResponse.Error)
+
+		reboundTokenIdentified := sendIdentifyOnConnection(
+			t,
+			tokenConnection,
+			"identify-issue-claim-rebind",
+			tokenDerivedID,
+			"sess-issue-claim-rebind",
+			&protocol.ClientMailRegistration{
+				Host:           "fabrica",
+				Harness:        "claude",
+				Repository:     "cafecito-games/Orchestra",
+				Branch:         "issue-115",
+				CheckpointHook: true,
+			},
+		)
+		require.Nil(t, reboundTokenIdentified.Error)
+
+		secondStatusResponse := callToolOnConnection(t, tokenConnection, "status-post-rebind", "set_status", SetStatusInput{
+			Summary: "Finishing #115 after rebind",
+			Issue:   new(115),
+		})
+		require.Nil(t, secondStatusResponse.Error)
+
+		implementingCount := 0
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			for _, lobbyMessage := range state.RoomMessages[protocol.LobbyThreadID] {
+				if lobbyMessage.Kind == "contract" {
+					implementingCount++
+				}
+			}
+			return nil
+		}))
+		assert.Equal(t, 1, implementingCount, "set_status issue claim before in-place ClientID rebind must not duplicate after rebind")
 	})
 }
 

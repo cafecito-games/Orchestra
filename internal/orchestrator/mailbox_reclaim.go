@@ -558,6 +558,40 @@ func migrateReboundClientSessionOwnershipInState(
 
 	previousSourceKey := "orchestrator-client:" + previousClientID
 	nextSourceKey := "orchestrator-client:" + nextClientID
+	if owner.grantID == "" {
+		authoredLobbySequences := map[int64]bool{}
+		for _, lobbyMessage := range state.RoomMessages[protocol.LobbyThreadID] {
+			if state.LobbyMessageAuthorMailboxes[lobbyMessage.ID] == previousMailbox.ID {
+				authoredLobbySequences[lobbyMessage.Sequence] = true
+			}
+		}
+		if len(authoredLobbySequences) > 0 {
+			type migratedReceipt struct {
+				oldKey  string
+				newKey  string
+				receipt protocol.RoomMessageReceipt
+			}
+			var receiptsToMigrate []migratedReceipt
+			for receiptKey, receipt := range state.RoomMessageReceipts {
+				if protocol.IsLobbyThreadID(receipt.ThreadID) &&
+					receipt.SourceKey == previousSourceKey &&
+					authoredLobbySequences[receipt.Sequence] {
+					updatedReceipt := receipt
+					updatedReceipt.SourceKey = nextSourceKey
+					receiptsToMigrate = append(receiptsToMigrate, migratedReceipt{
+						oldKey:  receiptKey,
+						newKey:  nextSourceKey + "\x00" + receipt.ThreadID + "\x00" + receipt.IdempotencyKey,
+						receipt: updatedReceipt,
+					})
+				}
+			}
+			for _, item := range receiptsToMigrate {
+				delete(state.RoomMessageReceipts, item.oldKey)
+				state.RoomMessageReceipts[item.newKey] = item.receipt
+			}
+		}
+	}
+
 	for scheduleID, schedule := range state.Schedules {
 		if schedule.Status != protocol.ScheduleStatusActive ||
 			schedule.CreatorKind != "orchestrator-client" ||
