@@ -157,12 +157,15 @@ func (bridge *Bridge) handleInboxCheckpoint(operationContext context.Context, re
 		if !allowed {
 			return emptyCheckpointToolResult(), nil
 		}
+		bridge.observeCheckpointSessionIdentity(client, request.Params.Arguments, request.Params.Meta)
 		isAllowedLocked = func() bool {
 			return bridge.isOpenCodeCheckpointSessionAllowedLocked(openCodeSessionID)
 		}
 		onRetract = func(protocol.ClientMailRegistration) {
 			go bridge.clearOpenCodeCheckpointHook()
 		}
+	} else {
+		bridge.observeCheckpointSessionIdentity(client, request.Params.Arguments, request.Params.Meta)
 	}
 
 	formatted, ok := bridge.evaluateCheckpointHook(operationContext, isAllowedLocked, onRetract, func(text string) (string, bool) {
@@ -209,11 +212,20 @@ func (bridge *Bridge) evaluateCheckpointHook(
 	}
 
 	bridge.mailMutex.Lock()
-	if !bridge.hubSupportsCheckpoint || (isAllowedLocked != nil && !isAllowedLocked()) {
+	if isAllowedLocked != nil && !isAllowedLocked() {
 		bridge.mailMutex.Unlock()
 		return "", false
 	}
-	needIdentify := bridge.mailbox == nil || !bridge.mailbox.CheckpointHook || !bridge.mailRegistration.CheckpointHook
+	rebindNeeded := bridge.needsClientIDIdentifyLocked()
+	if !bridge.hubSupportsCheckpoint {
+		registrationSnapshot := bridge.mailRegistration
+		bridge.mailMutex.Unlock()
+		if rebindNeeded {
+			_ = bridge.identifyMailboxWithRegistration(checkpointContext, registrationSnapshot)
+		}
+		return "", false
+	}
+	needIdentify := bridge.mailbox == nil || !bridge.mailbox.CheckpointHook || !bridge.mailRegistration.CheckpointHook || rebindNeeded
 	registrationWithHook := bridge.mailRegistration
 	registrationWithHook.CheckpointHook = true
 	bridge.mailMutex.Unlock()

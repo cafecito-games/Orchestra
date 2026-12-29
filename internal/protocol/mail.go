@@ -1,15 +1,21 @@
 package protocol
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
 	ConversationIDPattern        = "^conv-[0-9a-f]{16}$"
+	HarnessSessionClientIDPrefix = "mcp-client-hs-"
+	harnessSessionDomainTag      = "orchestra-harness-session"
+	harnessSessionMaximumBytes   = 256
 	MailHandleMaximumBytes       = 64
 	MailHostMaximumBytes         = 64
 	MailAddressMaximumBytes      = MailHandleMaximumBytes + 1 + MailHostMaximumBytes
@@ -99,6 +105,10 @@ type AgentMailbox struct {
 	CheckpointHook          bool     `json:"checkpointHook,omitempty"`
 	ClientID                string   `json:"clientId,omitempty"`
 	SessionID               string   `json:"sessionId,omitempty"`
+	PrincipalKind           string   `json:"principalKind,omitempty"`
+	PrincipalID             string   `json:"principalId,omitempty"`
+	VerifiedNode            string   `json:"verifiedNode,omitempty"`
+	GrantID                 string   `json:"grantId,omitempty"`
 	InstanceID              string   `json:"instanceId,omitempty"`
 	NodeID                  string   `json:"nodeId,omitempty"`
 	ThreadID                string   `json:"threadId,omitempty"`
@@ -312,6 +322,57 @@ func NormalizeRenameTarget(raw string, defaultHost string) (string, string, stri
 		normalizedHost = NormalizeHostnameSlug(defaultHost)
 	}
 	return normalizedHandle, normalizedHost, normalizedHandle + "@" + normalizedHost, nil
+}
+
+// SanitizeHarnessSessionID validates a raw harness session, thread, or
+// conversation identifier before deriving a client ID from it. Unexpanded hook
+// placeholders and control characters are rejected.
+func SanitizeHarnessSessionID(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > harnessSessionMaximumBytes || !utf8.ValidString(trimmed) {
+		return "", false
+	}
+	if strings.Contains(trimmed, "${") {
+		return "", false
+	}
+	for _, character := range trimmed {
+		if character < 0x20 || character == 0x7f {
+			return "", false
+		}
+	}
+	return trimmed, true
+}
+
+// DeriveHarnessSessionClientID hashes a harness session identifier into an
+// opaque, domain-separated client ID so the raw harness identifier is never
+// sent to the hub.
+func DeriveHarnessSessionClientID(harness string, rawSessionID string) (string, bool) {
+	normalizedHarness := NormalizeHarnessMailSlug(harness)
+	if normalizedHarness == "" || normalizedHarness == "agent" {
+		return "", false
+	}
+	sanitizedSessionID, ok := SanitizeHarnessSessionID(rawSessionID)
+	if !ok {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(harnessSessionDomainTag + "\x00" + normalizedHarness + "\x00" + sanitizedSessionID))
+	return HarnessSessionClientIDPrefix + hex.EncodeToString(sum[:]), true
+}
+
+// IsHarnessSessionClientID reports whether value is a SHA-256 client ID
+// derived from a single harness session via DeriveHarnessSessionClientID.
+func IsHarnessSessionClientID(value string) bool {
+	suffix, hasPrefix := strings.CutPrefix(value, HarnessSessionClientIDPrefix)
+	if !hasPrefix || len(suffix) != sha256.Size*2 {
+		return false
+	}
+	for index := range len(suffix) {
+		character := suffix[index]
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeMailSlug(raw string, maximumBytes int) string {

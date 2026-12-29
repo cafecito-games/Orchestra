@@ -32,6 +32,7 @@ func TestBridgeStatusLine(t *testing.T) {
 		expected string
 	}{
 		{name: "shows the bridge text", input: `{"conversation_id":"one"}`, hostPID: hostPID, expected: "♪ one"},
+		{name: "accepts claude session_id", input: `{"session_id":"claude-one"}`, hostPID: hostPID, expected: "♪ claude-one"},
 		{name: "before the first conversation", input: `{}`, hostPID: hostPID, expected: "♪ "},
 		{name: "malformed input", input: `{`, hostPID: hostPID, expected: "♪ "},
 		{name: "no bridge for host", input: `{}`, hostPID: 1},
@@ -68,7 +69,7 @@ func TestBridgeStatusLine(t *testing.T) {
 			startedAt := time.Now()
 			deadlineContext, cancel := context.WithTimeout(context.Background(), statusLineTimeout)
 			defer cancel()
-			text := bridgeStatusLine(deadlineContext, registryDirectory, testCase.hostPID, antigravityConversationID(strings.NewReader(testCase.input)))
+			text := bridgeStatusLine(deadlineContext, registryDirectory, testCase.hostPID, statusLineSessionID(strings.NewReader(testCase.input)))
 			assert.Equal(t, testCase.expected, text)
 			assert.Less(t, time.Since(startedAt), 1500*time.Millisecond)
 		})

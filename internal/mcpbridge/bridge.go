@@ -65,6 +65,7 @@ type Configuration struct {
 	EndpointExplicit         bool
 	TokenExplicit            bool
 	TLSExplicit              bool
+	ClientIDProvisional      bool
 }
 
 func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (string, bool)) (Configuration, error) {
@@ -85,7 +86,8 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	}
 	defaultToken := environmentToken
 
-	defaultClientID := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_CLIENT_ID")
+	environmentClientID := firstEnvironmentValue(lookupEnvironment, "ORCHESTRA_CLIENT_ID")
+	defaultClientID := environmentClientID
 	if defaultClientID == "" {
 		defaultClientID = protocol.NewIdentifier("mcp-client")
 	}
@@ -158,6 +160,7 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 	configuration.EndpointExplicit = environmentEndpoint != ""
 	configuration.TokenExplicit = environmentToken != ""
 	configuration.TLSExplicit = environmentTLSCACert != "" || environmentTLSInsecureRaw != ""
+	clientIDExplicit := environmentClientID != ""
 	connectionFileExplicit := false
 	flagSet.Visit(func(visited *flag.Flag) {
 		switch visited.Name {
@@ -169,8 +172,11 @@ func ParseConfiguration(arguments []string, rawLookupEnvironment func(string) (s
 			configuration.TLSExplicit = true
 		case "connection-file":
 			connectionFileExplicit = true
+		case "client-id":
+			clientIDExplicit = true
 		}
 	})
+	configuration.ClientIDProvisional = !clientIDExplicit
 	if !connectionFileExplicit {
 		configuration.LegacyConnectionFilePath = localstate.ResolveLegacyHomeConnectionFilePath(rawLookupEnvironment)
 	}
@@ -282,6 +288,11 @@ type Bridge struct {
 	taskClaims taskClaimVault
 
 	mailMutex                     sync.RWMutex
+	clientID                      string
+	clientIDProvisional           bool
+	latchedSessionHarness         string
+	latchedSessionKey             string
+	sessionIdentityAmbiguous      bool
 	mailRegistration              protocol.ClientMailRegistration
 	mailIdentified                bool
 	mailbox                       *protocol.AgentMailbox
@@ -303,8 +314,10 @@ func NewBridge(configuration Configuration) *Bridge {
 	if configuration.Endpoint == "" {
 		configuration.Endpoint = slave.DefaultEndpoint
 	}
+	clientIDProvisional := configuration.ClientIDProvisional
 	if configuration.ClientID == "" {
 		configuration.ClientID = protocol.NewIdentifier("mcp-client")
+		clientIDProvisional = true
 	}
 	host := strings.TrimSpace(configuration.MailHost)
 	if host == "" {
@@ -330,6 +343,8 @@ func NewBridge(configuration Configuration) *Bridge {
 	return &Bridge{
 		statusCache:            sessionStatusCache{startedAt: time.Now()},
 		configuration:          configuration,
+		clientID:               configuration.ClientID,
+		clientIDProvisional:    clientIDProvisional,
 		sessionID:              protocol.NewIdentifier("mcp-session"),
 		connected:              make(chan struct{}),
 		codexConnectDelay:      defaultCodexConnectDelay,
@@ -637,11 +652,10 @@ func (bridge *Bridge) addTool(protocolServer *mcp.Server, definition orchestrato
 		tool.OutputSchema = definition.OutputSchema
 	}
 	protocolServer.AddTool(tool, func(operationContext context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		bridge.releaseHubConnectGate()
 		if request != nil && request.Params != nil {
-			bridge.observeOpenCodeToolSession(request.Params.Meta)
-			bridge.noteAntigravityToolMeta(request.Params.Meta)
+			bridge.observeToolCallSessionIdentity(operationContext, request.Params.Meta)
 		}
+		bridge.releaseHubConnectGate()
 		var checkpoint protocol.InboxCheckpoint
 		resultBytes, rpcErr := bridge.invokeTool(operationContext, definition.Name, request.Params.Arguments, &checkpoint)
 		bridge.statusCache.invalidate()
@@ -1077,6 +1091,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 
 	bridge.refreshGitRegistration(operationContext)
 	initialRegistration, wasIdentified := bridge.snapshotMailRegistration()
+	initialClientID := bridge.currentClientID()
 	var contractWatches *protocol.ContractWatchState
 	if bridge.configuration.Observer {
 		initialRegistration.Observer = true
@@ -1088,7 +1103,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	registrationBytes, _ := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:            "register",
 		ProtocolVersion: protocol.ProtocolVersion,
-		ClientID:        bridge.configuration.ClientID,
+		ClientID:        initialClientID,
 		SessionID:       bridge.sessionID,
 		Observer:        bridge.configuration.Observer,
 		Mail:            &initialRegistration,
@@ -1129,6 +1144,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	if !bridge.configuration.Observer {
 		if latest, nowIdentified := bridge.snapshotMailRegistration(); latest.PushCapable != initialRegistration.PushCapable ||
 			latest.CheckpointHook != initialRegistration.CheckpointHook ||
+			bridge.currentClientID() != initialClientID ||
 			(nowIdentified && !wasIdentified) {
 			go bridge.identifyMailbox(operationContext)
 		}
@@ -1207,10 +1223,9 @@ func (bridge *Bridge) Mailbox() *protocol.AgentMailbox {
 func (bridge *Bridge) storeMailbox(mailbox protocol.AgentMailbox) {
 	var clearRegistration *protocol.ClientMailRegistration
 	bridge.mailMutex.Lock()
-	changed := bridge.mailbox == nil ||
-		bridge.mailbox.ID != mailbox.ID ||
-		!slices.Equal(bridge.mailbox.Channels, mailbox.Channels)
-	renamed := bridge.mailbox == nil || bridge.mailbox.Handle != mailbox.Handle
+	idChanged := bridge.mailbox == nil || bridge.mailbox.ID != mailbox.ID
+	changed := idChanged || !slices.Equal(bridge.mailbox.Channels, mailbox.Channels)
+	renamed := idChanged || bridge.mailbox.Handle != mailbox.Handle
 	copyValue := cloneAgentMailbox(mailbox)
 	bridge.mailbox = &copyValue
 	if changed {
@@ -1379,7 +1394,7 @@ func (bridge *Bridge) identifyMailboxWithRegistration(
 	payloadBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
 		Type:      "mail.identify",
 		RequestID: requestID,
-		ClientID:  bridge.configuration.ClientID,
+		ClientID:  bridge.currentClientID(),
 		SessionID: bridge.sessionID,
 		Mail:      &registration,
 		At:        time.Now().UTC().Format(time.RFC3339Nano),

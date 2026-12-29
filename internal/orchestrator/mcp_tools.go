@@ -826,7 +826,8 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 				if initializeParameters, ok := request.GetParams().(*mcp.InitializeParams); ok && initializeParameters != nil && initializeParameters.ClientInfo != nil {
 					harnessName = initializeParameters.ClientInfo.Name
 				}
-				_, _ = service.RegisterClientMailbox(clientID, sessionID, &protocol.ClientMailRegistration{
+				auth, hasAuth := authContextFromContext(operationContext)
+				_, _ = service.registerClientMailboxForAuth(auth, hasAuth, clientID, sessionID, &protocol.ClientMailRegistration{
 					RequestedName: requestedName,
 					Host:          requestedHost,
 					Harness:       harnessName,

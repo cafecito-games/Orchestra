@@ -237,25 +237,7 @@ func (service *Service) RegisterClientMailbox(
 	sessionID string,
 	registration *protocol.ClientMailRegistration,
 ) (protocol.AgentMailbox, error) {
-	var mailbox protocol.AgentMailbox
-	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		nowText := service.nowUTC()
-		var droppedFields []string
-		mailbox, droppedFields = service.upsertClientMailboxWithWarningsInState(state, mutation, clientID, sessionID, registration, nowText)
-		if mailbox.Status == "online" {
-			service.postLobbyJoinInState(state, mutation, &mailbox, nowText)
-		}
-		if len(droppedFields) > 0 {
-			fieldsCopy := slices.Clone(droppedFields)
-			mutation.OnCommit(func() {
-				for _, field := range fieldsCopy {
-					service.logMalformedRegistrationFieldOnce(clientID, sessionID, field)
-				}
-			})
-		}
-		return nil
-	})
-	return mailbox, err
+	return service.registerClientMailboxWithOwner(clientID, sessionID, registration, mailboxOwner{})
 }
 
 func (service *Service) logMalformedRegistrationFieldOnce(clientID string, sessionID string, field string) {
@@ -1178,31 +1160,33 @@ func (service *Service) mailSessionInState(state *store.State, mailbox protocol.
 	service.clientsMutex.RLock()
 	session := service.clients[mailbox.SessionID]
 	service.clientsMutex.RUnlock()
-	if session == nil || session.clientID != mailbox.ClientID || !sessionCanReadInState(state, session, service.now()) {
+	if session == nil || session.currentClientID() != mailbox.ClientID || !sessionCanReadInState(state, session, service.now()) {
 		return nil
 	}
 	return session
 }
 
-func (service *Service) upsertClientMailboxInState(
+func (service *Service) upsertClientMailboxWithOwnerInState(
 	state *store.State,
 	clientID string,
 	sessionID string,
 	registration *protocol.ClientMailRegistration,
+	owner mailboxOwner,
 	nowText string,
 ) protocol.AgentMailbox {
-	mailbox, _ := service.upsertClientMailboxWithWarningsInState(state, nil, clientID, sessionID, registration, nowText)
+	mailbox, _, _ := service.upsertClientMailboxWithWarningsAndOwnerInState(state, nil, clientID, sessionID, registration, owner, nowText)
 	return mailbox
 }
 
-func (service *Service) upsertClientMailboxWithWarningsInState(
+func (service *Service) upsertClientMailboxWithWarningsAndOwnerInState(
 	state *store.State,
 	mutation *store.Mutation,
 	clientID string,
 	sessionID string,
 	registration *protocol.ClientMailRegistration,
+	owner mailboxOwner,
 	nowText string,
-) (protocol.AgentMailbox, []string) {
+) (protocol.AgentMailbox, []string, string) {
 	host := service.defaultMasterHost()
 	harnessSlug := ""
 	requestedName := ""
@@ -1259,31 +1243,22 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 			break
 		}
 	}
-	if existingID == "" && clientID != "" {
-		for mailboxID, candidate := range state.Mailboxes {
-			if candidate.Kind == "mcp-session" && candidate.ClientID == clientID && (!isActiveMailboxStatus(candidate.Status) || sessionID == "") {
-				existingID = mailboxID
-				break
-			}
-		}
-	}
-	// Allow a restarted named session (e.g. --name backend) to reclaim an offline mailbox with that address.
-	if existingID == "" && requestedName != "" {
-		if _, _, requestedAddress, err := protocol.NormalizeRenameTarget(requestedName, host); err == nil {
-			for mailboxID, candidate := range state.Mailboxes {
-				if candidate.Kind == "mcp-session" && candidate.Address == requestedAddress && !isActiveMailboxStatus(candidate.Status) {
-					existingID = mailboxID
-					break
-				}
-			}
+	if existingID == "" {
+		if matchedID, found := selectReclaimableClientMailboxByIdentityInState(state, clientID, sessionID, requestedName, host, owner, ""); found {
+			existingID = matchedID
 		}
 	}
 
 	if existingID != "" {
 		mailbox := state.Mailboxes[existingID]
+		supersededSessionID := ""
+		if sessionID != "" && mailbox.SessionID != "" && mailbox.SessionID != sessionID && isActiveMailboxStatus(mailbox.Status) {
+			supersededSessionID = mailbox.SessionID
+		}
 		if now, ok := protocol.ParseTimestamp(nowText); ok && isMailboxPastLobbyGracePeriod(mailbox, now, service.lobbyPresenceGracePeriod) {
 			service.postLobbyLeaveInState(state, mutation, &mailbox, nowText)
 		}
+		stampMailboxOwner(&mailbox, owner)
 		mailbox.Status = "online"
 		mailbox.LobbyHidden = false
 		mailbox.LobbyOfflineAt = ""
@@ -1367,7 +1342,7 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 		mailbox.UpdatedAt = nowText
 		mailbox.LastSeenAt = nowText
 		state.Mailboxes[mailbox.ID] = mailbox
-		return mailbox, droppedFields
+		return mailbox, droppedFields, supersededSessionID
 	}
 
 	mailboxID := protocol.NewIdentifier("mbox")
@@ -1412,11 +1387,12 @@ func (service *Service) upsertClientMailboxWithWarningsInState(
 		UpdatedAt:      nowText,
 		LastSeenAt:     nowText,
 	}
+	stampMailboxOwner(&mailbox, owner)
 	if protocol.IsLobbyMemberMailbox(mailbox) {
 		mailbox.Channels = buildLobbyChannels(repository)
 	}
 	state.Mailboxes[mailbox.ID] = mailbox
-	return mailbox, droppedFields
+	return mailbox, droppedFields, ""
 }
 
 func (service *Service) ensureInstanceMailboxInState(
@@ -1853,7 +1829,7 @@ func (service *Service) ensureCallerMailboxInState(
 		if caller.Observer {
 			return protocol.AgentMailbox{}, observerForbiddenError("use agent mail")
 		}
-		return service.upsertClientMailboxInState(state, caller.ClientID, caller.SessionID, nil, nowText), nil
+		return service.upsertClientMailboxWithOwnerInState(state, caller.ClientID, caller.SessionID, nil, mailboxOwnerFromCaller(caller), nowText), nil
 
 	case "operator":
 		defaultHost := service.defaultMasterHost()

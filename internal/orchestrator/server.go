@@ -95,15 +95,34 @@ type ServiceOptions struct {
 }
 
 type orchestratorClientSession struct {
-	contracts  contractStream
-	clientID   string
-	sessionID  string
-	observer   bool
-	grantID    string
-	scope      *protocol.AccessGrantScope
-	connection *websocket.Conn
-	writeMutex sync.Mutex
-	cancel     context.CancelFunc
+	contracts     contractStream
+	identityMutex sync.RWMutex
+	clientID      string
+	sessionID     string
+	observer      bool
+	grantID       string
+	scope         *protocol.AccessGrantScope
+	connection    *websocket.Conn
+	writeMutex    sync.Mutex
+	cancel        context.CancelFunc
+}
+
+func (session *orchestratorClientSession) currentClientID() string {
+	if session == nil {
+		return ""
+	}
+	session.identityMutex.RLock()
+	defer session.identityMutex.RUnlock()
+	return session.clientID
+}
+
+func (session *orchestratorClientSession) setClientID(clientID string) {
+	if session == nil {
+		return
+	}
+	session.identityMutex.Lock()
+	session.clientID = clientID
+	session.identityMutex.Unlock()
 }
 
 func (session *orchestratorClientSession) send(operationContext context.Context, message protocol.OrchestratorServerMessage) error {
@@ -733,9 +752,15 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 
 	var sessionScope *protocol.AccessGrantScope
 	sessionGrantID := ""
-	if auth, ok := authContextFromContext(requestContext); ok {
+	auth, hasAuth := authContextFromContext(requestContext)
+	if hasAuth {
 		sessionScope = cloneAccessGrantScope(auth.Scope)
 		sessionGrantID = auth.GrantID
+	}
+
+	initialRequestedName := ""
+	if registration.Mail != nil {
+		initialRequestedName = strings.TrimSpace(registration.Mail.RequestedName)
 	}
 
 	sessionContext, cancelSession := context.WithCancel(requestContext)
@@ -779,7 +804,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 			service.logger.Info(
 				"client",
 				"disconnected",
-				activitylog.String("client", clientID),
+				activitylog.String("client", session.currentClientID()),
 				activitylog.String("session", sessionID),
 				activitylog.Bool("observer", session.observer),
 			)
@@ -807,7 +832,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 	var mailboxPointer *protocol.AgentMailbox
 	mailboxAddress := ""
 	if !session.observer {
-		if registeredMailbox, regErr := service.RegisterClientMailbox(clientID, sessionID, registration.Mail); regErr == nil {
+		if registeredMailbox, registrationErr := service.registerClientMailboxForAuth(auth, hasAuth, clientID, sessionID, registration.Mail); registrationErr == nil {
 			mailboxPointer = &registeredMailbox
 			mailboxAddress = registeredMailbox.Address
 		}
@@ -934,10 +959,19 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 				_ = session.send(sessionContext, response)
 				continue
 			}
-			identifiedMailbox, identifyErr := service.RegisterClientMailbox(clientID, sessionID, message.Mail)
+			identifiedMailbox, effectiveClientID, identifyErr := service.identifyClientMailboxForAuth(
+				auth,
+				hasAuth,
+				session,
+				message.ClientID,
+				initialRequestedName,
+				message.Mail,
+			)
 			if identifyErr != nil {
 				response.Error = toHubRPCError(identifyErr)
 			} else {
+				clientID = effectiveClientID
+				caller.ClientID = effectiveClientID
 				response.Mailbox = &identifiedMailbox
 				identifiedHarness := ""
 				if message.Mail != nil {
@@ -976,9 +1010,11 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 			requestID := message.RequestID
 			toolName := message.Tool
 			arguments := slices.Clone(message.Arguments)
+			callerSnapshot := caller
+			clientSnapshot := clientID
 			go func() {
 				startedAt := service.now()
-				resultBytes, callErr := service.ExecuteOrchestratorTool(sessionContext, caller, toolName, arguments)
+				resultBytes, callErr := service.ExecuteOrchestratorTool(sessionContext, callerSnapshot, toolName, arguments)
 				response := protocol.OrchestratorServerMessage{
 					Type:      "tool.result",
 					RequestID: requestID,
@@ -989,7 +1025,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 					service.logger.Debug(
 						"client",
 						"tool failed",
-						activitylog.String("client", clientID),
+						activitylog.String("client", clientSnapshot),
 						activitylog.String("tool", toolName),
 						activitylog.String("error", response.Error.Message),
 						activitylog.Duration("duration", service.now().Sub(startedAt)),
@@ -1002,7 +1038,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 					service.logger.Debug(
 						"client",
 						"tool completed",
-						activitylog.String("client", clientID),
+						activitylog.String("client", clientSnapshot),
 						activitylog.String("tool", toolName),
 						activitylog.Duration("duration", service.now().Sub(startedAt)),
 					)

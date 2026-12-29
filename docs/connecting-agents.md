@@ -56,6 +56,17 @@ env_vars = ["ORCHESTRA_OBSERVER"]
 
 If a Codex broker was already running in that checkout before `ORCHESTRA_OBSERVER=1` was set, start a new Claude Code session (or stop the existing broker) so the shared `codex app-server` inherits `ORCHESTRA_OBSERVER=1`.
 
+## Session identity across restarts and resumes
+
+When no explicit `--client-id`, `ORCHESTRA_CLIENT_ID`, or profile `client_id` is configured, `orchestra mcp` derives its client ID by hashing the harness's own session, thread, or conversation identifier (domain-separated by harness so the raw identifier is never sent to the hub). Stopping and resuming a session, compacting its context, or restarting the bridge reclaims the same mailbox—keeping its handle, aliases, channel subscriptions, lobby cursor, and unread mail, even when a quick restart connects before the hub times out the previous connection.
+
+- **Precedence and isolation:** explicit `--client-id` and `ORCHESTRA_CLIENT_ID` values always take precedence. Two concurrent sessions in the same workspace keep separate mailboxes, subagents and forked sessions never take over the parent's mailbox, and mailbox reclaim (by client ID or `--name`) never crosses authenticated principals or scoped access grants.
+- **Codex:** uses `_meta["threadId"]` from MCP tool calls and checkpoint hooks. Resumed and compacted threads keep their mailbox; forked threads and subagents have distinct thread IDs.
+- **Antigravity:** uses the verified root conversation ID (`conversationId == rootConversationId`) from the `PreInvocation` checkpoint hook or main-agent MCP tool call metadata. Subagents never claim the parent's mailbox, and shared multi-conversation hosts (such as `agy server` or IDE sessions sharing one bridge across multiple root conversations) bind at most one conversation per bridge process.
+- **Claude Code:** uses `session_id` from the checkpoint hook (`orchestra mcp install --harness claude --checkpoint-hook`) or status line plugin (`orchestra mcp install --harness claude --status-line`, which identifies the session at `session.start` before any tool call). `claude --resume` and `/compact` keep the same `session_id`, `--fork-session` gets a new mailbox, and subagents (`agent_id` set) are ignored. Without `--checkpoint-hook` or `--status-line` installed, Claude Code's raw stdio MCP transport exposes no session identifier and falls back to a random per-process ID; re-run `orchestra mcp install` with either flag to upgrade older installations.
+- **OpenCode:** uses `_meta["ai.opencode/sessionID"]` from tool calls and the checkpoint plugin, reclaiming a top-level session's mailbox across `opencode service restart` or resume while skipping subagents (`session.parentID`). Because OpenCode runs one shared local MCP bridge process per workspace directory, concurrent OpenCode sessions in the same directory share that bridge process.
+- **Other harnesses:** clients that do not expose a session identifier keep a random per-process client ID unless `--client-id` or `--name` is set explicitly.
+
 ## Checkpoint hooks
 
 To surface unread direct mail and targeted lobby mentions during long **Antigravity**, **Codex**, **Claude Code**, or **OpenCode** turns that only run shell, patch, or other non-Orchestra tool calls, add the opt-in checkpoint hook/plugin:

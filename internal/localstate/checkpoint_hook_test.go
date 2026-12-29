@@ -125,9 +125,10 @@ func TestCheckpointHook_InstallInspectReinstallDryRunAndUninstall(t *testing.T) 
 					"server": "orchestra",
 					"tool":   "inbox_checkpoint",
 					"input": map[string]any{
-						"client":  "claude",
-						"event":   "${hook_event_name}",
-						"agentId": "${agent_id}",
+						"client":    "claude",
+						"event":     "${hook_event_name}",
+						"sessionId": "${session_id}",
+						"agentId":   "${agent_id}",
 					},
 					"timeout": float64(3),
 				},

@@ -24,6 +24,17 @@ type contractStream struct {
 	through   int64
 }
 
+func (stream *contractStream) rebindMailbox(mailboxID string) {
+	if stream == nil || mailboxID == "" {
+		return
+	}
+	stream.mu.Lock()
+	if stream.mailboxID != "" {
+		stream.mailboxID = mailboxID
+	}
+	stream.mu.Unlock()
+}
+
 func (stream *contractStream) edit(raw json.RawMessage) error {
 	var input struct {
 		Action string `json:"action"`
@@ -95,7 +106,7 @@ func (service *Service) sendContractUpdate(ctx context.Context, session *orchest
 		}
 		mailbox, ok := state.Mailboxes[stream.mailboxID]
 		if !ok || mailbox.Kind != "mcp-session" || mailbox.Status != "online" || mailbox.SessionID != session.sessionID ||
-			mailbox.ClientID != session.clientID || !sessionCanReadInState(state, session, service.now()) ||
+			mailbox.ClientID != session.currentClientID() || !sessionCanReadInState(state, session, service.now()) ||
 			!protocol.ScopeAllowsThread(session.scope, protocol.LobbyThreadID) {
 			return forbiddenError("contract watches require lobby read access")
 		}
@@ -176,7 +187,7 @@ func (service *Service) interestedConsumer(session *orchestratorClientSession, m
 		var address string
 		_ = service.store.Read(func(state *store.State) error {
 			mailbox := state.Mailboxes[stream.mailboxID]
-			if mailbox.Status == "online" && mailbox.SessionID == session.sessionID && mailbox.ClientID == session.clientID &&
+			if mailbox.Status == "online" && mailbox.SessionID == session.sessionID && mailbox.ClientID == session.currentClientID() &&
 				sessionCanReadLobbyChannelInState(state, session, message.Channel, service.now()) {
 				address = mailbox.Address
 			}

@@ -307,3 +307,51 @@ func TestMailMessage_PushAttemptedAtReadsLegacyKey(t *testing.T) {
 		})
 	}
 }
+
+func TestDeriveHarnessSessionClientID(t *testing.T) {
+	codexID, ok := protocol.DeriveHarnessSessionClientID("codex-mcp-client", "thread_secret_12345")
+	require.True(t, ok)
+	assert.True(t, protocol.IsIdentifier(codexID))
+	assert.True(t, protocol.IsHarnessSessionClientID(codexID))
+	assert.False(t, protocol.LooksSecretLike(codexID))
+	assert.Equal(t, "agent", protocol.NormalizeHarnessMailSlug(codexID))
+	assert.NotContains(t, codexID, "thread_secret_12345")
+
+	sameCodexID, ok := protocol.DeriveHarnessSessionClientID("codex", "  thread_secret_12345  ")
+	require.True(t, ok)
+	assert.Equal(t, codexID, sameCodexID)
+
+	claudeID, ok := protocol.DeriveHarnessSessionClientID("claude-code", "thread_secret_12345")
+	require.True(t, ok)
+	assert.NotEqual(t, codexID, claudeID, "different harnesses must produce distinct derived client IDs")
+
+	otherThreadID, ok := protocol.DeriveHarnessSessionClientID("codex", "thread_secret_67890")
+	require.True(t, ok)
+	assert.NotEqual(t, codexID, otherThreadID)
+
+	invalidCases := []struct {
+		name      string
+		harness   string
+		sessionID string
+	}{
+		{name: "empty session ID", harness: "codex", sessionID: "   "},
+		{name: "unknown generic harness", harness: "orchestra", sessionID: "sess-1"},
+		{name: "empty harness", harness: "", sessionID: "sess-1"},
+		{name: "unexpanded hook variable", harness: "claude", sessionID: "${session_id}"},
+		{name: "embedded template placeholder", harness: "codex", sessionID: "prefix-${session_id}"},
+		{name: "newline control character", harness: "antigravity", sessionID: "conv-1\nconv-2"},
+		{name: "oversized session ID", harness: "opencode", sessionID: strings.Repeat("a", 257)},
+	}
+	for _, testCase := range invalidCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			derived, valid := protocol.DeriveHarnessSessionClientID(testCase.harness, testCase.sessionID)
+			assert.False(t, valid)
+			assert.Empty(t, derived)
+		})
+	}
+
+	assert.False(t, protocol.IsHarnessSessionClientID(protocol.NewIdentifier("mcp-client")))
+	assert.False(t, protocol.IsHarnessSessionClientID("mcp-client-hs-UPPERCASE0123456789abcdef0123456789abcdef0123456789abcdef01234"))
+	assert.False(t, protocol.IsHarnessSessionClientID("mcp-client-hs-short"))
+	assert.False(t, protocol.IsHarnessSessionClientID("explicit-client-id"))
+}
