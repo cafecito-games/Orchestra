@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -56,7 +57,7 @@ type testMCPHTTPResult struct {
 
 func postRawMCPHTTP(
 	t *testing.T,
-	endpoint string,
+	server *httptest.Server,
 	sessionID string,
 	bearerToken string,
 	payload map[string]any,
@@ -64,7 +65,7 @@ func postRawMCPHTTP(
 	t.Helper()
 	bodyBytes, err := json.Marshal(payload)
 	require.NoError(t, err)
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/mcp", bytes.NewReader(bodyBytes))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json, text/event-stream")
@@ -75,7 +76,7 @@ func postRawMCPHTTP(
 	if bearerToken != "" {
 		request.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
-	response, err := http.DefaultClient.Do(request)
+	response, err := server.Client().Do(request)
 	require.NoError(t, err)
 	defer response.Body.Close()
 	responseBody, readErr := io.ReadAll(response.Body)
@@ -87,9 +88,9 @@ func postRawMCPHTTP(
 	}
 }
 
-func initializeMCPHTTPSession(t *testing.T, endpoint string, bearerToken string) string {
+func initializeMCPHTTPSession(t *testing.T, server *httptest.Server, bearerToken string) string {
 	t.Helper()
-	result := postRawMCPHTTP(t, endpoint, "", bearerToken, map[string]any{
+	result := postRawMCPHTTP(t, server, "", bearerToken, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "initialize",
@@ -110,7 +111,7 @@ func initializeMCPHTTPSession(t *testing.T, endpoint string, bearerToken string)
 
 func callMCPHTTPTool(
 	t *testing.T,
-	endpoint string,
+	server *httptest.Server,
 	sessionID string,
 	bearerToken string,
 	requestID int,
@@ -118,7 +119,7 @@ func callMCPHTTPTool(
 	arguments map[string]any,
 ) (testMCPHTTPResult, testMCPJSONRPCResponse, []byte) {
 	t.Helper()
-	result := postRawMCPHTTP(t, endpoint, sessionID, bearerToken, map[string]any{
+	result := postRawMCPHTTP(t, server, sessionID, bearerToken, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      requestID,
 		"method":  "tools/call",
@@ -136,171 +137,175 @@ func callMCPHTTPTool(
 
 func TestStreamableHTTPSessionExpiryReturns404AndSlidesOnActivity(t *testing.T) {
 	t.Run("tokenless local mode slides TTL on active tool calls and returns 404 on expiry", func(t *testing.T) {
-		openedStore, err := store.Open(t.TempDir())
-		require.NoError(t, err)
-		defer openedStore.Close()
+		synctest.Test(t, func(t *testing.T) {
+			openedStore, err := store.Open(t.TempDir())
+			require.NoError(t, err)
+			defer openedStore.Close()
 
-		service, err := NewService(ServiceOptions{
-			Store:             openedStore,
-			MCPSessionTimeout: 120 * time.Millisecond,
-		})
-		require.NoError(t, err)
-		defer service.Close()
+			service, err := NewService(ServiceOptions{
+				Store:             openedStore,
+				MCPSessionTimeout: 120 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			defer service.Close()
 
-		httpServer := httptest.NewServer(service.Handler())
-		defer httpServer.Close()
-		mcpEndpoint := httpServer.URL + "/mcp"
+			httpServer := newInMemoryServer(t, service.Handler())
+			defer httpServer.Close()
+			mcpEndpoint := httpServer.URL + "/mcp"
 
-		sessionID := initializeMCPHTTPSession(t, mcpEndpoint, "")
+			sessionID := initializeMCPHTTPSession(t, httpServer, "")
 
-		// Repeated active wait_for_activity calls spaced within the timeout must keep the session alive
-		// well beyond the configured MCPSessionTimeout.
-		for attempt := 1; attempt <= 6; attempt++ {
-			time.Sleep(45 * time.Millisecond)
-			response, rpcResponse, rawBody := callMCPHTTPTool(
+			// Repeated active wait_for_activity calls spaced within the timeout must keep the session alive
+			// well beyond the configured MCPSessionTimeout.
+			for attempt := 1; attempt <= 6; attempt++ {
+				synctest.Sleep(45 * time.Millisecond)
+				response, rpcResponse, rawBody := callMCPHTTPTool(
+					t,
+					httpServer,
+					sessionID,
+					"",
+					attempt+10,
+					"wait_for_activity",
+					map[string]any{"timeoutMilliseconds": 10},
+				)
+				require.Equal(t, http.StatusOK, response.StatusCode, "attempt %d failed: %s", attempt, string(rawBody))
+				assert.False(t, rpcResponse.Result.IsError, string(rawBody))
+			}
+
+			// Sending a session ID with a trailing non-breaking space must return 404 without
+			// falsely marking the exact live session ID as expired.
+			mismatchedWhitespaceResponse, _, mismatchedWhitespaceBody := callMCPHTTPTool(
 				t,
-				mcpEndpoint,
+				httpServer,
+				sessionID+"\u00a0",
+				"",
+				80,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusNotFound, mismatchedWhitespaceResponse.StatusCode, string(mismatchedWhitespaceBody))
+
+			exactSessionResponse, exactSessionRPC, exactSessionBody := callMCPHTTPTool(
+				t,
+				httpServer,
 				sessionID,
 				"",
-				attempt+10,
-				"wait_for_activity",
-				map[string]any{"timeoutMilliseconds": 10},
+				81,
+				"list_threads",
+				map[string]any{},
 			)
-			require.Equal(t, http.StatusOK, response.StatusCode, "attempt %d failed: %s", attempt, string(rawBody))
-			assert.False(t, rpcResponse.Result.IsError, string(rawBody))
-		}
+			require.Equal(t, http.StatusOK, exactSessionResponse.StatusCode, string(exactSessionBody))
+			assert.False(t, exactSessionRPC.Result.IsError, string(exactSessionBody))
 
-		// Sending a session ID with a trailing non-breaking space must return 404 without
-		// falsely marking the exact live session ID as expired.
-		mismatchedWhitespaceResponse, _, mismatchedWhitespaceBody := callMCPHTTPTool(
-			t,
-			mcpEndpoint,
-			sessionID+"\u00a0",
-			"",
-			80,
-			"list_threads",
-			map[string]any{},
-		)
-		require.Equal(t, http.StatusNotFound, mismatchedWhitespaceResponse.StatusCode, string(mismatchedWhitespaceBody))
+			// Idling past MCPSessionTimeout must expire the session and return 404 Not Found on both
+			// GET SSE and POST requests, never 401 or 200+EOF.
+			synctest.Sleep(200 * time.Millisecond)
 
-		exactSessionResponse, exactSessionRPC, exactSessionBody := callMCPHTTPTool(
-			t,
-			mcpEndpoint,
-			sessionID,
-			"",
-			81,
-			"list_threads",
-			map[string]any{},
-		)
-		require.Equal(t, http.StatusOK, exactSessionResponse.StatusCode, string(exactSessionBody))
-		assert.False(t, exactSessionRPC.Result.IsError, string(exactSessionBody))
+			expiredSSERequest, expiredSSEReqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, mcpEndpoint, nil)
+			require.NoError(t, expiredSSEReqErr)
+			expiredSSERequest.Header.Set("Accept", "text/event-stream")
+			expiredSSERequest.Header.Set("Mcp-Session-Id", sessionID)
+			expiredSSERequest.Header.Set("MCP-Protocol-Version", "2025-06-18")
+			expiredSSEResponse, expiredSSEDoErr := httpServer.Client().Do(expiredSSERequest)
+			require.NoError(t, expiredSSEDoErr)
+			expiredSSEBody, expiredSSEReadErr := io.ReadAll(expiredSSEResponse.Body)
+			_ = expiredSSEResponse.Body.Close()
+			require.NoError(t, expiredSSEReadErr)
+			require.Equal(t, http.StatusNotFound, expiredSSEResponse.StatusCode, string(expiredSSEBody))
+			var expiredSSEError testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(expiredSSEBody, &expiredSSEError), string(expiredSSEBody))
+			assert.Equal(t, "session_expired", expiredSSEError.Error.Code)
 
-		// Idling past MCPSessionTimeout must expire the session and return 404 Not Found on both
-		// GET SSE and POST requests, never 401 or 200+EOF.
-		time.Sleep(200 * time.Millisecond)
+			expiredResponse, _, expiredBody := callMCPHTTPTool(
+				t,
+				httpServer,
+				sessionID,
+				"",
+				99,
+				"get_thread_context",
+				map[string]any{"threadId": "thread-missing"},
+			)
+			require.Equal(t, http.StatusNotFound, expiredResponse.StatusCode, string(expiredBody))
+			assert.Contains(t, expiredResponse.Header.Get("Content-Type"), "application/json")
+			var expiredError testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(expiredBody, &expiredError), string(expiredBody))
+			assert.Equal(t, "session_expired", expiredError.Error.Code)
+			assert.Contains(t, strings.ToLower(expiredError.Error.Message), "re-initialize")
 
-		expiredSSERequest, expiredSSEReqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, mcpEndpoint, nil)
-		require.NoError(t, expiredSSEReqErr)
-		expiredSSERequest.Header.Set("Accept", "text/event-stream")
-		expiredSSERequest.Header.Set("Mcp-Session-Id", sessionID)
-		expiredSSERequest.Header.Set("MCP-Protocol-Version", "2025-06-18")
-		expiredSSEResponse, expiredSSEDoErr := http.DefaultClient.Do(expiredSSERequest)
-		require.NoError(t, expiredSSEDoErr)
-		expiredSSEBody, expiredSSEReadErr := io.ReadAll(expiredSSEResponse.Body)
-		_ = expiredSSEResponse.Body.Close()
-		require.NoError(t, expiredSSEReadErr)
-		require.Equal(t, http.StatusNotFound, expiredSSEResponse.StatusCode, string(expiredSSEBody))
-		var expiredSSEError testMCPErrorEnvelope
-		require.NoError(t, json.Unmarshal(expiredSSEBody, &expiredSSEError), string(expiredSSEBody))
-		assert.Equal(t, "session_expired", expiredSSEError.Error.Code)
-
-		expiredResponse, _, expiredBody := callMCPHTTPTool(
-			t,
-			mcpEndpoint,
-			sessionID,
-			"",
-			99,
-			"get_thread_context",
-			map[string]any{"threadId": "thread-missing"},
-		)
-		require.Equal(t, http.StatusNotFound, expiredResponse.StatusCode, string(expiredBody))
-		assert.Contains(t, expiredResponse.Header.Get("Content-Type"), "application/json")
-		var expiredError testMCPErrorEnvelope
-		require.NoError(t, json.Unmarshal(expiredBody, &expiredError), string(expiredBody))
-		assert.Equal(t, "session_expired", expiredError.Error.Code)
-		assert.Contains(t, strings.ToLower(expiredError.Error.Message), "re-initialize")
-
-		unknownResponse, _, unknownBody := callMCPHTTPTool(
-			t,
-			mcpEndpoint,
-			"unknown-session-id",
-			"",
-			100,
-			"list_threads",
-			map[string]any{},
-		)
-		require.Equal(t, http.StatusNotFound, unknownResponse.StatusCode, string(unknownBody))
-		var unknownError testMCPErrorEnvelope
-		require.NoError(t, json.Unmarshal(unknownBody, &unknownError), string(unknownBody))
-		assert.Equal(t, "session_expired", unknownError.Error.Code)
+			unknownResponse, _, unknownBody := callMCPHTTPTool(
+				t,
+				httpServer,
+				"unknown-session-id",
+				"",
+				100,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusNotFound, unknownResponse.StatusCode, string(unknownBody))
+			var unknownError testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(unknownBody, &unknownError), string(unknownBody))
+			assert.Equal(t, "session_expired", unknownError.Error.Code)
+		})
 	})
 
 	t.Run("bearer token mode preserves 401 for bad auth and returns 404 for expired session", func(t *testing.T) {
-		openedStore, err := store.Open(t.TempDir())
-		require.NoError(t, err)
-		defer openedStore.Close()
+		synctest.Test(t, func(t *testing.T) {
+			openedStore, err := store.Open(t.TempDir())
+			require.NoError(t, err)
+			defer openedStore.Close()
 
-		const bearerToken = "mcp-expiry-secret-token"
-		service, err := NewService(ServiceOptions{
-			Store:             openedStore,
-			Token:             bearerToken,
-			MCPSessionTimeout: 80 * time.Millisecond,
+			const bearerToken = "mcp-expiry-secret-token"
+			service, err := NewService(ServiceOptions{
+				Store:             openedStore,
+				Token:             bearerToken,
+				MCPSessionTimeout: 80 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			defer service.Close()
+
+			httpServer := newInMemoryServer(t, service.Handler())
+			defer httpServer.Close()
+
+			sessionID := initializeMCPHTTPSession(t, httpServer, bearerToken)
+			synctest.Sleep(150 * time.Millisecond)
+
+			expiredResponse, _, expiredBody := callMCPHTTPTool(
+				t,
+				httpServer,
+				sessionID,
+				bearerToken,
+				2,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusNotFound, expiredResponse.StatusCode, string(expiredBody))
+			var expiredError testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(expiredBody, &expiredError), string(expiredBody))
+			assert.Equal(t, "session_expired", expiredError.Error.Code)
+
+			unauthorizedResponse, _, unauthorizedBody := callMCPHTTPTool(
+				t,
+				httpServer,
+				sessionID,
+				"wrong-token",
+				3,
+				"list_threads",
+				map[string]any{},
+			)
+			require.Equal(t, http.StatusUnauthorized, unauthorizedResponse.StatusCode, string(unauthorizedBody))
 		})
-		require.NoError(t, err)
-		defer service.Close()
-
-		httpServer := httptest.NewServer(service.Handler())
-		defer httpServer.Close()
-		mcpEndpoint := httpServer.URL + "/mcp"
-
-		sessionID := initializeMCPHTTPSession(t, mcpEndpoint, bearerToken)
-		time.Sleep(150 * time.Millisecond)
-
-		expiredResponse, _, expiredBody := callMCPHTTPTool(
-			t,
-			mcpEndpoint,
-			sessionID,
-			bearerToken,
-			2,
-			"list_threads",
-			map[string]any{},
-		)
-		require.Equal(t, http.StatusNotFound, expiredResponse.StatusCode, string(expiredBody))
-		var expiredError testMCPErrorEnvelope
-		require.NoError(t, json.Unmarshal(expiredBody, &expiredError), string(expiredBody))
-		assert.Equal(t, "session_expired", expiredError.Error.Code)
-
-		unauthorizedResponse, _, unauthorizedBody := callMCPHTTPTool(
-			t,
-			mcpEndpoint,
-			sessionID,
-			"wrong-token",
-			3,
-			"list_threads",
-			map[string]any{},
-		)
-		require.Equal(t, http.StatusUnauthorized, unauthorizedResponse.StatusCode, string(unauthorizedBody))
 	})
 
 	t.Run("tailscale auth mode returns 404 on expired session for authorized peer and 401 for unauthorized peer", func(t *testing.T) {
-		openedStore, err := store.Open(t.TempDir())
-		require.NoError(t, err)
-		defer openedStore.Close()
+		synctest.Test(t, func(t *testing.T) {
+			openedStore, err := store.Open(t.TempDir())
+			require.NoError(t, err)
+			defer openedStore.Close()
 
-		verifier, err := tailscaleauth.NewVerifier(t.Context(), tailscaleauth.Options{
-			CommandRunner: func(_ context.Context, _ string, arguments ...string) ([]byte, error) {
-				if len(arguments) >= 2 && arguments[0] == "status" {
-					return []byte(`{
+			verifier, err := tailscaleauth.NewVerifier(t.Context(), tailscaleauth.Options{
+				CommandRunner: func(_ context.Context, _ string, arguments ...string) ([]byte, error) {
+					if len(arguments) >= 2 && arguments[0] == "status" {
+						return []byte(`{
 						"MagicDNSSuffix": "tail999.ts.net",
 						"Self": {
 							"HostName": "master-mac",
@@ -312,437 +317,441 @@ func TestStreamableHTTPSessionExpiryReturns404AndSlidesOnActivity(t *testing.T) 
 							"42": {"ID": 42, "LoginName": "alice@example.com"}
 						}
 					}`), nil
-				}
-				if len(arguments) >= 3 && arguments[0] == "whois" {
-					switch arguments[2] {
-					case "100.77.10.60:51000":
-						return []byte(`{
+					}
+					if len(arguments) >= 3 && arguments[0] == "whois" {
+						switch arguments[2] {
+						case "100.77.10.60:51000":
+							return []byte(`{
 							"Node": {"Name": "coordinator.tail999.ts.net.", "Addresses": ["100.77.10.60/32"]},
 							"UserProfile": {"ID": 42, "LoginName": "alice@example.com"}
 						}`), nil
-					case "100.77.10.99:52000":
-						return []byte(`{
+						case "100.77.10.99:52000":
+							return []byte(`{
 							"Node": {"Name": "guest.tail999.ts.net.", "Addresses": ["100.77.10.99/32"]},
 							"UserProfile": {"ID": 99, "LoginName": "guest@example.com"}
 						}`), nil
+						}
 					}
+					return nil, io.EOF
+				},
+			})
+			require.NoError(t, err)
+
+			service, err := NewService(ServiceOptions{
+				Store:             openedStore,
+				TailscaleVerifier: verifier,
+				MCPSessionTimeout: 80 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			defer service.Close()
+
+			handler := service.Handler()
+
+			sendTailscaleMCP := func(remoteAddress string, sessionID string, payload map[string]any) *httptest.ResponseRecorder {
+				t.Helper()
+				encoded, marshalErr := json.Marshal(payload)
+				require.NoError(t, marshalErr)
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://100.77.10.50:8787/mcp", bytes.NewReader(encoded))
+				request.RemoteAddr = remoteAddress
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Accept", "application/json, text/event-stream")
+				if sessionID != "" {
+					request.Header.Set("Mcp-Session-Id", sessionID)
+					request.Header.Set("MCP-Protocol-Version", "2025-06-18")
 				}
-				return nil, io.EOF
-			},
-		})
-		require.NoError(t, err)
-
-		service, err := NewService(ServiceOptions{
-			Store:             openedStore,
-			TailscaleVerifier: verifier,
-			MCPSessionTimeout: 80 * time.Millisecond,
-		})
-		require.NoError(t, err)
-		defer service.Close()
-
-		handler := service.Handler()
-
-		sendTailscaleMCP := func(remoteAddress string, sessionID string, payload map[string]any) *httptest.ResponseRecorder {
-			t.Helper()
-			encoded, marshalErr := json.Marshal(payload)
-			require.NoError(t, marshalErr)
-			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://100.77.10.50:8787/mcp", bytes.NewReader(encoded))
-			request.RemoteAddr = remoteAddress
-			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("Accept", "application/json, text/event-stream")
-			if sessionID != "" {
-				request.Header.Set("Mcp-Session-Id", sessionID)
-				request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				return recorder
 			}
-			recorder := httptest.NewRecorder()
-			handler.ServeHTTP(recorder, request)
-			return recorder
-		}
 
-		initRecorder := sendTailscaleMCP("100.77.10.60:51000", "", map[string]any{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"method":  "initialize",
-			"params": map[string]any{
-				"protocolVersion": "2025-06-18",
-				"capabilities":    map[string]any{},
-				"clientInfo":      map[string]any{"name": "tailscale-coord", "version": "1.0.0"},
-			},
+			initRecorder := sendTailscaleMCP("100.77.10.60:51000", "", map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "initialize",
+				"params": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{},
+					"clientInfo":      map[string]any{"name": "tailscale-coord", "version": "1.0.0"},
+				},
+			})
+			require.Equal(t, http.StatusOK, initRecorder.Code, initRecorder.Body.String())
+			sessionID := initRecorder.Header().Get("Mcp-Session-Id")
+			require.NotEmpty(t, sessionID)
+
+			synctest.Sleep(150 * time.Millisecond)
+
+			expiredRecorder := sendTailscaleMCP("100.77.10.60:51000", sessionID, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "list_threads",
+					"arguments": map[string]any{},
+				},
+			})
+			require.Equal(t, http.StatusNotFound, expiredRecorder.Code, expiredRecorder.Body.String())
+			var expiredError testMCPErrorEnvelope
+			require.NoError(t, json.Unmarshal(expiredRecorder.Body.Bytes(), &expiredError))
+			assert.Equal(t, "session_expired", expiredError.Error.Code)
+
+			guestRecorder := sendTailscaleMCP("100.77.10.99:52000", sessionID, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      3,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "list_threads",
+					"arguments": map[string]any{},
+				},
+			})
+			require.Equal(t, http.StatusUnauthorized, guestRecorder.Code, guestRecorder.Body.String())
 		})
-		require.Equal(t, http.StatusOK, initRecorder.Code, initRecorder.Body.String())
-		sessionID := initRecorder.Header().Get("Mcp-Session-Id")
-		require.NotEmpty(t, sessionID)
-
-		time.Sleep(150 * time.Millisecond)
-
-		expiredRecorder := sendTailscaleMCP("100.77.10.60:51000", sessionID, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name":      "list_threads",
-				"arguments": map[string]any{},
-			},
-		})
-		require.Equal(t, http.StatusNotFound, expiredRecorder.Code, expiredRecorder.Body.String())
-		var expiredError testMCPErrorEnvelope
-		require.NoError(t, json.Unmarshal(expiredRecorder.Body.Bytes(), &expiredError))
-		assert.Equal(t, "session_expired", expiredError.Error.Code)
-
-		guestRecorder := sendTailscaleMCP("100.77.10.99:52000", sessionID, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      3,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name":      "list_threads",
-				"arguments": map[string]any{},
-			},
-		})
-		require.Equal(t, http.StatusUnauthorized, guestRecorder.Code, guestRecorder.Body.String())
 	})
 
 	t.Run("official go-sdk client maps 404 session_expired response to ErrSessionMissing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			openedStore, err := store.Open(t.TempDir())
+			require.NoError(t, err)
+			defer openedStore.Close()
+
+			service, err := NewService(ServiceOptions{
+				Store:             openedStore,
+				MCPSessionTimeout: 80 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			defer service.Close()
+
+			httpServer := newInMemoryServer(t, service.Handler())
+			defer httpServer.Close()
+
+			client := mcp.NewClient(&mcp.Implementation{Name: "sdk-test-client", Version: "1.0.0"}, nil)
+			session, err := client.Connect(
+				t.Context(),
+				&mcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp", HTTPClient: httpServer.Client()},
+				&mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"},
+			)
+			require.NoError(t, err)
+			defer session.Close()
+
+			synctest.Sleep(150 * time.Millisecond)
+
+			_, listErr := session.ListTools(t.Context(), nil)
+			require.Error(t, listErr)
+			assert.ErrorIs(t, listErr, mcp.ErrSessionMissing)
+		})
+	})
+}
+
+func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		openedStore, err := store.Open(t.TempDir())
 		require.NoError(t, err)
 		defer openedStore.Close()
 
 		service, err := NewService(ServiceOptions{
 			Store:             openedStore,
-			MCPSessionTimeout: 80 * time.Millisecond,
+			MCPSessionTimeout: 500 * time.Millisecond,
 		})
 		require.NoError(t, err)
 		defer service.Close()
 
-		httpServer := httptest.NewServer(service.Handler())
+		httpServer := newInMemoryServer(t, service.Handler())
 		defer httpServer.Close()
 
-		client := mcp.NewClient(&mcp.Implementation{Name: "sdk-test-client", Version: "1.0.0"}, nil)
-		session, err := client.Connect(
-			t.Context(),
-			&mcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp"},
-			&mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"},
+		// 1. Initialize session S1, create an attached thread, and obtain an eventCursor via wait_for_activity.
+		firstSessionID := initializeMCPHTTPSession(t, httpServer, "")
+
+		createResponse, createRPC, createBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			firstSessionID,
+			"",
+			2,
+			"create_thread",
+			map[string]any{
+				"title":  "Long-running coordinator thread",
+				"attach": true,
+			},
 		)
+		require.Equal(t, http.StatusOK, createResponse.StatusCode, string(createBody))
+		require.False(t, createRPC.Result.IsError, string(createBody))
+
+		var created struct {
+			Thread protocol.Thread `json:"thread"`
+		}
+		require.NoError(t, json.Unmarshal(createRPC.Result.StructuredContent, &created))
+		threadID := created.Thread.ID
+		require.NotEmpty(t, threadID)
+
+		operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "worker-sim"}
+		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       threadID,
+			IdempotencyKey: "room-event-1",
+			Kind:           "finding",
+			Body:           "Event before session expiry",
+		})
 		require.NoError(t, err)
-		defer session.Close()
 
-		time.Sleep(150 * time.Millisecond)
+		firstWaitResponse, firstWaitRPC, firstWaitBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			firstSessionID,
+			"",
+			3,
+			"wait_for_activity",
+			map[string]any{
+				"threadId":            threadID,
+				"timeoutMilliseconds": 0,
+			},
+		)
+		require.Equal(t, http.StatusOK, firstWaitResponse.StatusCode, string(firstWaitBody))
+		require.False(t, firstWaitRPC.Result.IsError, string(firstWaitBody))
+		var firstWait WaitForActivityResult
+		require.NoError(t, json.Unmarshal(firstWaitRPC.Result.StructuredContent, &firstWait))
+		require.NotEmpty(t, firstWait.EventCursor)
+		savedCursor := firstWait.EventCursor
 
-		_, listErr := session.ListTools(t.Context(), nil)
-		require.Error(t, listErr)
-		assert.ErrorIs(t, listErr, mcp.ErrSessionMissing)
+		// 2. Let session S1 expire while new events commit to the thread.
+		synctest.Sleep(650 * time.Millisecond)
+
+		postTwo, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       threadID,
+			IdempotencyKey: "room-event-2",
+			Kind:           "finding",
+			Body:           "Event during session expiry #1",
+		})
+		require.NoError(t, err)
+		postThree, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       threadID,
+			IdempotencyKey: "room-event-3",
+			Kind:           "decision",
+			Body:           "Event during session expiry #2",
+		})
+		require.NoError(t, err)
+
+		// Calling get_thread_context with expired S1 must return 404 session_expired (not 401).
+		expiredResponse, _, expiredBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			firstSessionID,
+			"",
+			4,
+			"get_thread_context",
+			map[string]any{"threadId": threadID},
+		)
+		require.Equal(t, http.StatusNotFound, expiredResponse.StatusCode, string(expiredBody))
+
+		// 3. Re-initialize a fresh Mcp-Session-Id S2 and call attach_thread + get_thread_context.
+		secondSessionID := initializeMCPHTTPSession(t, httpServer, "")
+		require.NotEqual(t, firstSessionID, secondSessionID)
+
+		attachResponse, attachRPC, attachBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			secondSessionID,
+			"",
+			5,
+			"attach_thread",
+			map[string]any{"threadId": threadID},
+		)
+		require.Equal(t, http.StatusOK, attachResponse.StatusCode, string(attachBody))
+		require.False(t, attachRPC.Result.IsError, string(attachBody))
+		var attachResult struct {
+			Attachment  protocol.ThreadAttachment `json:"attachment"`
+			Cursor      string                    `json:"cursor"`
+			EventCursor string                    `json:"eventCursor"`
+		}
+		require.NoError(t, json.Unmarshal(attachRPC.Result.StructuredContent, &attachResult))
+		assert.Equal(t, secondSessionID, attachResult.Attachment.SessionID)
+		assert.NotEmpty(t, attachResult.Cursor)
+		assert.Equal(t, attachResult.Cursor, attachResult.EventCursor)
+
+		contextResponse, contextRPC, contextBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			secondSessionID,
+			"",
+			6,
+			"get_thread_context",
+			map[string]any{"threadId": threadID},
+		)
+		require.Equal(t, http.StatusOK, contextResponse.StatusCode, string(contextBody))
+		require.False(t, contextRPC.Result.IsError, string(contextBody))
+		var threadContext ThreadContextResponse
+		require.NoError(t, json.Unmarshal(contextRPC.Result.StructuredContent, &threadContext))
+		assert.NotEmpty(t, threadContext.EventCursor)
+
+		// 4. Resume wait_for_activity on S2 passing the prior eventCursor from S1 without losing events.
+		resumedWaitResponse, resumedWaitRPC, resumedWaitBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			secondSessionID,
+			"",
+			7,
+			"wait_for_activity",
+			map[string]any{
+				"threadId":            threadID,
+				"eventCursor":         savedCursor,
+				"eventTypes":          []string{"room.message_posted"},
+				"timeoutMilliseconds": 200,
+			},
+		)
+		require.Equal(t, http.StatusOK, resumedWaitResponse.StatusCode, string(resumedWaitBody))
+		require.False(t, resumedWaitRPC.Result.IsError, string(resumedWaitBody))
+
+		var resumedWait WaitForActivityResult
+		require.NoError(t, json.Unmarshal(resumedWaitRPC.Result.StructuredContent, &resumedWait))
+		assert.False(t, resumedWait.TimedOut)
+		assert.Contains(t, resumedWait.WakeSources, "events")
+		require.Len(t, resumedWait.Events, 2)
+		assert.Equal(t, postTwo.Message.ID, resumedWait.Events[0].MessageID)
+		assert.Equal(t, postThree.Message.ID, resumedWait.Events[1].MessageID)
+		require.NotEmpty(t, resumedWait.EventCursor)
+		assert.NotEqual(t, savedCursor, resumedWait.EventCursor)
+
+		// Omitting threadId (resolved via active attachment) and passing the prior cursor also works.
+		inferredThreadResponse, inferredThreadRPC, inferredThreadBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			secondSessionID,
+			"",
+			8,
+			"wait_for_activity",
+			map[string]any{
+				"eventCursor":         savedCursor,
+				"eventTypes":          []string{"room.message_posted"},
+				"timeoutMilliseconds": 0,
+			},
+		)
+		require.Equal(t, http.StatusOK, inferredThreadResponse.StatusCode, string(inferredThreadBody))
+		require.False(t, inferredThreadRPC.Result.IsError, string(inferredThreadBody))
+		var inferredWait WaitForActivityResult
+		require.NoError(t, json.Unmarshal(inferredThreadRPC.Result.StructuredContent, &inferredWait))
+		assert.Equal(t, threadID, inferredWait.ThreadID)
+		assert.Len(t, inferredWait.Events, 2)
+
+		// get_thread_events on S2 also accepts the prior cursor from S1.
+		eventsResponse, eventsRPC, eventsBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			secondSessionID,
+			"",
+			9,
+			"get_thread_events",
+			map[string]any{
+				"threadId": threadID,
+				"cursor":   savedCursor,
+				"types":    []string{"room.message_posted"},
+			},
+		)
+		require.Equal(t, http.StatusOK, eventsResponse.StatusCode, string(eventsBody))
+		require.False(t, eventsRPC.Result.IsError, string(eventsBody))
+		var threadEvents ThreadEventsResponse
+		require.NoError(t, json.Unmarshal(eventsRPC.Result.StructuredContent, &threadEvents))
+		require.Len(t, threadEvents.Events, 2)
+		assert.Equal(t, postTwo.Message.ID, threadEvents.Events[0].MessageID)
+		assert.Equal(t, postThree.Message.ID, threadEvents.Events[1].MessageID)
+
+		// 5. Subsequent events continue advancing cleanly using the newly issued S2 eventCursor.
+		postFour, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       threadID,
+			IdempotencyKey: "room-event-4",
+			Kind:           "answer",
+			Body:           "Event after re-attach",
+		})
+		require.NoError(t, err)
+
+		followUpResponse, followUpRPC, followUpBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			secondSessionID,
+			"",
+			10,
+			"wait_for_activity",
+			map[string]any{
+				"threadId":            threadID,
+				"eventCursor":         resumedWait.EventCursor,
+				"eventTypes":          []string{"room.message_posted"},
+				"timeoutMilliseconds": 200,
+			},
+		)
+		require.Equal(t, http.StatusOK, followUpResponse.StatusCode, string(followUpBody))
+		require.False(t, followUpRPC.Result.IsError, string(followUpBody))
+		var followUpWait WaitForActivityResult
+		require.NoError(t, json.Unmarshal(followUpRPC.Result.StructuredContent, &followUpWait))
+		require.Len(t, followUpWait.Events, 1)
+		assert.Equal(t, postFour.Message.ID, followUpWait.Events[0].MessageID)
+
+		// 6. Cursor handoff with labels + eventTypes:["room.message_posted"] and omitted afterRoomSequence
+		// must still return matching labeled room events committed while disconnected.
+		cursorBeforeLabeled, err := service.WaitForActivity(t.Context(), CallerIdentity{
+			Kind:          "orchestrator-client",
+			ClientID:      secondSessionID,
+			SessionID:     secondSessionID,
+			PrincipalKind: protocol.PrincipalKindLocal,
+			PrincipalID:   "local",
+		}, WaitForActivityInput{
+			ThreadID:            threadID,
+			TimeoutMilliseconds: 0,
+		})
+		require.NoError(t, err)
+		require.NotEmpty(t, cursorBeforeLabeled.EventCursor)
+
+		synctest.Sleep(650 * time.Millisecond)
+
+		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       threadID,
+			IdempotencyKey: "room-event-5-other-label",
+			Kind:           "finding",
+			Labels:         map[string]string{"topic": "docs"},
+			Body:           "Non-matching label message while disconnected",
+		})
+		require.NoError(t, err)
+		labeledBuildPost, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       threadID,
+			IdempotencyKey: "room-event-6-build-label",
+			Kind:           "finding",
+			Labels:         map[string]string{"topic": "build"},
+			Body:           "Matching build label message while disconnected",
+		})
+		require.NoError(t, err)
+
+		thirdSessionID := initializeMCPHTTPSession(t, httpServer, "")
+		require.NotEqual(t, secondSessionID, thirdSessionID)
+		attachThirdResp, attachThirdRPC, attachThirdBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			thirdSessionID,
+			"",
+			11,
+			"attach_thread",
+			map[string]any{"threadId": threadID},
+		)
+		require.Equal(t, http.StatusOK, attachThirdResp.StatusCode, string(attachThirdBody))
+		require.False(t, attachThirdRPC.Result.IsError, string(attachThirdBody))
+
+		labeledWaitResp, labeledWaitRPC, labeledWaitBody := callMCPHTTPTool(
+			t,
+			httpServer,
+			thirdSessionID,
+			"",
+			12,
+			"wait_for_activity",
+			map[string]any{
+				"threadId":            threadID,
+				"eventCursor":         cursorBeforeLabeled.EventCursor,
+				"labels":              []string{"topic=build"},
+				"eventTypes":          []string{"room.message_posted"},
+				"timeoutMilliseconds": 100,
+			},
+		)
+		require.Equal(t, http.StatusOK, labeledWaitResp.StatusCode, string(labeledWaitBody))
+		require.False(t, labeledWaitRPC.Result.IsError, string(labeledWaitBody))
+		var labeledWait WaitForActivityResult
+		require.NoError(t, json.Unmarshal(labeledWaitRPC.Result.StructuredContent, &labeledWait))
+		assert.False(t, labeledWait.TimedOut)
+		require.Len(t, labeledWait.Events, 1)
+		assert.Equal(t, labeledBuildPost.Message.ID, labeledWait.Events[0].MessageID)
 	})
-}
-
-func TestStreamableHTTPCoordinatorReattachEventCursorContinuity(t *testing.T) {
-	openedStore, err := store.Open(t.TempDir())
-	require.NoError(t, err)
-	defer openedStore.Close()
-
-	service, err := NewService(ServiceOptions{
-		Store:             openedStore,
-		MCPSessionTimeout: 500 * time.Millisecond,
-	})
-	require.NoError(t, err)
-	defer service.Close()
-
-	httpServer := httptest.NewServer(service.Handler())
-	defer httpServer.Close()
-	mcpEndpoint := httpServer.URL + "/mcp"
-
-	// 1. Initialize session S1, create an attached thread, and obtain an eventCursor via wait_for_activity.
-	firstSessionID := initializeMCPHTTPSession(t, mcpEndpoint, "")
-
-	createResponse, createRPC, createBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		firstSessionID,
-		"",
-		2,
-		"create_thread",
-		map[string]any{
-			"title":  "Long-running coordinator thread",
-			"attach": true,
-		},
-	)
-	require.Equal(t, http.StatusOK, createResponse.StatusCode, string(createBody))
-	require.False(t, createRPC.Result.IsError, string(createBody))
-
-	var created struct {
-		Thread protocol.Thread `json:"thread"`
-	}
-	require.NoError(t, json.Unmarshal(createRPC.Result.StructuredContent, &created))
-	threadID := created.Thread.ID
-	require.NotEmpty(t, threadID)
-
-	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "worker-sim"}
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       threadID,
-		IdempotencyKey: "room-event-1",
-		Kind:           "finding",
-		Body:           "Event before session expiry",
-	})
-	require.NoError(t, err)
-
-	firstWaitResponse, firstWaitRPC, firstWaitBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		firstSessionID,
-		"",
-		3,
-		"wait_for_activity",
-		map[string]any{
-			"threadId":            threadID,
-			"timeoutMilliseconds": 0,
-		},
-	)
-	require.Equal(t, http.StatusOK, firstWaitResponse.StatusCode, string(firstWaitBody))
-	require.False(t, firstWaitRPC.Result.IsError, string(firstWaitBody))
-	var firstWait WaitForActivityResult
-	require.NoError(t, json.Unmarshal(firstWaitRPC.Result.StructuredContent, &firstWait))
-	require.NotEmpty(t, firstWait.EventCursor)
-	savedCursor := firstWait.EventCursor
-
-	// 2. Let session S1 expire while new events commit to the thread.
-	time.Sleep(650 * time.Millisecond)
-
-	postTwo, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       threadID,
-		IdempotencyKey: "room-event-2",
-		Kind:           "finding",
-		Body:           "Event during session expiry #1",
-	})
-	require.NoError(t, err)
-	postThree, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       threadID,
-		IdempotencyKey: "room-event-3",
-		Kind:           "decision",
-		Body:           "Event during session expiry #2",
-	})
-	require.NoError(t, err)
-
-	// Calling get_thread_context with expired S1 must return 404 session_expired (not 401).
-	expiredResponse, _, expiredBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		firstSessionID,
-		"",
-		4,
-		"get_thread_context",
-		map[string]any{"threadId": threadID},
-	)
-	require.Equal(t, http.StatusNotFound, expiredResponse.StatusCode, string(expiredBody))
-
-	// 3. Re-initialize a fresh Mcp-Session-Id S2 and call attach_thread + get_thread_context.
-	secondSessionID := initializeMCPHTTPSession(t, mcpEndpoint, "")
-	require.NotEqual(t, firstSessionID, secondSessionID)
-
-	attachResponse, attachRPC, attachBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		secondSessionID,
-		"",
-		5,
-		"attach_thread",
-		map[string]any{"threadId": threadID},
-	)
-	require.Equal(t, http.StatusOK, attachResponse.StatusCode, string(attachBody))
-	require.False(t, attachRPC.Result.IsError, string(attachBody))
-	var attachResult struct {
-		Attachment  protocol.ThreadAttachment `json:"attachment"`
-		Cursor      string                    `json:"cursor"`
-		EventCursor string                    `json:"eventCursor"`
-	}
-	require.NoError(t, json.Unmarshal(attachRPC.Result.StructuredContent, &attachResult))
-	assert.Equal(t, secondSessionID, attachResult.Attachment.SessionID)
-	assert.NotEmpty(t, attachResult.Cursor)
-	assert.Equal(t, attachResult.Cursor, attachResult.EventCursor)
-
-	contextResponse, contextRPC, contextBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		secondSessionID,
-		"",
-		6,
-		"get_thread_context",
-		map[string]any{"threadId": threadID},
-	)
-	require.Equal(t, http.StatusOK, contextResponse.StatusCode, string(contextBody))
-	require.False(t, contextRPC.Result.IsError, string(contextBody))
-	var threadContext ThreadContextResponse
-	require.NoError(t, json.Unmarshal(contextRPC.Result.StructuredContent, &threadContext))
-	assert.NotEmpty(t, threadContext.EventCursor)
-
-	// 4. Resume wait_for_activity on S2 passing the prior eventCursor from S1 without losing events.
-	resumedWaitResponse, resumedWaitRPC, resumedWaitBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		secondSessionID,
-		"",
-		7,
-		"wait_for_activity",
-		map[string]any{
-			"threadId":            threadID,
-			"eventCursor":         savedCursor,
-			"eventTypes":          []string{"room.message_posted"},
-			"timeoutMilliseconds": 200,
-		},
-	)
-	require.Equal(t, http.StatusOK, resumedWaitResponse.StatusCode, string(resumedWaitBody))
-	require.False(t, resumedWaitRPC.Result.IsError, string(resumedWaitBody))
-
-	var resumedWait WaitForActivityResult
-	require.NoError(t, json.Unmarshal(resumedWaitRPC.Result.StructuredContent, &resumedWait))
-	assert.False(t, resumedWait.TimedOut)
-	assert.Contains(t, resumedWait.WakeSources, "events")
-	require.Len(t, resumedWait.Events, 2)
-	assert.Equal(t, postTwo.Message.ID, resumedWait.Events[0].MessageID)
-	assert.Equal(t, postThree.Message.ID, resumedWait.Events[1].MessageID)
-	require.NotEmpty(t, resumedWait.EventCursor)
-	assert.NotEqual(t, savedCursor, resumedWait.EventCursor)
-
-	// Omitting threadId (resolved via active attachment) and passing the prior cursor also works.
-	inferredThreadResponse, inferredThreadRPC, inferredThreadBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		secondSessionID,
-		"",
-		8,
-		"wait_for_activity",
-		map[string]any{
-			"eventCursor":         savedCursor,
-			"eventTypes":          []string{"room.message_posted"},
-			"timeoutMilliseconds": 0,
-		},
-	)
-	require.Equal(t, http.StatusOK, inferredThreadResponse.StatusCode, string(inferredThreadBody))
-	require.False(t, inferredThreadRPC.Result.IsError, string(inferredThreadBody))
-	var inferredWait WaitForActivityResult
-	require.NoError(t, json.Unmarshal(inferredThreadRPC.Result.StructuredContent, &inferredWait))
-	assert.Equal(t, threadID, inferredWait.ThreadID)
-	assert.Len(t, inferredWait.Events, 2)
-
-	// get_thread_events on S2 also accepts the prior cursor from S1.
-	eventsResponse, eventsRPC, eventsBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		secondSessionID,
-		"",
-		9,
-		"get_thread_events",
-		map[string]any{
-			"threadId": threadID,
-			"cursor":   savedCursor,
-			"types":    []string{"room.message_posted"},
-		},
-	)
-	require.Equal(t, http.StatusOK, eventsResponse.StatusCode, string(eventsBody))
-	require.False(t, eventsRPC.Result.IsError, string(eventsBody))
-	var threadEvents ThreadEventsResponse
-	require.NoError(t, json.Unmarshal(eventsRPC.Result.StructuredContent, &threadEvents))
-	require.Len(t, threadEvents.Events, 2)
-	assert.Equal(t, postTwo.Message.ID, threadEvents.Events[0].MessageID)
-	assert.Equal(t, postThree.Message.ID, threadEvents.Events[1].MessageID)
-
-	// 5. Subsequent events continue advancing cleanly using the newly issued S2 eventCursor.
-	postFour, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       threadID,
-		IdempotencyKey: "room-event-4",
-		Kind:           "answer",
-		Body:           "Event after re-attach",
-	})
-	require.NoError(t, err)
-
-	followUpResponse, followUpRPC, followUpBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		secondSessionID,
-		"",
-		10,
-		"wait_for_activity",
-		map[string]any{
-			"threadId":            threadID,
-			"eventCursor":         resumedWait.EventCursor,
-			"eventTypes":          []string{"room.message_posted"},
-			"timeoutMilliseconds": 200,
-		},
-	)
-	require.Equal(t, http.StatusOK, followUpResponse.StatusCode, string(followUpBody))
-	require.False(t, followUpRPC.Result.IsError, string(followUpBody))
-	var followUpWait WaitForActivityResult
-	require.NoError(t, json.Unmarshal(followUpRPC.Result.StructuredContent, &followUpWait))
-	require.Len(t, followUpWait.Events, 1)
-	assert.Equal(t, postFour.Message.ID, followUpWait.Events[0].MessageID)
-
-	// 6. Cursor handoff with labels + eventTypes:["room.message_posted"] and omitted afterRoomSequence
-	// must still return matching labeled room events committed while disconnected.
-	cursorBeforeLabeled, err := service.WaitForActivity(t.Context(), CallerIdentity{
-		Kind:          "orchestrator-client",
-		ClientID:      secondSessionID,
-		SessionID:     secondSessionID,
-		PrincipalKind: protocol.PrincipalKindLocal,
-		PrincipalID:   "local",
-	}, WaitForActivityInput{
-		ThreadID:            threadID,
-		TimeoutMilliseconds: 0,
-	})
-	require.NoError(t, err)
-	require.NotEmpty(t, cursorBeforeLabeled.EventCursor)
-
-	time.Sleep(650 * time.Millisecond)
-
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       threadID,
-		IdempotencyKey: "room-event-5-other-label",
-		Kind:           "finding",
-		Labels:         map[string]string{"topic": "docs"},
-		Body:           "Non-matching label message while disconnected",
-	})
-	require.NoError(t, err)
-	labeledBuildPost, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       threadID,
-		IdempotencyKey: "room-event-6-build-label",
-		Kind:           "finding",
-		Labels:         map[string]string{"topic": "build"},
-		Body:           "Matching build label message while disconnected",
-	})
-	require.NoError(t, err)
-
-	thirdSessionID := initializeMCPHTTPSession(t, mcpEndpoint, "")
-	require.NotEqual(t, secondSessionID, thirdSessionID)
-	attachThirdResp, attachThirdRPC, attachThirdBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		thirdSessionID,
-		"",
-		11,
-		"attach_thread",
-		map[string]any{"threadId": threadID},
-	)
-	require.Equal(t, http.StatusOK, attachThirdResp.StatusCode, string(attachThirdBody))
-	require.False(t, attachThirdRPC.Result.IsError, string(attachThirdBody))
-
-	labeledWaitResp, labeledWaitRPC, labeledWaitBody := callMCPHTTPTool(
-		t,
-		mcpEndpoint,
-		thirdSessionID,
-		"",
-		12,
-		"wait_for_activity",
-		map[string]any{
-			"threadId":            threadID,
-			"eventCursor":         cursorBeforeLabeled.EventCursor,
-			"labels":              []string{"topic=build"},
-			"eventTypes":          []string{"room.message_posted"},
-			"timeoutMilliseconds": 100,
-		},
-	)
-	require.Equal(t, http.StatusOK, labeledWaitResp.StatusCode, string(labeledWaitBody))
-	require.False(t, labeledWaitRPC.Result.IsError, string(labeledWaitBody))
-	var labeledWait WaitForActivityResult
-	require.NoError(t, json.Unmarshal(labeledWaitRPC.Result.StructuredContent, &labeledWait))
-	assert.False(t, labeledWait.TimedOut)
-	require.Len(t, labeledWait.Events, 1)
-	assert.Equal(t, labeledBuildPost.Message.ID, labeledWait.Events[0].MessageID)
 }
 
 func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
@@ -1277,175 +1286,177 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 	})
 
 	t.Run("header-narrowed coordinator resumes saved eventCursor across HTTP MCP session re-attach", func(t *testing.T) {
-		narrowedStore, openErr := store.Open(t.TempDir())
-		require.NoError(t, openErr)
-		defer narrowedStore.Close()
+		synctest.Test(t, func(t *testing.T) {
+			narrowedStore, openErr := store.Open(t.TempDir())
+			require.NoError(t, openErr)
+			defer narrowedStore.Close()
 
-		const masterSecret = "header-narrowed-master-secret"
-		narrowedService, serviceErr := NewService(ServiceOptions{
-			Store:             narrowedStore,
-			Token:             masterSecret,
-			MCPSessionTimeout: 500 * time.Millisecond,
-		})
-		require.NoError(t, serviceErr)
-		defer narrowedService.Close()
+			const masterSecret = "header-narrowed-master-secret"
+			narrowedService, serviceErr := NewService(ServiceOptions{
+				Store:             narrowedStore,
+				Token:             masterSecret,
+				MCPSessionTimeout: 500 * time.Millisecond,
+			})
+			require.NoError(t, serviceErr)
+			defer narrowedService.Close()
 
-		operatorCaller := CallerIdentity{
-			Kind:          "operator",
-			OperatorID:    "cli",
-			PrincipalKind: protocol.PrincipalKindToken,
-			PrincipalID:   "master-token",
-		}
-		narrowedThread, _, threadErr := narrowedService.CreateThread(operatorCaller, CreateThreadInput{
-			Title: "Header-Narrowed Reattach Thread",
-		})
-		require.NoError(t, threadErr)
-
-		narrowedServer := httptest.NewServer(narrowedService.Handler())
-		defer narrowedServer.Close()
-		mcpEndpoint := narrowedServer.URL + "/mcp"
-
-		postNarrowed := func(sessionID string, payload map[string]any) testMCPHTTPResult {
-			t.Helper()
-			encoded, marshalErr := json.Marshal(payload)
-			require.NoError(t, marshalErr)
-			request, reqErr := http.NewRequestWithContext(t.Context(), http.MethodPost, mcpEndpoint, bytes.NewReader(encoded))
-			require.NoError(t, reqErr)
-			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("Accept", "application/json, text/event-stream")
-			request.Header.Set("Authorization", "Bearer "+masterSecret)
-			request.Header.Set("X-Orchestra-Scope-Ops", "read")
-			if sessionID != "" {
-				request.Header.Set("Mcp-Session-Id", sessionID)
-				request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+			operatorCaller := CallerIdentity{
+				Kind:          "operator",
+				OperatorID:    "cli",
+				PrincipalKind: protocol.PrincipalKindToken,
+				PrincipalID:   "master-token",
 			}
-			response, doErr := http.DefaultClient.Do(request)
-			require.NoError(t, doErr)
-			defer response.Body.Close()
-			bodyBytes, readErr := io.ReadAll(response.Body)
-			require.NoError(t, readErr)
-			return testMCPHTTPResult{
-				StatusCode: response.StatusCode,
-				Header:     response.Header.Clone(),
-				Body:       bodyBytes,
+			narrowedThread, _, threadErr := narrowedService.CreateThread(operatorCaller, CreateThreadInput{
+				Title: "Header-Narrowed Reattach Thread",
+			})
+			require.NoError(t, threadErr)
+
+			narrowedServer := newInMemoryServer(t, narrowedService.Handler())
+			defer narrowedServer.Close()
+			mcpEndpoint := narrowedServer.URL + "/mcp"
+
+			postNarrowed := func(sessionID string, payload map[string]any) testMCPHTTPResult {
+				t.Helper()
+				encoded, marshalErr := json.Marshal(payload)
+				require.NoError(t, marshalErr)
+				request, reqErr := http.NewRequestWithContext(t.Context(), http.MethodPost, mcpEndpoint, bytes.NewReader(encoded))
+				require.NoError(t, reqErr)
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Accept", "application/json, text/event-stream")
+				request.Header.Set("Authorization", "Bearer "+masterSecret)
+				request.Header.Set("X-Orchestra-Scope-Ops", "read")
+				if sessionID != "" {
+					request.Header.Set("Mcp-Session-Id", sessionID)
+					request.Header.Set("MCP-Protocol-Version", "2025-06-18")
+				}
+				response, doErr := narrowedServer.Client().Do(request)
+				require.NoError(t, doErr)
+				defer response.Body.Close()
+				bodyBytes, readErr := io.ReadAll(response.Body)
+				require.NoError(t, readErr)
+				return testMCPHTTPResult{
+					StatusCode: response.StatusCode,
+					Header:     response.Header.Clone(),
+					Body:       bodyBytes,
+				}
 			}
-		}
 
-		initOne := postNarrowed("", map[string]any{
-			"jsonrpc": "2.0",
-			"id":      1,
-			"method":  "initialize",
-			"params": map[string]any{
-				"protocolVersion": "2025-06-18",
-				"capabilities":    map[string]any{},
-				"clientInfo":      map[string]any{"name": "readonly-coord", "version": "1.0.0"},
-			},
-		})
-		require.Equal(t, http.StatusOK, initOne.StatusCode, string(initOne.Body))
-		sessionOne := initOne.Header.Get("Mcp-Session-Id")
-		require.NotEmpty(t, sessionOne)
-
-		attachOne := postNarrowed(sessionOne, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name":      "attach_thread",
-				"arguments": map[string]any{"threadId": narrowedThread.ID},
-			},
-		})
-		require.Equal(t, http.StatusOK, attachOne.StatusCode, string(attachOne.Body))
-		var attachOneRPC testMCPJSONRPCResponse
-		require.NoError(t, json.Unmarshal(attachOne.Body, &attachOneRPC))
-		require.False(t, attachOneRPC.Result.IsError, string(attachOne.Body))
-		var attachOnePayload struct {
-			EventCursor string `json:"eventCursor"`
-		}
-		require.NoError(t, json.Unmarshal(attachOneRPC.Result.StructuredContent, &attachOnePayload))
-		require.NotEmpty(t, attachOnePayload.EventCursor)
-		savedCursor := attachOnePayload.EventCursor
-
-		// Expire session 1 while a new room message is posted.
-		time.Sleep(650 * time.Millisecond)
-		postedAfterExpiry, postErr := narrowedService.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-			ThreadID:       narrowedThread.ID,
-			IdempotencyKey: "narrowed-post-1",
-			Kind:           "finding",
-			Body:           "Committed while read-only coordinator reconnected",
-		})
-		require.NoError(t, postErr)
-
-		// Re-initialize session 2 with the same X-Orchestra-Scope-Ops: read header and re-attach.
-		initTwo := postNarrowed("", map[string]any{
-			"jsonrpc": "2.0",
-			"id":      3,
-			"method":  "initialize",
-			"params": map[string]any{
-				"protocolVersion": "2025-06-18",
-				"capabilities":    map[string]any{},
-				"clientInfo":      map[string]any{"name": "readonly-coord", "version": "1.0.0"},
-			},
-		})
-		require.Equal(t, http.StatusOK, initTwo.StatusCode, string(initTwo.Body))
-		sessionTwo := initTwo.Header.Get("Mcp-Session-Id")
-		require.NotEmpty(t, sessionTwo)
-		require.NotEqual(t, sessionOne, sessionTwo)
-
-		attachTwo := postNarrowed(sessionTwo, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      4,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name":      "attach_thread",
-				"arguments": map[string]any{"threadId": narrowedThread.ID},
-			},
-		})
-		require.Equal(t, http.StatusOK, attachTwo.StatusCode, string(attachTwo.Body))
-
-		resumedWait := postNarrowed(sessionTwo, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      5,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "wait_for_activity",
-				"arguments": map[string]any{
-					"threadId":            narrowedThread.ID,
-					"eventCursor":         savedCursor,
-					"eventTypes":          []string{"room.message_posted"},
-					"timeoutMilliseconds": 100,
+			initOne := postNarrowed("", map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "initialize",
+				"params": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{},
+					"clientInfo":      map[string]any{"name": "readonly-coord", "version": "1.0.0"},
 				},
-			},
-		})
-		require.Equal(t, http.StatusOK, resumedWait.StatusCode, string(resumedWait.Body))
-		var resumedWaitRPC testMCPJSONRPCResponse
-		require.NoError(t, json.Unmarshal(resumedWait.Body, &resumedWaitRPC))
-		require.False(t, resumedWaitRPC.Result.IsError, string(resumedWait.Body))
-		var waitPayload WaitForActivityResult
-		require.NoError(t, json.Unmarshal(resumedWaitRPC.Result.StructuredContent, &waitPayload))
-		require.Len(t, waitPayload.Events, 1)
-		assert.Equal(t, postedAfterExpiry.Message.ID, waitPayload.Events[0].MessageID)
+			})
+			require.Equal(t, http.StatusOK, initOne.StatusCode, string(initOne.Body))
+			sessionOne := initOne.Header.Get("Mcp-Session-Id")
+			require.NotEmpty(t, sessionOne)
 
-		resumedEvents := postNarrowed(sessionTwo, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      6,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "get_thread_events",
-				"arguments": map[string]any{
-					"threadId": narrowedThread.ID,
-					"cursor":   savedCursor,
-					"types":    []string{"room.message_posted"},
+			attachOne := postNarrowed(sessionOne, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "attach_thread",
+					"arguments": map[string]any{"threadId": narrowedThread.ID},
 				},
-			},
+			})
+			require.Equal(t, http.StatusOK, attachOne.StatusCode, string(attachOne.Body))
+			var attachOneRPC testMCPJSONRPCResponse
+			require.NoError(t, json.Unmarshal(attachOne.Body, &attachOneRPC))
+			require.False(t, attachOneRPC.Result.IsError, string(attachOne.Body))
+			var attachOnePayload struct {
+				EventCursor string `json:"eventCursor"`
+			}
+			require.NoError(t, json.Unmarshal(attachOneRPC.Result.StructuredContent, &attachOnePayload))
+			require.NotEmpty(t, attachOnePayload.EventCursor)
+			savedCursor := attachOnePayload.EventCursor
+
+			// Expire session 1 while a new room message is posted.
+			synctest.Sleep(650 * time.Millisecond)
+			postedAfterExpiry, postErr := narrowedService.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+				ThreadID:       narrowedThread.ID,
+				IdempotencyKey: "narrowed-post-1",
+				Kind:           "finding",
+				Body:           "Committed while read-only coordinator reconnected",
+			})
+			require.NoError(t, postErr)
+
+			// Re-initialize session 2 with the same X-Orchestra-Scope-Ops: read header and re-attach.
+			initTwo := postNarrowed("", map[string]any{
+				"jsonrpc": "2.0",
+				"id":      3,
+				"method":  "initialize",
+				"params": map[string]any{
+					"protocolVersion": "2025-06-18",
+					"capabilities":    map[string]any{},
+					"clientInfo":      map[string]any{"name": "readonly-coord", "version": "1.0.0"},
+				},
+			})
+			require.Equal(t, http.StatusOK, initTwo.StatusCode, string(initTwo.Body))
+			sessionTwo := initTwo.Header.Get("Mcp-Session-Id")
+			require.NotEmpty(t, sessionTwo)
+			require.NotEqual(t, sessionOne, sessionTwo)
+
+			attachTwo := postNarrowed(sessionTwo, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      4,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "attach_thread",
+					"arguments": map[string]any{"threadId": narrowedThread.ID},
+				},
+			})
+			require.Equal(t, http.StatusOK, attachTwo.StatusCode, string(attachTwo.Body))
+
+			resumedWait := postNarrowed(sessionTwo, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      5,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "wait_for_activity",
+					"arguments": map[string]any{
+						"threadId":            narrowedThread.ID,
+						"eventCursor":         savedCursor,
+						"eventTypes":          []string{"room.message_posted"},
+						"timeoutMilliseconds": 100,
+					},
+				},
+			})
+			require.Equal(t, http.StatusOK, resumedWait.StatusCode, string(resumedWait.Body))
+			var resumedWaitRPC testMCPJSONRPCResponse
+			require.NoError(t, json.Unmarshal(resumedWait.Body, &resumedWaitRPC))
+			require.False(t, resumedWaitRPC.Result.IsError, string(resumedWait.Body))
+			var waitPayload WaitForActivityResult
+			require.NoError(t, json.Unmarshal(resumedWaitRPC.Result.StructuredContent, &waitPayload))
+			require.Len(t, waitPayload.Events, 1)
+			assert.Equal(t, postedAfterExpiry.Message.ID, waitPayload.Events[0].MessageID)
+
+			resumedEvents := postNarrowed(sessionTwo, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      6,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": "get_thread_events",
+					"arguments": map[string]any{
+						"threadId": narrowedThread.ID,
+						"cursor":   savedCursor,
+						"types":    []string{"room.message_posted"},
+					},
+				},
+			})
+			require.Equal(t, http.StatusOK, resumedEvents.StatusCode, string(resumedEvents.Body))
+			var resumedEventsRPC testMCPJSONRPCResponse
+			require.NoError(t, json.Unmarshal(resumedEvents.Body, &resumedEventsRPC))
+			require.False(t, resumedEventsRPC.Result.IsError, string(resumedEvents.Body))
+			var eventsPayload ThreadEventsResponse
+			require.NoError(t, json.Unmarshal(resumedEventsRPC.Result.StructuredContent, &eventsPayload))
+			require.Len(t, eventsPayload.Events, 1)
+			assert.Equal(t, postedAfterExpiry.Message.ID, eventsPayload.Events[0].MessageID)
 		})
-		require.Equal(t, http.StatusOK, resumedEvents.StatusCode, string(resumedEvents.Body))
-		var resumedEventsRPC testMCPJSONRPCResponse
-		require.NoError(t, json.Unmarshal(resumedEvents.Body, &resumedEventsRPC))
-		require.False(t, resumedEventsRPC.Result.IsError, string(resumedEvents.Body))
-		var eventsPayload ThreadEventsResponse
-		require.NoError(t, json.Unmarshal(resumedEventsRPC.Result.StructuredContent, &eventsPayload))
-		require.Len(t, eventsPayload.Events, 1)
-		assert.Equal(t, postedAfterExpiry.Message.ID, eventsPayload.Events[0].MessageID)
 	})
 
 	t.Run("MCP session is bound to creating grant and rejects cross-grant session hijacking over HTTP", func(t *testing.T) {
@@ -1496,10 +1507,10 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		mcpEndpoint := grantServer.URL + "/mcp"
 
 		// 1. Save an eventCursor in S1 under Grant A.
-		sessionOne := initializeMCPHTTPSession(t, mcpEndpoint, grantA.Token)
+		sessionOne := initializeMCPHTTPSession(t, grantServer, grantA.Token)
 		attachOneResp, attachOneRPC, attachOneBody := callMCPHTTPTool(
 			t,
-			mcpEndpoint,
+			grantServer,
 			sessionOne,
 			grantA.Token,
 			2,
@@ -1516,14 +1527,14 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		grantACursor := attachOnePayload.EventCursor
 
 		// 2. Initialize S2 under Grant A.
-		sessionTwo := initializeMCPHTTPSession(t, mcpEndpoint, grantA.Token)
+		sessionTwo := initializeMCPHTTPSession(t, grantServer, grantA.Token)
 		require.NotEqual(t, sessionOne, sessionTwo)
 
 		// 3. Sending attach_thread or wait_for_activity on S2 authenticated under Grant B
 		// MUST be rejected with 403 Forbidden before reaching tool execution.
 		hijackAttachResp, _, hijackAttachBody := callMCPHTTPTool(
 			t,
-			mcpEndpoint,
+			grantServer,
 			sessionTwo,
 			grantB.Token,
 			3,
@@ -1537,7 +1548,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 
 		hijackWaitResp, _, hijackWaitBody := callMCPHTTPTool(
 			t,
-			mcpEndpoint,
+			grantServer,
 			sessionTwo,
 			grantB.Token,
 			4,
@@ -1556,7 +1567,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		// 4. Grant A itself can still attach and resume its own cursor on S2.
 		validAttachResp, validAttachRPC, validAttachBody := callMCPHTTPTool(
 			t,
-			mcpEndpoint,
+			grantServer,
 			sessionTwo,
 			grantA.Token,
 			5,
@@ -1568,7 +1579,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 
 		validWaitResp, validWaitRPC, validWaitBody := callMCPHTTPTool(
 			t,
-			mcpEndpoint,
+			grantServer,
 			sessionTwo,
 			grantA.Token,
 			6,
@@ -1590,10 +1601,10 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		var waitGroup sync.WaitGroup
 		for index := range concurrentCount {
 			waitGroup.Go(func() {
-				sessionIDsA[index] = initializeMCPHTTPSession(t, mcpEndpoint, grantA.Token)
+				sessionIDsA[index] = initializeMCPHTTPSession(t, grantServer, grantA.Token)
 			})
 			waitGroup.Go(func() {
-				sessionIDsB[index] = initializeMCPHTTPSession(t, mcpEndpoint, grantB.Token)
+				sessionIDsB[index] = initializeMCPHTTPSession(t, grantServer, grantB.Token)
 			})
 		}
 		waitGroup.Wait()
@@ -1601,7 +1612,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		for index := range concurrentCount {
 			crossBOnAResp, _, crossBOnABody := callMCPHTTPTool(
 				t,
-				mcpEndpoint,
+				grantServer,
 				sessionIDsA[index],
 				grantB.Token,
 				100+index,
@@ -1612,7 +1623,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 
 			crossAOnBResp, _, crossAOnBBody := callMCPHTTPTool(
 				t,
-				mcpEndpoint,
+				grantServer,
 				sessionIDsB[index],
 				grantA.Token,
 				200+index,
@@ -1623,7 +1634,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 
 			ownAResp, ownARPC, ownABody := callMCPHTTPTool(
 				t,
-				mcpEndpoint,
+				grantServer,
 				sessionIDsA[index],
 				grantA.Token,
 				300+index,
@@ -1648,7 +1659,7 @@ func TestEventCursorReattachSecurityBoundaries(t *testing.T) {
 		})
 		require.NoError(t, subsumedGrantErr)
 
-		subsumedSession := initializeMCPHTTPSession(t, mcpEndpoint, subsumedChannelGrant.Token)
+		subsumedSession := initializeMCPHTTPSession(t, grantServer, subsumedChannelGrant.Token)
 
 		postToolWithHeaders := func(token string, sessionID string, toolName string, arguments map[string]any, extraHeaders map[string]string, requestID int) testMCPHTTPResult {
 			t.Helper()

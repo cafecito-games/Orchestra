@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -81,40 +82,42 @@ func TestRenderCodexStatusLine(t *testing.T) {
 }
 
 func TestSessionStatusCache_SharesRefreshAndHonorsFreshness(t *testing.T) {
-	cache := &sessionStatusCache{}
-	var fetches atomic.Int32
-	release := make(chan struct{})
-	fetch := func() (*protocol.SessionStatus, bool) {
-		fetches.Add(1)
-		<-release
-		return &protocol.SessionStatus{Handle: "valentin"}, true
-	}
-	assert.Nil(t, cache.refresh(fetch), "an older hub is never asked")
+	synctest.Test(t, func(t *testing.T) {
+		cache := &sessionStatusCache{}
+		var fetches atomic.Int32
+		release := make(chan struct{})
+		fetch := func() (*protocol.SessionStatus, bool) {
+			fetches.Add(1)
+			<-release
+			return &protocol.SessionStatus{Handle: "valentin"}, true
+		}
+		assert.Nil(t, cache.refresh(fetch), "an older hub is never asked")
 
-	cache.recordWelcome(true)
-	var readers sync.WaitGroup
-	for range 16 {
-		readers.Go(func() {
-			if done := cache.refresh(fetch); done != nil {
-				<-done
-			}
-		})
-	}
-	time.Sleep(20 * time.Millisecond)
-	close(release)
-	readers.Wait()
-	assert.Equal(t, int32(1), fetches.Load())
-	assert.Nil(t, cache.refresh(fetch), "a fresh status needs no request")
+		cache.recordWelcome(true)
+		var readers sync.WaitGroup
+		for range 16 {
+			readers.Go(func() {
+				if done := cache.refresh(fetch); done != nil {
+					<-done
+				}
+			})
+		}
+		synctest.Wait()
+		close(release)
+		readers.Wait()
+		assert.Equal(t, int32(1), fetches.Load())
+		assert.Nil(t, cache.refresh(fetch), "a fresh status needs no request")
 
-	cache.invalidate()
-	failed := func() (*protocol.SessionStatus, bool) { fetches.Add(1); return nil, false }
-	<-cache.refresh(failed)
-	assert.Equal(t, "valentin", cache.status.Handle, "a failed refresh keeps the last status")
-	assert.Nil(t, cache.refresh(failed), "a failing hub is not asked again until the status is stale")
+		cache.invalidate()
+		failed := func() (*protocol.SessionStatus, bool) { fetches.Add(1); return nil, false }
+		<-cache.refresh(failed)
+		assert.Equal(t, "valentin", cache.status.Handle, "a failed refresh keeps the last status")
+		assert.Nil(t, cache.refresh(failed), "a failing hub is not asked again until the status is stale")
 
-	cache.attemptedAt = time.Now().Add(-sessionStatusFreshness)
-	<-cache.refresh(fetch)
-	assert.Equal(t, int32(3), fetches.Load())
+		cache.attemptedAt = time.Now().Add(-sessionStatusFreshness)
+		<-cache.refresh(fetch)
+		assert.Equal(t, int32(3), fetches.Load())
+	})
 }
 
 func (harness *bridgeHarness) statusText(t *testing.T) string {
@@ -202,68 +205,75 @@ func TestSessionStatus_DoesNotOpenCodexConnectionGate(t *testing.T) {
 }
 
 func TestSessionStatus_OlderHubThenSlowHubThenOffline(t *testing.T) {
-	var supportsStatus atomic.Bool
-	var statusRequests atomic.Int32
-	connections := make(chan *websocket.Conn, 4)
-	hub := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		connection, err := websocket.Accept(writer, request, nil)
-		if err != nil {
-			return
-		}
-		if _, _, err = connection.Read(request.Context()); err != nil {
-			return
-		}
-		welcome := protocol.OrchestratorServerMessage{Type: "welcome", Mailbox: &protocol.AgentMailbox{ID: "mbox-1", Handle: "valentin"}}
-		if supportsStatus.Load() {
-			welcome.Capabilities = []string{protocol.ServerCapabilitySessionStatus}
-		}
-		encoded, _ := json.Marshal(welcome)
-		_ = connection.Write(request.Context(), websocket.MessageText, encoded)
-		connections <- connection
-		for {
-			_, payload, readErr := connection.Read(request.Context())
-			if readErr != nil {
+	synctest.Test(t, func(t *testing.T) {
+		var supportsStatus atomic.Bool
+		var statusRequests atomic.Int32
+		var hubStopped atomic.Bool
+		connections := make(chan *websocket.Conn, 4)
+		hub := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if hubStopped.Load() {
+				writer.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			if strings.Contains(string(payload), `"type":"session.status"`) {
-				statusRequests.Add(1)
+			connection, err := websocket.Accept(writer, request, nil)
+			if err != nil {
+				return
 			}
+			if _, _, err = connection.Read(request.Context()); err != nil {
+				return
+			}
+			welcome := protocol.OrchestratorServerMessage{Type: "welcome", Mailbox: &protocol.AgentMailbox{ID: "mbox-1", Handle: "valentin"}}
+			if supportsStatus.Load() {
+				welcome.Capabilities = []string{protocol.ServerCapabilitySessionStatus}
+			}
+			encoded, _ := json.Marshal(welcome)
+			_ = connection.Write(request.Context(), websocket.MessageText, encoded)
+			connections <- connection
+			for {
+				_, payload, readErr := connection.Read(request.Context())
+				if readErr != nil {
+					return
+				}
+				if strings.Contains(string(payload), `"type":"session.status"`) {
+					statusRequests.Add(1)
+				}
+			}
+		}))
+		hubClient := hub.Client()
+
+		harness := startBridgeHarness(t, Configuration{Endpoint: hub.URL, HTTPClient: hubClient, ClientID: "claude", Workspace: t.TempDir(), ProcessID: 113}, nil)
+		harness.initialize(t, "claude-code")
+		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · online" }, 5*time.Second, 20*time.Millisecond)
+		assert.Zero(t, statusRequests.Load())
+
+		supportsStatus.Store(true)
+		_ = (<-connections).Close(websocket.StatusNormalClosure, "")
+		var second *websocket.Conn
+		select {
+		case second = <-connections:
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "bridge did not reconnect")
 		}
-	}))
-	t.Cleanup(hub.Close)
+		require.Eventually(t, func() bool { harness.statusText(t); return statusRequests.Load() == 1 }, 5*time.Second, 20*time.Millisecond)
+		startedAt := time.Now()
+		assert.Equal(t, "♪ valentin · online", harness.statusText(t))
+		assert.LessOrEqual(t, time.Since(startedAt), 500*time.Millisecond, "an unanswered request must not hold up the display")
 
-	harness := startBridgeHarness(t, Configuration{Endpoint: hub.URL, ClientID: "claude", Workspace: t.TempDir(), ProcessID: 113}, nil)
-	harness.initialize(t, "claude-code")
-	require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · online" }, 5*time.Second, 20*time.Millisecond)
-	assert.Zero(t, statusRequests.Load())
-
-	supportsStatus.Store(true)
-	_ = (<-connections).Close(websocket.StatusNormalClosure, "")
-	var second *websocket.Conn
-	select {
-	case second = <-connections:
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "bridge did not reconnect")
-	}
-	require.Eventually(t, func() bool { harness.statusText(t); return statusRequests.Load() == 1 }, 5*time.Second, 20*time.Millisecond)
-	startedAt := time.Now()
-	assert.Equal(t, "♪ valentin · online", harness.statusText(t))
-	assert.Less(t, time.Since(startedAt), 2*time.Second, "an unanswered request must not hold up the display")
-
-	hub.Listener.Close()
-	// The connection drops while a read waits for its refresh.
-	require.Eventually(t, func() bool {
+		hubStopped.Store(true)
+		// The connection drops while a read waits for its refresh.
+		require.Eventually(t, func() bool {
+			harness.bridge.statusCache.mutex.Lock()
+			defer harness.bridge.statusCache.mutex.Unlock()
+			return harness.bridge.statusCache.refreshing == nil
+		}, 2*sessionStatusRequestTimeout, 20*time.Millisecond)
 		harness.bridge.statusCache.mutex.Lock()
-		defer harness.bridge.statusCache.mutex.Unlock()
-		return harness.bridge.statusCache.refreshing == nil
-	}, 2*sessionStatusRequestTimeout, 20*time.Millisecond)
-	harness.bridge.statusCache.mutex.Lock()
-	harness.bridge.statusCache.status = &protocol.SessionStatus{MailboxID: "mbox-1", Handle: "valentin", UnreadMailCount: 4}
-	harness.bridge.statusCache.mutex.Unlock()
-	harness.bridge.statusCache.invalidate()
-	time.AfterFunc(50*time.Millisecond, func() { _ = second.CloseNow() })
-	assert.Equal(t, "♪ valentin · offline", harness.statusText(t))
-	require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · offline" }, 5*time.Second, 20*time.Millisecond)
+		harness.bridge.statusCache.status = &protocol.SessionStatus{MailboxID: "mbox-1", Handle: "valentin", UnreadMailCount: 4}
+		harness.bridge.statusCache.mutex.Unlock()
+		harness.bridge.statusCache.invalidate()
+		time.AfterFunc(50*time.Millisecond, func() { _ = second.CloseNow() })
+		assert.Equal(t, "♪ valentin · offline", harness.statusText(t))
+		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · offline" }, 5*time.Second, 20*time.Millisecond)
+	})
 }
 
 func TestSessionStatus_StartupGraceEndsOffline(t *testing.T) {

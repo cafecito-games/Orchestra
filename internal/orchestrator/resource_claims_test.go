@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -22,14 +21,13 @@ func TestResourceClaims_MCP(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			clock := newClaimTestClock(time.Now())
 			service := newTaskClaimTestService(t, mode, clock)
-			server := httptest.NewServer(service.Handler())
+			server := newInMemoryServer(t, service.Handler())
 			defer server.Close()
-			endpoint := server.URL + "/mcp"
-			session := initializeMCPHTTPSession(t, endpoint, "claim-secret")
-			peer := initializeMCPHTTPSession(t, endpoint, "claim-secret")
+			session := initializeMCPHTTPSession(t, server, "claim-secret")
+			peer := initializeMCPHTTPSession(t, server, "claim-secret")
 			call := func(id string, number int, args map[string]any) ResourceClaimsResult {
 				t.Helper()
-				resp, rpc, body := callMCPHTTPTool(t, endpoint, id, "claim-secret", number, "resource_claims", args)
+				resp, rpc, body := callMCPHTTPTool(t, server, id, "claim-secret", number, "resource_claims", args)
 				require.Equal(t, http.StatusOK, resp.StatusCode)
 				require.Nil(t, rpc.Error, string(body))
 				require.False(t, rpc.Result.IsError, string(body))
@@ -54,7 +52,7 @@ func TestResourceClaims_MCP(t *testing.T) {
 			action := map[string]any{
 				"action": "release", "repository": result.Repository, "resource": claim.Resource, "claimId": claim.ClaimID,
 			}
-			_, rpc, body := callMCPHTTPTool(t, endpoint, peer, "claim-secret", 3, "resource_claims", action)
+			_, rpc, body := callMCPHTTPTool(t, server, peer, "claim-secret", 3, "resource_claims", action)
 			require.True(t, rpc.Result.IsError)
 			assert.Contains(t, string(body), "claim_lost")
 			assert.True(t, call(session, 3, action).Released)

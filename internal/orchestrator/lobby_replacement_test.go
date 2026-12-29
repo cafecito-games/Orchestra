@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"encoding/json"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -37,14 +36,13 @@ func TestLobbyReplacementFindsHandoffAfterRestart(t *testing.T) {
 	relay, err := NewService(ServiceOptions{Mode: ServiceModeRelay, Store: reopened, Token: token})
 	require.NoError(t, err)
 	defer relay.Close()
-	server := httptest.NewServer(relay.Handler())
+	server := newInMemoryServer(t, relay.Handler())
 	defer server.Close()
-	endpoint := server.URL + "/mcp"
-	session := initializeMCPHTTPSession(t, endpoint, token)
+	session := initializeMCPHTTPSession(t, server, token)
 	read := func(id int, args map[string]any) ReadRoomResult {
 		t.Helper()
 		args["threadId"] = protocol.LobbyThreadID
-		_, response, raw := callMCPHTTPTool(t, endpoint, session, token, id, "read_room", args)
+		_, response, raw := callMCPHTTPTool(t, server, session, token, id, "read_room", args)
 		require.Nil(t, response.Error, string(raw))
 		require.False(t, response.Result.IsError, string(raw))
 		var result ReadRoomResult

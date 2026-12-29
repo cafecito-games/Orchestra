@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -272,88 +273,92 @@ func TestTaskClaimLeaseExpiryAndEpochFencing(t *testing.T) {
 }
 
 func TestTaskClaimFilteringReleaseAndBoundedWait(t *testing.T) {
-	service := newTaskClaimTestService(t, ServiceModeOrchestrator, nil)
-	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord", SessionID: "sess"}
+	synctest.Test(t, func(t *testing.T) {
+		service := newTaskClaimTestService(t, ServiceModeOrchestrator, nil)
+		caller := CallerIdentity{Kind: "orchestrator-client", ClientID: "coord", SessionID: "sess"}
 
-	thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Filter & Wait"})
-	require.NoError(t, err)
+		thread, _, err := service.CreateThread(caller, CreateThreadInput{Title: "Filter & Wait"})
+		require.NoError(t, err)
 
-	submitted, err := service.SubmitTasks(caller, SubmitTasksInput{
-		ThreadID:       thread.ID,
-		IdempotencyKey: "sub-filters",
-		Tasks: []SubmittedTaskSpec{
-			{
-				ClientTaskID:  "gpu",
-				Title:         "GPU task",
-				Instructions:  "Needs gpu",
-				ExecutionMode: protocol.TaskExecutionModeClaimable,
-				Requirements:  protocol.ExecutionRequirements{Labels: []string{"gpu", "linux"}},
+		submitted, err := service.SubmitTasks(caller, SubmitTasksInput{
+			ThreadID:       thread.ID,
+			IdempotencyKey: "sub-filters",
+			Tasks: []SubmittedTaskSpec{
+				{
+					ClientTaskID:  "gpu",
+					Title:         "GPU task",
+					Instructions:  "Needs gpu",
+					ExecutionMode: protocol.TaskExecutionModeClaimable,
+					Requirements:  protocol.ExecutionRequirements{Labels: []string{"gpu", "linux"}},
+				},
+				{
+					ClientTaskID:  "cpu",
+					Title:         "CPU task",
+					Instructions:  "Needs cpu",
+					ExecutionMode: protocol.TaskExecutionModeClaimable,
+					Requirements:  protocol.ExecutionRequirements{Labels: []string{"cpu"}},
+				},
 			},
-			{
-				ClientTaskID:  "cpu",
-				Title:         "CPU task",
-				Instructions:  "Needs cpu",
-				ExecutionMode: protocol.TaskExecutionModeClaimable,
-				Requirements:  protocol.ExecutionRequirements{Labels: []string{"cpu"}},
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	// Worker with only "cpu" label skips GPU task and claims CPU task.
-	claimed, err := service.ClaimTask(t.Context(), caller, ClaimTaskInput{
-		ThreadID:   thread.ID,
-		Labels:     []string{"cpu"},
-		TTLSeconds: 30,
-	})
-	require.NoError(t, err)
-	require.True(t, claimed.Claimed)
-	assert.Equal(t, submitted.ClientTaskMap["cpu"], claimed.Task.ID)
-
-	// Cleanly release the claim while another goroutine waits for it.
-	waitDone := make(chan ClaimTaskResult, 1)
-	go func() {
-		waited, waitErr := service.ClaimTask(context.Background(), CallerIdentity{
-			Kind:      "orchestrator-client",
-			ClientID:  "waiter",
-			SessionID: "sess-waiter",
-		}, ClaimTaskInput{
-			TaskID:              submitted.ClientTaskMap["cpu"],
-			TTLSeconds:          30,
-			TimeoutMilliseconds: 3000,
 		})
-		if waitErr == nil {
-			waitDone <- waited
+		require.NoError(t, err)
+
+		// Worker with only "cpu" label skips GPU task and claims CPU task.
+		claimed, err := service.ClaimTask(t.Context(), caller, ClaimTaskInput{
+			ThreadID:   thread.ID,
+			Labels:     []string{"cpu"},
+			TTLSeconds: 30,
+		})
+		require.NoError(t, err)
+		require.True(t, claimed.Claimed)
+		assert.Equal(t, submitted.ClientTaskMap["cpu"], claimed.Task.ID)
+
+		// Cleanly release the claim while another goroutine waits for it.
+		waitDone := make(chan ClaimTaskResult, 1)
+		go func() {
+			waited, waitErr := service.ClaimTask(context.Background(), CallerIdentity{
+				Kind:      "orchestrator-client",
+				ClientID:  "waiter",
+				SessionID: "sess-waiter",
+			}, ClaimTaskInput{
+				TaskID:              submitted.ClientTaskMap["cpu"],
+				TTLSeconds:          30,
+				TimeoutMilliseconds: 3000,
+			})
+			if waitErr == nil {
+				waitDone <- waited
+			}
+		}()
+
+		synctest.Wait()
+		releasedAt := time.Now()
+		released, err := service.ReleaseTaskClaim(caller, ReleaseTaskClaimInput{
+			TaskID:     claimed.Task.ID,
+			ClaimEpoch: claimed.Claim.Epoch,
+			ClaimToken: claimed.Claim.Token,
+			Reason:     "graceful shutdown",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ready", released.Task.Status)
+
+		select {
+		case waited := <-waitDone:
+			require.True(t, waited.Claimed)
+			assert.Equal(t, submitted.ClientTaskMap["cpu"], waited.Task.ID)
+			assert.Equal(t, int64(2), waited.Claim.Epoch)
+			assert.Zero(t, time.Since(releasedAt), "the release wakes the waiter without waiting for its next poll")
+		case <-time.After(3 * time.Second):
+			t.Fatal("waiting claimer did not wake up after release")
 		}
-	}()
 
-	time.Sleep(100 * time.Millisecond)
-	released, err := service.ReleaseTaskClaim(caller, ReleaseTaskClaimInput{
-		TaskID:     claimed.Task.ID,
-		ClaimEpoch: claimed.Claim.Epoch,
-		ClaimToken: claimed.Claim.Token,
-		Reason:     "graceful shutdown",
+		// Bounded wait with no matching tasks times out cleanly.
+		timedOut, err := service.ClaimTask(t.Context(), caller, ClaimTaskInput{
+			ThreadID:            thread.ID,
+			Labels:              []string{"nonexistent"},
+			TTLSeconds:          30,
+			TimeoutMilliseconds: 150,
+		})
+		require.NoError(t, err)
+		assert.False(t, timedOut.Claimed)
+		assert.True(t, timedOut.TimedOut)
 	})
-	require.NoError(t, err)
-	assert.Equal(t, "ready", released.Task.Status)
-
-	select {
-	case waited := <-waitDone:
-		require.True(t, waited.Claimed)
-		assert.Equal(t, submitted.ClientTaskMap["cpu"], waited.Task.ID)
-		assert.Equal(t, int64(2), waited.Claim.Epoch)
-	case <-time.After(3 * time.Second):
-		t.Fatal("waiting claimer did not wake up after release")
-	}
-
-	// Bounded wait with no matching tasks times out cleanly.
-	timedOut, err := service.ClaimTask(t.Context(), caller, ClaimTaskInput{
-		ThreadID:            thread.ID,
-		Labels:              []string{"nonexistent"},
-		TTLSeconds:          30,
-		TimeoutMilliseconds: 150,
-	})
-	require.NoError(t, err)
-	assert.False(t, timedOut.Claimed)
-	assert.True(t, timedOut.TimedOut)
 }

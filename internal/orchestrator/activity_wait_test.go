@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -235,17 +236,29 @@ func TestWaitForActivity_ImmediateWakeSources(t *testing.T) {
 	})
 }
 
-func TestWaitForActivity_BlockingWakeAndMCPDispatch(t *testing.T) {
+type activityWaitFixture struct {
+	service           *Service
+	coordinatorCaller CallerIdentity
+	otherCaller       CallerIdentity
+	workerCaller      CallerIdentity
+	otherMailbox      protocol.AgentMailbox
+	workerMailbox     protocol.AgentMailbox
+	threadMain        protocol.Thread
+	threadOther       protocol.Thread
+}
+
+func openActivityWaitFixture(t *testing.T) activityWaitFixture {
+	t.Helper()
 	openedStore, err := store.Open(t.TempDir())
 	require.NoError(t, err)
-	defer openedStore.Close()
+	t.Cleanup(func() { _ = openedStore.Close() })
 
 	service, err := NewService(ServiceOptions{
 		Store: openedStore,
 		Token: "master-secret-token",
 	})
 	require.NoError(t, err)
-	defer service.Close()
+	t.Cleanup(service.Close)
 
 	coordinatorCaller := CallerIdentity{
 		Kind:      "orchestrator-client",
@@ -318,127 +331,154 @@ func TestWaitForActivity_BlockingWakeAndMCPDispatch(t *testing.T) {
 	workerMailbox, err := service.SetMailIdentity(workerCaller, SetMailIdentityInput{Name: "verifier"})
 	require.NoError(t, err)
 
+	return activityWaitFixture{
+		service:           service,
+		coordinatorCaller: coordinatorCaller,
+		otherCaller:       otherCaller,
+		workerCaller:      workerCaller,
+		otherMailbox:      otherMailbox,
+		workerMailbox:     workerMailbox,
+		threadMain:        threadMain,
+		threadOther:       threadOther,
+	}
+}
+
+func TestWaitForActivity_BlockingWakeAndMCPDispatch(t *testing.T) {
 	t.Run("wakes early on incoming mail via worker hub tool while ignoring unrelated traffic", func(t *testing.T) {
-		type toolOutcome struct {
-			result WaitForActivityResult
-			err    error
-		}
-		outcomeChannel := make(chan toolOutcome, 1)
-		startedAt := time.Now()
-
-		rawArguments, marshalErr := json.Marshal(WaitForActivityInput{
-			TimeoutMilliseconds: 4000,
-		})
-		require.NoError(t, marshalErr)
-
-		go func() {
-			rawResult, execErr := service.executeHubToolForSlave(
-				context.Background(),
-				"node-park",
-				"run-park",
-				"wait_for_activity",
-				rawArguments,
-			)
-			if execErr != nil {
-				outcomeChannel <- toolOutcome{err: execErr}
-				return
+		synctest.Test(t, func(t *testing.T) {
+			fixture := openActivityWaitFixture(t)
+			service := fixture.service
+			type toolOutcome struct {
+				result WaitForActivityResult
+				err    error
 			}
-			var decoded WaitForActivityResult
-			decodeErr := json.Unmarshal(rawResult, &decoded)
-			outcomeChannel <- toolOutcome{result: decoded, err: decodeErr}
-		}()
+			outcomeChannel := make(chan toolOutcome, 1)
+			startedAt := time.Now()
 
-		time.Sleep(40 * time.Millisecond)
+			rawArguments, marshalErr := json.Marshal(WaitForActivityInput{
+				TimeoutMilliseconds: 4000,
+			})
+			require.NoError(t, marshalErr)
 
-		_, unrelatedMailErr := service.SendMail(coordinatorCaller, SendMailInput{
-			To:             otherMailbox.Address,
-			IdempotencyKey: "unrelated-mail",
-			Body:           "Not for verifier",
+			go func() {
+				rawResult, execErr := service.executeHubToolForSlave(
+					context.Background(),
+					"node-park",
+					"run-park",
+					"wait_for_activity",
+					rawArguments,
+				)
+				if execErr != nil {
+					outcomeChannel <- toolOutcome{err: execErr}
+					return
+				}
+				var decoded WaitForActivityResult
+				decodeErr := json.Unmarshal(rawResult, &decoded)
+				outcomeChannel <- toolOutcome{result: decoded, err: decodeErr}
+			}()
+
+			synctest.Wait()
+
+			_, unrelatedMailErr := service.SendMail(fixture.coordinatorCaller, SendMailInput{
+				To:             fixture.otherMailbox.Address,
+				IdempotencyKey: "unrelated-mail",
+				Body:           "Not for verifier",
+			})
+			require.NoError(t, unrelatedMailErr)
+
+			_, unrelatedRoomErr := service.PostRoomMessage(fixture.otherCaller, PostRoomMessageInput{
+				ThreadID:       fixture.threadOther.ID,
+				IdempotencyKey: "unrelated-room",
+				Kind:           "finding",
+				Body:           "Different thread post",
+			})
+			require.NoError(t, unrelatedRoomErr)
+
+			_, targetMailErr := service.SendMail(fixture.coordinatorCaller, SendMailInput{
+				To:             fixture.workerMailbox.Address,
+				IdempotencyKey: "target-mail",
+				Subject:        "Please verify",
+				Body:           "Branch swarm/quota-roster is ready",
+			})
+			require.NoError(t, targetMailErr)
+
+			outcome := <-outcomeChannel
+			require.NoError(t, outcome.err)
+			assert.Zero(t, time.Since(startedAt), "the wait ends as soon as the activity arrives")
+			assert.False(t, outcome.result.TimedOut)
+			assert.Equal(t, fixture.threadMain.ID, outcome.result.ThreadID)
+			assert.Equal(t, []string{"mail"}, outcome.result.WakeSources)
+			require.Len(t, outcome.result.MailMessages, 1)
+			assert.Equal(t, "Branch swarm/quota-roster is ready", outcome.result.MailMessages[0].Body)
 		})
-		require.NoError(t, unrelatedMailErr)
-
-		_, unrelatedRoomErr := service.PostRoomMessage(otherCaller, PostRoomMessageInput{
-			ThreadID:       threadOther.ID,
-			IdempotencyKey: "unrelated-room",
-			Kind:           "finding",
-			Body:           "Different thread post",
-		})
-		require.NoError(t, unrelatedRoomErr)
-
-		_, targetMailErr := service.SendMail(coordinatorCaller, SendMailInput{
-			To:             workerMailbox.Address,
-			IdempotencyKey: "target-mail",
-			Subject:        "Please verify",
-			Body:           "Branch swarm/quota-roster is ready",
-		})
-		require.NoError(t, targetMailErr)
-
-		outcome := <-outcomeChannel
-		require.NoError(t, outcome.err)
-		assert.Less(t, time.Since(startedAt), 2*time.Second)
-		assert.False(t, outcome.result.TimedOut)
-		assert.Equal(t, threadMain.ID, outcome.result.ThreadID)
-		assert.Equal(t, []string{"mail"}, outcome.result.WakeSources)
-		require.Len(t, outcome.result.MailMessages, 1)
-		assert.Equal(t, "Branch swarm/quota-roster is ready", outcome.result.MailMessages[0].Body)
 	})
 
 	t.Run("wakes early on blackboard room post via orchestrator MCP tool", func(t *testing.T) {
-		type toolOutcome struct {
-			result WaitForActivityResult
-			err    error
-		}
-		outcomeChannel := make(chan toolOutcome, 1)
-		startedAt := time.Now()
-
-		rawArguments, marshalErr := json.Marshal(WaitForActivityInput{
-			ThreadID:            threadMain.ID,
-			TimeoutMilliseconds: 4000,
-		})
-		require.NoError(t, marshalErr)
-
-		go func() {
-			rawResult, execErr := service.ExecuteOrchestratorTool(
-				context.Background(),
-				coordinatorCaller,
-				"wait_for_activity",
-				rawArguments,
-			)
-			if execErr != nil {
-				outcomeChannel <- toolOutcome{err: execErr}
-				return
+		synctest.Test(t, func(t *testing.T) {
+			fixture := openActivityWaitFixture(t)
+			service := fixture.service
+			type toolOutcome struct {
+				result WaitForActivityResult
+				err    error
 			}
-			var decoded WaitForActivityResult
-			decodeErr := json.Unmarshal(rawResult, &decoded)
-			outcomeChannel <- toolOutcome{result: decoded, err: decodeErr}
-		}()
+			outcomeChannel := make(chan toolOutcome, 1)
+			startedAt := time.Now()
 
-		time.Sleep(40 * time.Millisecond)
+			rawArguments, marshalErr := json.Marshal(WaitForActivityInput{
+				ThreadID:            fixture.threadMain.ID,
+				TimeoutMilliseconds: 4000,
+			})
+			require.NoError(t, marshalErr)
 
-		posted, postErr := service.PostRoomMessage(workerCaller, PostRoomMessageInput{
-			IdempotencyKey: "verifier-result-post",
-			Kind:           "decision",
-			Body:           "Verified cleanly",
+			go func() {
+				rawResult, execErr := service.ExecuteOrchestratorTool(
+					context.Background(),
+					fixture.coordinatorCaller,
+					"wait_for_activity",
+					rawArguments,
+				)
+				if execErr != nil {
+					outcomeChannel <- toolOutcome{err: execErr}
+					return
+				}
+				var decoded WaitForActivityResult
+				decodeErr := json.Unmarshal(rawResult, &decoded)
+				outcomeChannel <- toolOutcome{result: decoded, err: decodeErr}
+			}()
+
+			synctest.Wait()
+
+			posted, postErr := service.PostRoomMessage(fixture.workerCaller, PostRoomMessageInput{
+				IdempotencyKey: "verifier-result-post",
+				Kind:           "decision",
+				Body:           "Verified cleanly",
+			})
+			require.NoError(t, postErr)
+
+			outcome := <-outcomeChannel
+			require.NoError(t, outcome.err)
+			assert.Zero(t, time.Since(startedAt), "the wait ends as soon as the activity arrives")
+			assert.False(t, outcome.result.TimedOut)
+			assert.Contains(t, outcome.result.WakeSources, "room")
+			assert.Contains(t, outcome.result.WakeSources, "events")
+			require.Len(t, outcome.result.RoomMessages, 1)
+			assert.Equal(t, posted.Message.ID, outcome.result.RoomMessages[0].ID)
 		})
-		require.NoError(t, postErr)
-
-		outcome := <-outcomeChannel
-		require.NoError(t, outcome.err)
-		assert.Less(t, time.Since(startedAt), 2*time.Second)
-		assert.False(t, outcome.result.TimedOut)
-		assert.Contains(t, outcome.result.WakeSources, "room")
-		assert.Contains(t, outcome.result.WakeSources, "events")
-		require.Len(t, outcome.result.RoomMessages, 1)
-		assert.Equal(t, posted.Message.ID, outcome.result.RoomMessages[0].ID)
 	})
 
 	t.Run("parks until timeout when no matching activity arrives", func(t *testing.T) {
-		result, waitErr := service.WaitForActivity(t.Context(), coordinatorCaller, WaitForActivityInput{
-			ThreadID:            threadMain.ID,
-			TimeoutMilliseconds: 60,
+		synctest.Test(t, func(t *testing.T) {
+			fixture := openActivityWaitFixture(t)
+			service := fixture.service
+			startedAt := time.Now()
+			result, waitErr := service.WaitForActivity(t.Context(), fixture.coordinatorCaller, WaitForActivityInput{
+				ThreadID:            fixture.threadMain.ID,
+				TimeoutMilliseconds: 60,
+			})
+			require.NoError(t, waitErr)
+			assert.True(t, result.TimedOut)
+			assert.Equal(t, 60*time.Millisecond, time.Since(startedAt))
+			assert.Empty(t, result.WakeSources)
 		})
-		require.NoError(t, waitErr)
-		assert.True(t, result.TimedOut)
-		assert.Empty(t, result.WakeSources)
 	})
 }

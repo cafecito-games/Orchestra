@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -124,7 +125,7 @@ func openTestLobbyNotifyHarness(t *testing.T, mode ServiceMode) (*Service, *stor
 		Now:              func() time.Time { return fixedNow },
 	})
 	require.NoError(t, err)
-	server := httptest.NewServer(service.Handler())
+	server := newInMemoryServer(t, service.Handler())
 	t.Cleanup(func() {
 		server.Close()
 		service.Close()
@@ -143,6 +144,7 @@ func connectTestLobbySession(
 	t.Helper()
 	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/orchestrator-client"
 	connection, response, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+		HTTPClient: server.Client(),
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + bearerToken}},
 	})
 	if response != nil && response.Body != nil {
@@ -263,69 +265,8 @@ func seedTestResidentInThread(
 }
 
 func TestLobbyNotifications_TableDrivenDeliveryMatrix(t *testing.T) {
-	service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
-
-	alpha := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Harness:       "claude-code",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	beta := connectTestLobbySession(t, server, "lobby-notify-secret", "client-beta", "sess-beta", &protocol.ClientMailRegistration{
-		RequestedName: "beta",
-		Host:          "fabrica",
-		Harness:       "codex",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	gamma := connectTestLobbySession(t, server, "lobby-notify-secret", "client-gamma", "sess-gamma", &protocol.ClientMailRegistration{
-		RequestedName: "gamma",
-		Host:          "fabrica",
-		Harness:       "opencode",
-		Repository:    "frontend",
-		PushCapable:   true,
-	})
-	offlinePeer := connectTestLobbySession(t, server, "lobby-notify-secret", "client-offline", "sess-offline", &protocol.ClientMailRegistration{
-		RequestedName: "offline-peer",
-		Host:          "fabrica",
-		Harness:       "codex",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	offlinePeer.close()
-	require.Eventually(t, func() bool {
-		offline := false
-		_ = openedStore.Read(func(state *store.State) error {
-			if mbox, ok := state.Mailboxes[offlinePeer.mailbox.ID]; ok {
-				offline = mbox.Status == "offline"
-			}
-			return nil
-		})
-		return offline
-	}, 2*time.Second, 10*time.Millisecond)
-
-	// Rename gamma -> gamma-renamed so "gamma" becomes an alias.
-	gammaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-gamma", SessionID: "sess-gamma"}
-	renamedGamma, err := service.SetMailIdentity(gammaCaller, SetMailIdentityInput{Name: "gamma-renamed"})
-	require.NoError(t, err)
-	assert.Contains(t, renamedGamma.Aliases, "gamma@fabrica")
-
-	// Seed resident instances: one idle in orchestra, one idle in frontend, one draining, one released, one auto-managed.
-	seedTestResidentInThread(t, openedStore, "thread-res-orch", "inst-res-orch", "res-orch", "idle", false, []string{"orchestra"})
-	seedTestResidentInThread(t, openedStore, "thread-res-front", "inst-res-front", "res-front", "ready", false, []string{"frontend"})
-	seedTestResidentInThread(t, openedStore, "thread-res-drain", "inst-res-drain", "res-drain", "draining", false, []string{"orchestra"})
-	seedTestResidentInThread(t, openedStore, "thread-res-rel", "inst-res-rel", "res-rel", "released", false, []string{"orchestra"})
-	seedTestResidentInThread(t, openedStore, "thread-res-auto", "inst-res-auto", "res-auto", "idle", true, []string{"orchestra"})
-
 	alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
 	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "ops"}
-
-	sessions := map[string]*testLobbySession{
-		"alpha": alpha,
-		"beta":  beta,
-		"gamma": gamma,
-	}
 
 	testCases := []struct {
 		name               string
@@ -432,53 +373,116 @@ func TestLobbyNotifications_TableDrivenDeliveryMatrix(t *testing.T) {
 
 	for index, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			postResult, postErr := service.PostRoomMessage(testCase.caller, PostRoomMessageInput{
-				ThreadID:       protocol.LobbyThreadID,
-				IdempotencyKey: "matrix-" + string(rune('a'+index)),
-				Channel:        testCase.channel,
-				Kind:           testCase.kind,
-				Body:           testCase.body,
-				Mentions:       testCase.mentions,
-			})
-			require.NoError(t, postErr)
-			assert.Empty(t, postResult.Message.ReleasedMentionHandles)
-			assert.Equal(t, testCase.expectedResidents, postResult.WokenInstanceIDs)
+			synctest.Test(t, func(t *testing.T) {
+				service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
 
-			expectedSet := map[string]bool{}
-			for _, name := range testCase.expectedDoorbells {
-				expectedSet[name] = true
-			}
+				alpha := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
+					RequestedName: "alpha",
+					Host:          "fabrica",
+					Harness:       "claude-code",
+					Repository:    "orchestra",
+					PushCapable:   true,
+				})
+				beta := connectTestLobbySession(t, server, "lobby-notify-secret", "client-beta", "sess-beta", &protocol.ClientMailRegistration{
+					RequestedName: "beta",
+					Host:          "fabrica",
+					Harness:       "codex",
+					Repository:    "orchestra",
+					PushCapable:   true,
+				})
+				gamma := connectTestLobbySession(t, server, "lobby-notify-secret", "client-gamma", "sess-gamma", &protocol.ClientMailRegistration{
+					RequestedName: "gamma",
+					Host:          "fabrica",
+					Harness:       "opencode",
+					Repository:    "frontend",
+					PushCapable:   true,
+				})
+				offlinePeer := connectTestLobbySession(t, server, "lobby-notify-secret", "client-offline", "sess-offline", &protocol.ClientMailRegistration{
+					RequestedName: "offline-peer",
+					Host:          "fabrica",
+					Harness:       "codex",
+					Repository:    "orchestra",
+					PushCapable:   true,
+				})
+				offlinePeer.close()
+				require.Eventually(t, func() bool {
+					offline := false
+					_ = openedStore.Read(func(state *store.State) error {
+						if mbox, ok := state.Mailboxes[offlinePeer.mailbox.ID]; ok {
+							offline = mbox.Status == "offline"
+						}
+						return nil
+					})
+					return offline
+				}, 2*time.Second, 10*time.Millisecond)
 
-			for name, session := range sessions {
-				if expectedSet[name] {
-					doorbell := session.waitForDoorbell(t, 2*time.Second)
-					assert.Equal(t, protocol.LobbyThreadID, doorbell.ThreadID)
-					assert.Equal(t, "Lobby", doorbell.ThreadTitle)
-					assert.True(t, doorbell.Urgent)
-					for _, fragment := range testCase.summaryMustContain {
-						assert.Contains(t, doorbell.Summary, fragment)
-					}
-					if len(testCase.body) > 160 {
-						assert.Less(t, len(doorbell.Summary), len(testCase.body), "doorbell summary should truncate oversized body")
-					}
-					extra := session.drainDoorbells(60 * time.Millisecond)
-					assert.Empty(t, extra, "member %s should receive exactly one doorbell", name)
-				} else {
-					unexpected := session.drainDoorbells(60 * time.Millisecond)
-					assert.Empty(t, unexpected, "member %s should not receive a doorbell", name)
+				// Rename gamma -> gamma-renamed so "gamma" becomes an alias.
+				gammaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-gamma", SessionID: "sess-gamma"}
+				renamedGamma, err := service.SetMailIdentity(gammaCaller, SetMailIdentityInput{Name: "gamma-renamed"})
+				require.NoError(t, err)
+				assert.Contains(t, renamedGamma.Aliases, "gamma@fabrica")
+
+				// Seed resident instances: one idle in orchestra, one idle in frontend, one draining, one released, one auto-managed.
+				seedTestResidentInThread(t, openedStore, "thread-res-orch", "inst-res-orch", "res-orch", "idle", false, []string{"orchestra"})
+				seedTestResidentInThread(t, openedStore, "thread-res-front", "inst-res-front", "res-front", "ready", false, []string{"frontend"})
+				seedTestResidentInThread(t, openedStore, "thread-res-drain", "inst-res-drain", "res-drain", "draining", false, []string{"orchestra"})
+				seedTestResidentInThread(t, openedStore, "thread-res-rel", "inst-res-rel", "res-rel", "released", false, []string{"orchestra"})
+				seedTestResidentInThread(t, openedStore, "thread-res-auto", "inst-res-auto", "res-auto", "idle", true, []string{"orchestra"})
+
+				sessions := map[string]*testLobbySession{
+					"alpha": alpha,
+					"beta":  beta,
+					"gamma": gamma,
 				}
-			}
+
+				postResult, postErr := service.PostRoomMessage(testCase.caller, PostRoomMessageInput{
+					ThreadID:       protocol.LobbyThreadID,
+					IdempotencyKey: "matrix-" + string(rune('a'+index)),
+					Channel:        testCase.channel,
+					Kind:           testCase.kind,
+					Body:           testCase.body,
+					Mentions:       testCase.mentions,
+				})
+				require.NoError(t, postErr)
+				assert.Empty(t, postResult.Message.ReleasedMentionHandles)
+				assert.Equal(t, testCase.expectedResidents, postResult.WokenInstanceIDs)
+
+				expectedSet := map[string]bool{}
+				for _, name := range testCase.expectedDoorbells {
+					expectedSet[name] = true
+				}
+
+				for name, session := range sessions {
+					if expectedSet[name] {
+						doorbell := session.waitForDoorbell(t, 2*time.Second)
+						assert.Equal(t, protocol.LobbyThreadID, doorbell.ThreadID)
+						assert.Equal(t, "Lobby", doorbell.ThreadTitle)
+						assert.True(t, doorbell.Urgent)
+						for _, fragment := range testCase.summaryMustContain {
+							assert.Contains(t, doorbell.Summary, fragment)
+						}
+						if len(testCase.body) > 160 {
+							assert.Less(t, len(doorbell.Summary), len(testCase.body), "doorbell summary should truncate oversized body")
+						}
+						extra := session.drainDoorbells(60 * time.Millisecond)
+						assert.Empty(t, extra, "member %s should receive exactly one doorbell", name)
+					} else {
+						unexpected := session.drainDoorbells(60 * time.Millisecond)
+						assert.Empty(t, unexpected, "member %s should not receive a doorbell", name)
+					}
+				}
+
+				// Verify thread stall detection never applies to lobby and no mention_target_released events were emitted.
+				require.NoError(t, openedStore.Read(func(state *store.State) error {
+					assert.Nil(t, EvaluateThreadStall(state, protocol.LobbyThreadID, service.now()))
+					for _, event := range state.ThreadEvents[protocol.LobbyThreadID] {
+						assert.NotEqual(t, "room.mention_target_released", event.Type)
+					}
+					return nil
+				}))
+			})
 		})
 	}
-
-	// Verify thread stall detection never applies to lobby and no mention_target_released events were emitted.
-	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		assert.Nil(t, EvaluateThreadStall(state, protocol.LobbyThreadID, service.now()))
-		for _, event := range state.ThreadEvents[protocol.LobbyThreadID] {
-			assert.NotEqual(t, "room.mention_target_released", event.Type)
-		}
-		return nil
-	}))
 }
 
 func TestLobbyNotifications_ResidentWakeCoalescingOptOutAndSourceRoomSeparation(t *testing.T) {
@@ -743,426 +747,434 @@ func TestLobbyNotifications_ResidentWakeCoalescingOptOutAndSourceRoomSeparation(
 }
 
 func TestLobbyNotifications_OfflineCatchUpOnReconnectAndIdentify(t *testing.T) {
-	service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
+	synctest.Test(t, func(t *testing.T) {
+		service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
 
-	// 1. Alpha connects, then goes offline.
-	alphaFirst := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-1", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	alphaFirst.close()
-	require.Eventually(t, func() bool {
-		offline := false
-		_ = openedStore.Read(func(state *store.State) error {
-			if mbox, ok := state.Mailboxes[alphaFirst.mailbox.ID]; ok {
-				offline = mbox.Status == "offline"
-			}
-			return nil
+		// 1. Alpha connects, then goes offline.
+		alphaFirst := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-1", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
 		})
-		return offline
-	}, 2*time.Second, 10*time.Millisecond)
+		alphaFirst.close()
+		require.Eventually(t, func() bool {
+			offline := false
+			_ = openedStore.Read(func(state *store.State) error {
+				if mbox, ok := state.Mailboxes[alphaFirst.mailbox.ID]; ok {
+					offline = mbox.Status == "offline"
+				}
+				return nil
+			})
+			return offline
+		}, 2*time.Second, 10*time.Millisecond)
 
-	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+		operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "ops"}
 
-	// While alpha is offline: post a non-mention, then two mentions.
-	_, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "offline-bg-1",
-		Channel:        "main",
-		Kind:           "finding",
-		Body:           "General announcement without mention.",
+		// While alpha is offline: post a non-mention, then two mentions.
+		_, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "offline-bg-1",
+			Channel:        "main",
+			Kind:           "finding",
+			Body:           "General announcement without mention.",
+		})
+		require.NoError(t, err)
+		mention1, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "offline-mention-1",
+			Channel:        "main",
+			Kind:           "question",
+			Body:           "Hey @alpha first question while away.",
+		})
+		require.NoError(t, err)
+		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "offline-mention-2",
+			Channel:        "orchestra",
+			Kind:           "finding",
+			Body:           "Second mention for @alpha in orchestra.",
+		})
+		require.NoError(t, err)
+
+		// 2. Alpha reconnects -> receives exactly ONE catch-up doorbell stating count=2 and first unread mention seq.
+		alphaReconnect := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-2", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		catchUp := alphaReconnect.waitForDoorbell(t, 2*time.Second)
+		assert.Equal(t, protocol.LobbyThreadID, catchUp.ThreadID)
+		assert.Equal(t, "Lobby", catchUp.ThreadTitle)
+		assert.True(t, catchUp.Urgent)
+		assert.Contains(t, catchUp.Summary, "2 unread mentions")
+		assert.Contains(t, catchUp.Summary, "#"+strconv.FormatInt(mention1.Message.Sequence, 10))
+		assert.Empty(t, alphaReconnect.drainDoorbells(80*time.Millisecond))
+
+		// Sending mail.identify again on the same connection must NOT emit a second catch-up doorbell.
+		identified := alphaReconnect.sendMailIdentify(t, "req-id-1", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		require.Nil(t, identified.Error)
+		assert.Empty(t, alphaReconnect.drainDoorbells(80*time.Millisecond))
+
+		// 3. Alpha reads the lobby -> unread mention count drops to 0. Reconnect delivers NO doorbell.
+		alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha-2"}
+		_, err = service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
+		require.NoError(t, err)
+		alphaReconnect.close()
+
+		alphaCleanReconnect := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-3", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		assert.Empty(t, alphaCleanReconnect.drainDoorbells(100*time.Millisecond))
+
+		// 4. Fresh session connects unnamed (no unread mentions on register), then identifies via mail.identify
+		// as a handle ("delta") that was already mentioned in the lobby -> receives ONE catch-up doorbell after mail.identify.
+		deltaMention, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "offline-delta-1",
+			Channel:        "main",
+			Kind:           "finding",
+			Body:           "Welcome @delta when you connect.",
+		})
+		require.NoError(t, err)
+
+		deltaSession := connectTestLobbySession(t, server, "lobby-notify-secret", "client-delta", "sess-delta-1", nil)
+		assert.Empty(t, deltaSession.drainDoorbells(80*time.Millisecond))
+
+		deltaIdentified := deltaSession.sendMailIdentify(t, "req-delta-1", &protocol.ClientMailRegistration{
+			RequestedName: "delta",
+			Host:          "fabrica",
+			PushCapable:   true,
+		})
+		require.Nil(t, deltaIdentified.Error)
+		deltaCatchUp := deltaSession.waitForDoorbell(t, 2*time.Second)
+		assert.Equal(t, protocol.LobbyThreadID, deltaCatchUp.ThreadID)
+		assert.Contains(t, deltaCatchUp.Summary, "1 unread mention")
+		assert.Contains(t, deltaCatchUp.Summary, "#"+strconv.FormatInt(deltaMention.Message.Sequence, 10))
+
+		// Calling mail.identify a second time on delta's session does NOT emit a second catch-up doorbell.
+		deltaIdentifiedAgain := deltaSession.sendMailIdentify(t, "req-delta-2", &protocol.ClientMailRegistration{
+			RequestedName: "delta",
+			Host:          "fabrica",
+			PushCapable:   true,
+		})
+		require.Nil(t, deltaIdentifiedAgain.Error)
+		assert.Empty(t, deltaSession.drainDoorbells(80*time.Millisecond))
 	})
-	require.NoError(t, err)
-	mention1, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "offline-mention-1",
-		Channel:        "main",
-		Kind:           "question",
-		Body:           "Hey @alpha first question while away.",
-	})
-	require.NoError(t, err)
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "offline-mention-2",
-		Channel:        "orchestra",
-		Kind:           "finding",
-		Body:           "Second mention for @alpha in orchestra.",
-	})
-	require.NoError(t, err)
-
-	// 2. Alpha reconnects -> receives exactly ONE catch-up doorbell stating count=2 and first unread mention seq.
-	alphaReconnect := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-2", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	catchUp := alphaReconnect.waitForDoorbell(t, 2*time.Second)
-	assert.Equal(t, protocol.LobbyThreadID, catchUp.ThreadID)
-	assert.Equal(t, "Lobby", catchUp.ThreadTitle)
-	assert.True(t, catchUp.Urgent)
-	assert.Contains(t, catchUp.Summary, "2 unread mentions")
-	assert.Contains(t, catchUp.Summary, "#"+strconv.FormatInt(mention1.Message.Sequence, 10))
-	assert.Empty(t, alphaReconnect.drainDoorbells(80*time.Millisecond))
-
-	// Sending mail.identify again on the same connection must NOT emit a second catch-up doorbell.
-	identified := alphaReconnect.sendMailIdentify(t, "req-id-1", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	require.Nil(t, identified.Error)
-	assert.Empty(t, alphaReconnect.drainDoorbells(80*time.Millisecond))
-
-	// 3. Alpha reads the lobby -> unread mention count drops to 0. Reconnect delivers NO doorbell.
-	alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha-2"}
-	_, err = service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
-	require.NoError(t, err)
-	alphaReconnect.close()
-
-	alphaCleanReconnect := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-3", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	assert.Empty(t, alphaCleanReconnect.drainDoorbells(100*time.Millisecond))
-
-	// 4. Fresh session connects unnamed (no unread mentions on register), then identifies via mail.identify
-	// as a handle ("delta") that was already mentioned in the lobby -> receives ONE catch-up doorbell after mail.identify.
-	deltaMention, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "offline-delta-1",
-		Channel:        "main",
-		Kind:           "finding",
-		Body:           "Welcome @delta when you connect.",
-	})
-	require.NoError(t, err)
-
-	deltaSession := connectTestLobbySession(t, server, "lobby-notify-secret", "client-delta", "sess-delta-1", nil)
-	assert.Empty(t, deltaSession.drainDoorbells(80*time.Millisecond))
-
-	deltaIdentified := deltaSession.sendMailIdentify(t, "req-delta-1", &protocol.ClientMailRegistration{
-		RequestedName: "delta",
-		Host:          "fabrica",
-		PushCapable:   true,
-	})
-	require.Nil(t, deltaIdentified.Error)
-	deltaCatchUp := deltaSession.waitForDoorbell(t, 2*time.Second)
-	assert.Equal(t, protocol.LobbyThreadID, deltaCatchUp.ThreadID)
-	assert.Contains(t, deltaCatchUp.Summary, "1 unread mention")
-	assert.Contains(t, deltaCatchUp.Summary, "#"+strconv.FormatInt(deltaMention.Message.Sequence, 10))
-
-	// Calling mail.identify a second time on delta's session does NOT emit a second catch-up doorbell.
-	deltaIdentifiedAgain := deltaSession.sendMailIdentify(t, "req-delta-2", &protocol.ClientMailRegistration{
-		RequestedName: "delta",
-		Host:          "fabrica",
-		PushCapable:   true,
-	})
-	require.Nil(t, deltaIdentifiedAgain.Error)
-	assert.Empty(t, deltaSession.drainDoorbells(80*time.Millisecond))
 }
 
 func TestLobbyNotifications_AtAllPolicyAndIdempotentReplay(t *testing.T) {
-	service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
+	synctest.Test(t, func(t *testing.T) {
+		service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
 
-	alpha := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	beta := connectTestLobbySession(t, server, "lobby-notify-secret", "client-beta", "sess-beta", &protocol.ClientMailRegistration{
-		RequestedName: "beta",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	seedTestResidentInThread(t, openedStore, "thread-res-1", "inst-res-1", "worker", "idle", false, []string{"orchestra"})
+		alpha := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		beta := connectTestLobbySession(t, server, "lobby-notify-secret", "client-beta", "sess-beta", &protocol.ClientMailRegistration{
+			RequestedName: "beta",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		seedTestResidentInThread(t, openedStore, "thread-res-1", "inst-res-1", "worker", "idle", false, []string{"orchestra"})
 
-	// 1. Agent (orchestrator-client) @all rejected via body or explicit mentions.
-	alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
-	_, err := service.PostRoomMessage(alphaCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "agent-all-body",
-		Kind:           "finding",
-		Body:           "@all please look here",
-	})
-	require.Error(t, err)
-	var opErr *OperationError
-	require.ErrorAs(t, err, &opErr)
-	assert.Equal(t, "invalid_request", opErr.Code)
+		// 1. Agent (orchestrator-client) @all rejected via body or explicit mentions.
+		alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
+		_, err := service.PostRoomMessage(alphaCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "agent-all-body",
+			Kind:           "finding",
+			Body:           "@all please look here",
+		})
+		require.Error(t, err)
+		var opErr *OperationError
+		require.ErrorAs(t, err, &opErr)
+		assert.Equal(t, "invalid_request", opErr.Code)
 
-	_, err = service.PostRoomMessage(alphaCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "agent-all-explicit",
-		Kind:           "finding",
-		Body:           "Look here",
-		Mentions:       []string{"@all"},
-	})
-	require.Error(t, err)
-	require.ErrorAs(t, err, &opErr)
-	assert.Equal(t, "invalid_request", opErr.Code)
+		_, err = service.PostRoomMessage(alphaCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "agent-all-explicit",
+			Kind:           "finding",
+			Body:           "Look here",
+			Mentions:       []string{"@all"},
+		})
+		require.Error(t, err)
+		require.ErrorAs(t, err, &opErr)
+		assert.Equal(t, "invalid_request", opErr.Code)
 
-	// 2. Resident run @all rejected.
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		state.Runs["run-res-1"] = protocol.Run{
-			ID:         "run-res-1",
-			ThreadID:   "thread-res-1",
-			InstanceID: "inst-res-1",
-			Status:     "running",
-		}
-		return nil
-	})
-	require.NoError(t, err)
-	residentCaller := CallerIdentity{
-		Kind:       "run",
-		ThreadID:   "thread-res-1",
-		RunID:      "run-res-1",
-		InstanceID: "inst-res-1",
-	}
-	_, err = service.PostRoomMessage(residentCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "resident-all-body",
-		Kind:           "question",
-		Body:           "@all can anyone help?",
-	})
-	require.Error(t, err)
-	require.ErrorAs(t, err, &opErr)
-	assert.Equal(t, "invalid_request", opErr.Code)
-
-	assert.Empty(t, alpha.drainDoorbells(60*time.Millisecond))
-	assert.Empty(t, beta.drainDoorbells(60*time.Millisecond))
-
-	// 3. Operator @all succeeds and notifies online members and active resident.
-	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "admin"}
-	firstPost, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "op-all-1",
-		Channel:        "main",
-		Kind:           "decision",
-		Body:           "@all release freeze begins now.",
-	})
-	require.NoError(t, err)
-	assert.False(t, firstPost.Replayed)
-	assert.Equal(t, []string{"inst-res-1"}, firstPost.WokenInstanceIDs)
-	require.Len(t, firstPost.WakeTaskIDs, 1)
-
-	_ = alpha.waitForDoorbell(t, 2*time.Second)
-	_ = beta.waitForDoorbell(t, 2*time.Second)
-
-	// 4. Idempotent replay produces NO second doorbell and NO second wake task.
-	replayed, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "op-all-1",
-		Channel:        "main",
-		Kind:           "decision",
-		Body:           "@all release freeze begins now.",
-	})
-	require.NoError(t, err)
-	assert.True(t, replayed.Replayed)
-	assert.Equal(t, firstPost.Message.Sequence, replayed.Message.Sequence)
-	assert.Equal(t, firstPost.WakeTaskIDs, replayed.WakeTaskIDs)
-
-	assert.Empty(t, alpha.drainDoorbells(80*time.Millisecond))
-	assert.Empty(t, beta.drainDoorbells(80*time.Millisecond))
-
-	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		wakeCount := 0
-		for _, task := range state.Tasks {
-			if task.Origin.Kind == "room-wake" && task.PlacementInstanceID == "inst-res-1" {
-				wakeCount++
-			}
-		}
-		assert.Equal(t, 1, wakeCount)
-		return nil
-	}))
-}
-
-func TestLobbyNotifications_ScopedGrantRestrictions(t *testing.T) {
-	service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
-	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "ops"}
-
-	// Create three scoped grants:
-	// 1. mainOnlyGrant: lobby + main channel only
-	// 2. otherThreadGrant: restricted to another thread (no lobby access)
-	// 3. postOnlyGrant: lobby allowed, but only "post" op (no "read")
-	// 4. revocableGrant: lobby + all channels, revoked later
-	mainOnlyGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
-		Label: "main-only",
-		Scope: protocol.AccessGrantScope{
-			Operations:   []string{protocol.AccessOpRead, protocol.AccessOpPost},
-			ThreadIDs:    []string{protocol.LobbyThreadID},
-			RoomChannels: []string{"main"},
-		},
-	})
-	require.NoError(t, err)
-
-	otherThreadGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
-		Label: "other-thread",
-		Scope: protocol.AccessGrantScope{
-			Operations: []string{protocol.AccessOpRead},
-			ThreadIDs:  []string{"thread-other"},
-		},
-	})
-	require.NoError(t, err)
-
-	postOnlyGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
-		Label: "post-only",
-		Scope: protocol.AccessGrantScope{
-			Operations: []string{protocol.AccessOpPost},
-			ThreadIDs:  []string{protocol.LobbyThreadID},
-		},
-	})
-	require.NoError(t, err)
-
-	revocableGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
-		Label: "revocable",
-		Scope: protocol.AccessGrantScope{
-			Operations: []string{protocol.AccessOpRead},
-			ThreadIDs:  []string{protocol.LobbyThreadID},
-		},
-	})
-	require.NoError(t, err)
-
-	mainOnlySession := connectTestLobbySession(t, server, mainOnlyGrant.Token, "client-main-only", "sess-main-only", &protocol.ClientMailRegistration{
-		RequestedName: "main-only",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	otherThreadSession := connectTestLobbySession(t, server, otherThreadGrant.Token, "client-other-thread", "sess-other-thread", &protocol.ClientMailRegistration{
-		RequestedName: "other-thread",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	postOnlySession := connectTestLobbySession(t, server, postOnlyGrant.Token, "client-post-only", "sess-post-only", &protocol.ClientMailRegistration{
-		RequestedName: "post-only",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	revocableSession := connectTestLobbySession(t, server, revocableGrant.Token, "client-revocable", "sess-revocable", &protocol.ClientMailRegistration{
-		RequestedName: "revocable",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-
-	// Revoke revocableGrant while the session is still open.
-	_, err = service.RevokeAccessGrant(operatorCaller, revocableGrant.Grant.ID)
-	require.NoError(t, err)
-
-	// 1. Question mentioning everyone in #orchestra -> NONE of the restricted/revoked sessions should be notified.
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "scoped-orch-1",
-		Channel:        "orchestra",
-		Kind:           "question",
-		Body:           "@main-only @other-thread @post-only @revocable can you see orchestra?",
-	})
-	require.NoError(t, err)
-
-	assert.Empty(t, mainOnlySession.drainDoorbells(80*time.Millisecond))
-	assert.Empty(t, otherThreadSession.drainDoorbells(80*time.Millisecond))
-	assert.Empty(t, postOnlySession.drainDoorbells(80*time.Millisecond))
-	assert.Empty(t, revocableSession.drainDoorbells(80*time.Millisecond))
-
-	// 2. Question in #main -> ONLY mainOnlySession receives a doorbell.
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "scoped-main-1",
-		Channel:        "main",
-		Kind:           "question",
-		Body:           "@main-only @other-thread @post-only @revocable can you see main?",
-	})
-	require.NoError(t, err)
-
-	mainDoorbell := mainOnlySession.waitForDoorbell(t, 2*time.Second)
-	assert.Contains(t, mainDoorbell.Summary, "(main/question)")
-	assert.Empty(t, otherThreadSession.drainDoorbells(80*time.Millisecond))
-	assert.Empty(t, postOnlySession.drainDoorbells(80*time.Millisecond))
-	assert.Empty(t, revocableSession.drainDoorbells(80*time.Millisecond))
-
-	// 3. Offline catch-up respects scoped grants: disconnect mainOnlySession, mention it in #orchestra only,
-	// reconnect -> zero catch-up doorbells!
-	mainOnlySession.close()
-	require.Eventually(t, func() bool {
-		offline := false
-		_ = openedStore.Read(func(state *store.State) error {
-			if mbox, ok := state.Mailboxes[mainOnlySession.mailbox.ID]; ok {
-				offline = mbox.Status == "offline"
+		// 2. Resident run @all rejected.
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			state.Runs["run-res-1"] = protocol.Run{
+				ID:         "run-res-1",
+				ThreadID:   "thread-res-1",
+				InstanceID: "inst-res-1",
+				Status:     "running",
 			}
 			return nil
 		})
-		return offline
-	}, 2*time.Second, 10*time.Millisecond)
+		require.NoError(t, err)
+		residentCaller := CallerIdentity{
+			Kind:       "run",
+			ThreadID:   "thread-res-1",
+			RunID:      "run-res-1",
+			InstanceID: "inst-res-1",
+		}
+		_, err = service.PostRoomMessage(residentCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "resident-all-body",
+			Kind:           "question",
+			Body:           "@all can anyone help?",
+		})
+		require.Error(t, err)
+		require.ErrorAs(t, err, &opErr)
+		assert.Equal(t, "invalid_request", opErr.Code)
 
-	// Advance mainOnlySession's read cursor past the #main mention first.
-	_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
-		mbox := state.Mailboxes[mainOnlySession.mailbox.ID]
-		mbox.LobbyReadSequence = state.RoomHeads[protocol.LobbyThreadID].HeadSequence
-		state.Mailboxes[mbox.ID] = mbox
-		return nil
-	})
-	require.NoError(t, err)
+		assert.Empty(t, alpha.drainDoorbells(60*time.Millisecond))
+		assert.Empty(t, beta.drainDoorbells(60*time.Millisecond))
 
-	_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "scoped-offline-orch-1",
-		Channel:        "orchestra",
-		Kind:           "finding",
-		Body:           "Private orchestra ping for @main-only",
-	})
-	require.NoError(t, err)
+		// 3. Operator @all succeeds and notifies online members and active resident.
+		operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "admin"}
+		firstPost, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "op-all-1",
+			Channel:        "main",
+			Kind:           "decision",
+			Body:           "@all release freeze begins now.",
+		})
+		require.NoError(t, err)
+		assert.False(t, firstPost.Replayed)
+		assert.Equal(t, []string{"inst-res-1"}, firstPost.WokenInstanceIDs)
+		require.Len(t, firstPost.WakeTaskIDs, 1)
 
-	mainOnlyReconnect := connectTestLobbySession(t, server, mainOnlyGrant.Token, "client-main-only", "sess-main-only-2", &protocol.ClientMailRegistration{
-		RequestedName: "main-only",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
+		_ = alpha.waitForDoorbell(t, 2*time.Second)
+		_ = beta.waitForDoorbell(t, 2*time.Second)
+
+		// 4. Idempotent replay produces NO second doorbell and NO second wake task.
+		replayed, err := service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "op-all-1",
+			Channel:        "main",
+			Kind:           "decision",
+			Body:           "@all release freeze begins now.",
+		})
+		require.NoError(t, err)
+		assert.True(t, replayed.Replayed)
+		assert.Equal(t, firstPost.Message.Sequence, replayed.Message.Sequence)
+		assert.Equal(t, firstPost.WakeTaskIDs, replayed.WakeTaskIDs)
+
+		assert.Empty(t, alpha.drainDoorbells(80*time.Millisecond))
+		assert.Empty(t, beta.drainDoorbells(80*time.Millisecond))
+
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			wakeCount := 0
+			for _, task := range state.Tasks {
+				if task.Origin.Kind == "room-wake" && task.PlacementInstanceID == "inst-res-1" {
+					wakeCount++
+				}
+			}
+			assert.Equal(t, 1, wakeCount)
+			return nil
+		}))
 	})
-	assert.Empty(t, mainOnlyReconnect.drainDoorbells(100*time.Millisecond))
+}
+
+func TestLobbyNotifications_ScopedGrantRestrictions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeOrchestrator)
+		operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "ops"}
+
+		// Create three scoped grants:
+		// 1. mainOnlyGrant: lobby + main channel only
+		// 2. otherThreadGrant: restricted to another thread (no lobby access)
+		// 3. postOnlyGrant: lobby allowed, but only "post" op (no "read")
+		// 4. revocableGrant: lobby + all channels, revoked later
+		mainOnlyGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+			Label: "main-only",
+			Scope: protocol.AccessGrantScope{
+				Operations:   []string{protocol.AccessOpRead, protocol.AccessOpPost},
+				ThreadIDs:    []string{protocol.LobbyThreadID},
+				RoomChannels: []string{"main"},
+			},
+		})
+		require.NoError(t, err)
+
+		otherThreadGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+			Label: "other-thread",
+			Scope: protocol.AccessGrantScope{
+				Operations: []string{protocol.AccessOpRead},
+				ThreadIDs:  []string{"thread-other"},
+			},
+		})
+		require.NoError(t, err)
+
+		postOnlyGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+			Label: "post-only",
+			Scope: protocol.AccessGrantScope{
+				Operations: []string{protocol.AccessOpPost},
+				ThreadIDs:  []string{protocol.LobbyThreadID},
+			},
+		})
+		require.NoError(t, err)
+
+		revocableGrant, err := service.CreateAccessGrant(operatorCaller, CreateAccessGrantInput{
+			Label: "revocable",
+			Scope: protocol.AccessGrantScope{
+				Operations: []string{protocol.AccessOpRead},
+				ThreadIDs:  []string{protocol.LobbyThreadID},
+			},
+		})
+		require.NoError(t, err)
+
+		mainOnlySession := connectTestLobbySession(t, server, mainOnlyGrant.Token, "client-main-only", "sess-main-only", &protocol.ClientMailRegistration{
+			RequestedName: "main-only",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		otherThreadSession := connectTestLobbySession(t, server, otherThreadGrant.Token, "client-other-thread", "sess-other-thread", &protocol.ClientMailRegistration{
+			RequestedName: "other-thread",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		postOnlySession := connectTestLobbySession(t, server, postOnlyGrant.Token, "client-post-only", "sess-post-only", &protocol.ClientMailRegistration{
+			RequestedName: "post-only",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		revocableSession := connectTestLobbySession(t, server, revocableGrant.Token, "client-revocable", "sess-revocable", &protocol.ClientMailRegistration{
+			RequestedName: "revocable",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+
+		// Revoke revocableGrant while the session is still open.
+		_, err = service.RevokeAccessGrant(operatorCaller, revocableGrant.Grant.ID)
+		require.NoError(t, err)
+
+		// 1. Question mentioning everyone in #orchestra -> NONE of the restricted/revoked sessions should be notified.
+		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "scoped-orch-1",
+			Channel:        "orchestra",
+			Kind:           "question",
+			Body:           "@main-only @other-thread @post-only @revocable can you see orchestra?",
+		})
+		require.NoError(t, err)
+
+		assert.Empty(t, mainOnlySession.drainDoorbells(80*time.Millisecond))
+		assert.Empty(t, otherThreadSession.drainDoorbells(80*time.Millisecond))
+		assert.Empty(t, postOnlySession.drainDoorbells(80*time.Millisecond))
+		assert.Empty(t, revocableSession.drainDoorbells(80*time.Millisecond))
+
+		// 2. Question in #main -> ONLY mainOnlySession receives a doorbell.
+		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "scoped-main-1",
+			Channel:        "main",
+			Kind:           "question",
+			Body:           "@main-only @other-thread @post-only @revocable can you see main?",
+		})
+		require.NoError(t, err)
+
+		mainDoorbell := mainOnlySession.waitForDoorbell(t, 2*time.Second)
+		assert.Contains(t, mainDoorbell.Summary, "(main/question)")
+		assert.Empty(t, otherThreadSession.drainDoorbells(80*time.Millisecond))
+		assert.Empty(t, postOnlySession.drainDoorbells(80*time.Millisecond))
+		assert.Empty(t, revocableSession.drainDoorbells(80*time.Millisecond))
+
+		// 3. Offline catch-up respects scoped grants: disconnect mainOnlySession, mention it in #orchestra only,
+		// reconnect -> zero catch-up doorbells!
+		mainOnlySession.close()
+		require.Eventually(t, func() bool {
+			offline := false
+			_ = openedStore.Read(func(state *store.State) error {
+				if mbox, ok := state.Mailboxes[mainOnlySession.mailbox.ID]; ok {
+					offline = mbox.Status == "offline"
+				}
+				return nil
+			})
+			return offline
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// Advance mainOnlySession's read cursor past the #main mention first.
+		_, err = openedStore.Mutate(func(state *store.State, mutation *store.Mutation) error {
+			mbox := state.Mailboxes[mainOnlySession.mailbox.ID]
+			mbox.LobbyReadSequence = state.RoomHeads[protocol.LobbyThreadID].HeadSequence
+			state.Mailboxes[mbox.ID] = mbox
+			return nil
+		})
+		require.NoError(t, err)
+
+		_, err = service.PostRoomMessage(operatorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "scoped-offline-orch-1",
+			Channel:        "orchestra",
+			Kind:           "finding",
+			Body:           "Private orchestra ping for @main-only",
+		})
+		require.NoError(t, err)
+
+		mainOnlyReconnect := connectTestLobbySession(t, server, mainOnlyGrant.Token, "client-main-only", "sess-main-only-2", &protocol.ClientMailRegistration{
+			RequestedName: "main-only",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		assert.Empty(t, mainOnlyReconnect.drainDoorbells(100*time.Millisecond))
+	})
 }
 
 func TestLobbyNotifications_RelayModeNotifiesSessionsWithoutResidentWakes(t *testing.T) {
-	service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeRelay)
+	synctest.Test(t, func(t *testing.T) {
+		service, openedStore, server := openTestLobbyNotifyHarness(t, ServiceModeRelay)
 
-	alpha := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	beta := connectTestLobbySession(t, server, "lobby-notify-secret", "client-beta", "sess-beta", &protocol.ClientMailRegistration{
-		RequestedName: "beta",
-		Host:          "fabrica",
-		Repository:    "orchestra",
-		PushCapable:   true,
-	})
-	// Even if a synthetic instance record exists in state, relay mode never creates resident wake tasks.
-	seedTestResidentInThread(t, openedStore, "thread-stale", "inst-stale", "stale-resident", "idle", false, []string{"orchestra"})
+		alpha := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		beta := connectTestLobbySession(t, server, "lobby-notify-secret", "client-beta", "sess-beta", &protocol.ClientMailRegistration{
+			RequestedName: "beta",
+			Host:          "fabrica",
+			Repository:    "orchestra",
+			PushCapable:   true,
+		})
+		// Even if a synthetic instance record exists in state, relay mode never creates resident wake tasks.
+		seedTestResidentInThread(t, openedStore, "thread-stale", "inst-stale", "stale-resident", "idle", false, []string{"orchestra"})
 
-	alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
-	postResult, err := service.PostRoomMessage(alphaCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "relay-q-1",
-		Channel:        "orchestra",
-		Kind:           "question",
-		Body:           "@stale-resident anyone seen this relay question?",
-	})
-	require.NoError(t, err)
-	assert.Empty(t, postResult.WokenInstanceIDs)
-	assert.Empty(t, postResult.WakeTaskIDs)
+		alphaCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-alpha", SessionID: "sess-alpha"}
+		postResult, err := service.PostRoomMessage(alphaCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "relay-q-1",
+			Channel:        "orchestra",
+			Kind:           "question",
+			Body:           "@stale-resident anyone seen this relay question?",
+		})
+		require.NoError(t, err)
+		assert.Empty(t, postResult.WokenInstanceIDs)
+		assert.Empty(t, postResult.WakeTaskIDs)
 
-	doorbell := beta.waitForDoorbell(t, 2*time.Second)
-	assert.Equal(t, protocol.LobbyThreadID, doorbell.ThreadID)
-	assert.Contains(t, doorbell.Summary, "(orchestra/question)")
-	assert.Empty(t, alpha.drainDoorbells(80*time.Millisecond))
+		doorbell := beta.waitForDoorbell(t, 2*time.Second)
+		assert.Equal(t, protocol.LobbyThreadID, doorbell.ThreadID)
+		assert.Contains(t, doorbell.Summary, "(orchestra/question)")
+		assert.Empty(t, alpha.drainDoorbells(80*time.Millisecond))
+	})
 }
 
 func TestLobbyNotifications_SessionReplacementAndPostCommitRevocationDoNotLeak(t *testing.T) {

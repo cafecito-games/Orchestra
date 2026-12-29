@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -234,43 +235,38 @@ func TestLobbyPresence_TimerLoopDrivesLeavesInBothModes(t *testing.T) {
 
 	for _, testCase := range modes {
 		t.Run(testCase.name, func(t *testing.T) {
-			openedStore, err := store.Open(t.TempDir())
-			require.NoError(t, err)
-			defer openedStore.Close()
+			synctest.Test(t, func(t *testing.T) {
+				openedStore, err := store.Open(t.TempDir())
+				require.NoError(t, err)
+				defer openedStore.Close()
 
-			clock := newControllableClock(time.Date(2026, 12, 21, 13, 0, 0, 0, time.UTC))
-			service, err := NewService(ServiceOptions{
-				Mode:                       testCase.mode,
-				Store:                      openedStore,
-				Token:                      "timer-secret",
-				Now:                        clock.Now,
-				LobbyPresenceGracePeriod:   3 * time.Second,
-				LobbyPresenceCheckInterval: 10 * time.Millisecond,
+				service, err := NewService(ServiceOptions{
+					Mode:                       testCase.mode,
+					Store:                      openedStore,
+					Token:                      "timer-secret",
+					LobbyPresenceGracePeriod:   3 * time.Second,
+					LobbyPresenceCheckInterval: 10 * time.Millisecond,
+				})
+				require.NoError(t, err)
+				defer service.Close()
+
+				mailbox, err := service.RegisterClientMailbox("client-timer", "sess-timer-1", &protocol.ClientMailRegistration{
+					RequestedName: "timer-agent",
+					Host:          "linux",
+				})
+				require.NoError(t, err)
+				require.Len(t, readOperatorLobbyPresenceMessages(t, service), 1)
+
+				service.DisconnectClientMailbox("sess-timer-1")
+				synctest.Sleep(3*time.Second - 10*time.Millisecond)
+				assert.Len(t, readOperatorLobbyPresenceMessages(t, service), 1, "the grace period has not ended")
+
+				synctest.Sleep(20 * time.Millisecond)
+				entries := readOperatorLobbyPresenceMessages(t, service)
+				require.Len(t, entries, 2)
+				assert.Equal(t, "leave", entries[1].Labels["event"])
+				assert.Equal(t, mailbox.ID, entries[1].Labels["mailbox"])
 			})
-			require.NoError(t, err)
-			defer service.Close()
-
-			mailbox, err := service.RegisterClientMailbox("client-timer", "sess-timer-1", &protocol.ClientMailRegistration{
-				RequestedName: "timer-agent",
-				Host:          "linux",
-			})
-			require.NoError(t, err)
-			require.Len(t, readOperatorLobbyPresenceMessages(t, service), 1)
-
-			service.DisconnectClientMailbox("sess-timer-1")
-			clock.Advance(2 * time.Second)
-			time.Sleep(30 * time.Millisecond)
-			assert.Len(t, readOperatorLobbyPresenceMessages(t, service), 1)
-
-			clock.Advance(1 * time.Second)
-			require.Eventually(t, func() bool {
-				return len(readOperatorLobbyPresenceMessages(t, service)) == 2
-			}, 2*time.Second, 10*time.Millisecond)
-
-			entries := readOperatorLobbyPresenceMessages(t, service)
-			require.Len(t, entries, 2)
-			assert.Equal(t, "leave", entries[1].Labels["event"])
-			assert.Equal(t, mailbox.ID, entries[1].Labels["mailbox"])
 		})
 	}
 }
@@ -716,332 +712,336 @@ func TestLobbyPresence_PostRejectedForExternalCallers(t *testing.T) {
 }
 
 func TestLobbyPresence_ReadRoomFilteringAndOperatorWaitRoom(t *testing.T) {
-	openedStore, err := store.Open(t.TempDir())
-	require.NoError(t, err)
-	defer openedStore.Close()
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
 
-	clock := newControllableClock(time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC))
-	service, err := NewService(ServiceOptions{
-		Mode:                       ServiceModeOrchestrator,
-		Store:                      openedStore,
-		Token:                      "read-secret",
-		Now:                        clock.Now,
-		LobbyPresenceGracePeriod:   5 * time.Second,
-		LobbyPresenceCheckInterval: time.Hour,
-	})
-	require.NoError(t, err)
-	defer service.Close()
+		clock := newControllableClock(time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC))
+		service, err := NewService(ServiceOptions{
+			Mode:                       ServiceModeOrchestrator,
+			Store:                      openedStore,
+			Token:                      "read-secret",
+			Now:                        clock.Now,
+			LobbyPresenceGracePeriod:   5 * time.Second,
+			LobbyPresenceCheckInterval: time.Hour,
+		})
+		require.NoError(t, err)
+		defer service.Close()
 
-	orchestratorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-reader", SessionID: "sess-reader"}
-	operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "cli"}
-	workThread, _, err := service.CreateThread(orchestratorCaller, CreateThreadInput{Title: "Reader Thread"})
-	require.NoError(t, err)
+		orchestratorCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-reader", SessionID: "sess-reader"}
+		operatorCaller := CallerIdentity{Kind: "operator", OperatorID: "cli"}
+		workThread, _, err := service.CreateThread(orchestratorCaller, CreateThreadInput{Title: "Reader Thread"})
+		require.NoError(t, err)
 
-	nowText := service.nowUTC()
-	residentTaskID := "task-res-read"
-	_, err = openedStore.Mutate(func(state *store.State, _ *store.Mutation) error {
-		state.Tasks[residentTaskID] = protocol.Task{
-			ID:           residentTaskID,
-			ThreadID:     workThread.ID,
-			Title:        "Resident Reader",
-			Instructions: "Work",
-			Status:       "running",
-			MaxAttempts:  3,
-			CreatedAt:    nowText,
-			UpdatedAt:    nowText,
+		nowText := service.nowUTC()
+		residentTaskID := "task-res-read"
+		_, err = openedStore.Mutate(func(state *store.State, _ *store.Mutation) error {
+			state.Tasks[residentTaskID] = protocol.Task{
+				ID:           residentTaskID,
+				ThreadID:     workThread.ID,
+				Title:        "Resident Reader",
+				Instructions: "Work",
+				Status:       "running",
+				MaxAttempts:  3,
+				CreatedAt:    nowText,
+				UpdatedAt:    nowText,
+			}
+			state.Instances["inst-res-read"] = protocol.AgentInstance{
+				ID:          "inst-res-read",
+				ThreadID:    workThread.ID,
+				Handle:      "reader",
+				Status:      "busy",
+				AutoManaged: false,
+				CreatedAt:   nowText,
+				UpdatedAt:   nowText,
+			}
+			state.Runs["run-res-read"] = protocol.Run{
+				ID: "run-res-read", ThreadID: workThread.ID, InstanceID: "inst-res-read",
+				TaskID: &residentTaskID, NodeID: "node-1", Status: "running", CreatedAt: nowText,
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		residentCaller := CallerIdentity{
+			Kind:       "run",
+			RunID:      "run-res-read",
+			TaskID:     residentTaskID,
+			ThreadID:   workThread.ID,
+			InstanceID: "inst-res-read",
 		}
-		state.Instances["inst-res-read"] = protocol.AgentInstance{
-			ID:          "inst-res-read",
-			ThreadID:    workThread.ID,
-			Handle:      "reader",
-			Status:      "busy",
-			AutoManaged: false,
-			CreatedAt:   nowText,
-			UpdatedAt:   nowText,
+
+		// Sequence 1: presence join.
+		_, err = service.RegisterClientMailbox("client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
+			RequestedName: "alpha",
+			Host:          "macbook",
+			Repository:    "Orchestra",
+			Branch:        "main",
+		})
+		require.NoError(t, err)
+
+		// Sequence 2: normal finding.
+		_, err = service.PostRoomMessage(orchestratorCaller, PostRoomMessageInput{
+			ThreadID:       protocol.LobbyThreadID,
+			IdempotencyKey: "finding-1",
+			Kind:           "finding",
+			Body:           "API contract finalized",
+		})
+		require.NoError(t, err)
+
+		// Sequence 3: presence leave.
+		service.DisconnectClientMailbox("sess-alpha")
+		clock.Advance(5 * time.Second)
+		require.Equal(t, 1, service.processExpiredLobbyPresence())
+
+		testCases := []struct {
+			name          string
+			caller        CallerIdentity
+			kinds         []string
+			expectedKinds []string
+		}{
+			{
+				name:          "agent default read omits presence",
+				caller:        orchestratorCaller,
+				kinds:         nil,
+				expectedKinds: []string{"finding"},
+			},
+			{
+				name:          "agent explicit presence kind returns presence entries",
+				caller:        orchestratorCaller,
+				kinds:         []string{protocol.RoomMessageKindPresence},
+				expectedKinds: []string{protocol.RoomMessageKindPresence, protocol.RoomMessageKindPresence},
+			},
+			{
+				name:          "agent mixed kinds returns finding and presence",
+				caller:        orchestratorCaller,
+				kinds:         []string{"finding", protocol.RoomMessageKindPresence},
+				expectedKinds: []string{protocol.RoomMessageKindPresence, "finding", protocol.RoomMessageKindPresence},
+			},
+			{
+				name:          "resident default read omits presence",
+				caller:        residentCaller,
+				kinds:         nil,
+				expectedKinds: []string{"finding"},
+			},
+			{
+				name:          "resident explicit presence kind returns presence entries",
+				caller:        residentCaller,
+				kinds:         []string{protocol.RoomMessageKindPresence},
+				expectedKinds: []string{protocol.RoomMessageKindPresence, protocol.RoomMessageKindPresence},
+			},
+			{
+				name:          "operator default read includes presence and finding",
+				caller:        operatorCaller,
+				kinds:         nil,
+				expectedKinds: []string{protocol.RoomMessageKindPresence, "finding", protocol.RoomMessageKindPresence},
+			},
 		}
-		state.Runs["run-res-read"] = protocol.Run{
-			ID: "run-res-read", ThreadID: workThread.ID, InstanceID: "inst-res-read",
-			TaskID: &residentTaskID, NodeID: "node-1", Status: "running", CreatedAt: nowText,
-		}
-		return nil
-	})
-	require.NoError(t, err)
-	residentCaller := CallerIdentity{
-		Kind:       "run",
-		RunID:      "run-res-read",
-		TaskID:     residentTaskID,
-		ThreadID:   workThread.ID,
-		InstanceID: "inst-res-read",
-	}
 
-	// Sequence 1: presence join.
-	_, err = service.RegisterClientMailbox("client-alpha", "sess-alpha", &protocol.ClientMailRegistration{
-		RequestedName: "alpha",
-		Host:          "macbook",
-		Repository:    "Orchestra",
-		Branch:        "main",
-	})
-	require.NoError(t, err)
-
-	// Sequence 2: normal finding.
-	_, err = service.PostRoomMessage(orchestratorCaller, PostRoomMessageInput{
-		ThreadID:       protocol.LobbyThreadID,
-		IdempotencyKey: "finding-1",
-		Kind:           "finding",
-		Body:           "API contract finalized",
-	})
-	require.NoError(t, err)
-
-	// Sequence 3: presence leave.
-	service.DisconnectClientMailbox("sess-alpha")
-	clock.Advance(5 * time.Second)
-	require.Equal(t, 1, service.processExpiredLobbyPresence())
-
-	testCases := []struct {
-		name          string
-		caller        CallerIdentity
-		kinds         []string
-		expectedKinds []string
-	}{
-		{
-			name:          "agent default read omits presence",
-			caller:        orchestratorCaller,
-			kinds:         nil,
-			expectedKinds: []string{"finding"},
-		},
-		{
-			name:          "agent explicit presence kind returns presence entries",
-			caller:        orchestratorCaller,
-			kinds:         []string{protocol.RoomMessageKindPresence},
-			expectedKinds: []string{protocol.RoomMessageKindPresence, protocol.RoomMessageKindPresence},
-		},
-		{
-			name:          "agent mixed kinds returns finding and presence",
-			caller:        orchestratorCaller,
-			kinds:         []string{"finding", protocol.RoomMessageKindPresence},
-			expectedKinds: []string{protocol.RoomMessageKindPresence, "finding", protocol.RoomMessageKindPresence},
-		},
-		{
-			name:          "resident default read omits presence",
-			caller:        residentCaller,
-			kinds:         nil,
-			expectedKinds: []string{"finding"},
-		},
-		{
-			name:          "resident explicit presence kind returns presence entries",
-			caller:        residentCaller,
-			kinds:         []string{protocol.RoomMessageKindPresence},
-			expectedKinds: []string{protocol.RoomMessageKindPresence, protocol.RoomMessageKindPresence},
-		},
-		{
-			name:          "operator default read includes presence and finding",
-			caller:        operatorCaller,
-			kinds:         nil,
-			expectedKinds: []string{protocol.RoomMessageKindPresence, "finding", protocol.RoomMessageKindPresence},
-		},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+		for _, testCase := range testCases {
 			readResult, readErr := service.ReadRoom(testCase.caller, ReadRoomInput{
 				ThreadID:               protocol.LobbyThreadID,
 				AfterSequence:          0,
 				AfterSequenceSpecified: true,
 				Kinds:                  testCase.kinds,
 			})
-			require.NoError(t, readErr)
+			require.NoError(t, readErr, testCase.name)
 			actualKinds := make([]string, 0, len(readResult.Messages))
 			for _, message := range readResult.Messages {
 				actualKinds = append(actualKinds, message.Kind)
 			}
-			assert.Equal(t, testCase.expectedKinds, actualKinds)
-		})
-	}
-
-	// Operator WaitRoom receives a live presence entry immediately when a member joins.
-	afterSeq := int64(3)
-	waitDone := make(chan WaitRoomResult, 1)
-	waitErrors := make(chan error, 1)
-	go func() {
-		waited, waitErr := service.WaitRoom(t.Context(), operatorCaller, WaitRoomInput{
-			ThreadID:            protocol.LobbyThreadID,
-			AfterSequence:       &afterSeq,
-			TimeoutMilliseconds: 2000,
-		})
-		if waitErr != nil {
-			waitErrors <- waitErr
-			return
+			assert.Equal(t, testCase.expectedKinds, actualKinds, testCase.name)
 		}
-		waitDone <- waited
-	}()
 
-	time.Sleep(30 * time.Millisecond)
-	_, err = service.RegisterClientMailbox("client-live", "sess-live", &protocol.ClientMailRegistration{
-		RequestedName: "live-agent",
-		Host:          "macbook",
+		// Operator WaitRoom receives a live presence entry immediately when a member joins.
+		afterSeq := int64(3)
+		waitDone := make(chan WaitRoomResult, 1)
+		waitErrors := make(chan error, 1)
+		go func() {
+			waited, waitErr := service.WaitRoom(t.Context(), operatorCaller, WaitRoomInput{
+				ThreadID:            protocol.LobbyThreadID,
+				AfterSequence:       &afterSeq,
+				TimeoutMilliseconds: 2000,
+			})
+			if waitErr != nil {
+				waitErrors <- waitErr
+				return
+			}
+			waitDone <- waited
+		}()
+
+		synctest.Wait()
+		_, err = service.RegisterClientMailbox("client-live", "sess-live", &protocol.ClientMailRegistration{
+			RequestedName: "live-agent",
+			Host:          "macbook",
+		})
+		require.NoError(t, err)
+
+		select {
+		case waitErr := <-waitErrors:
+			require.NoError(t, waitErr)
+		case waited := <-waitDone:
+			require.Len(t, waited.Messages, 1)
+			assert.Equal(t, protocol.RoomMessageKindPresence, waited.Messages[0].Kind)
+			assert.Equal(t, "join", waited.Messages[0].Labels["event"])
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for operator WaitRoom to observe live presence join")
+		}
 	})
-	require.NoError(t, err)
-
-	select {
-	case waitErr := <-waitErrors:
-		require.NoError(t, waitErr)
-	case waited := <-waitDone:
-		require.Len(t, waited.Messages, 1)
-		assert.Equal(t, protocol.RoomMessageKindPresence, waited.Messages[0].Kind)
-		assert.Equal(t, "join", waited.Messages[0].Labels["event"])
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for operator WaitRoom to observe live presence join")
-	}
 }
 
 func TestLobbyPresence_NoDoorbellWakeOrUnreadIncrement(t *testing.T) {
-	openedStore, err := store.Open(t.TempDir())
-	require.NoError(t, err)
-	defer openedStore.Close()
+	synctest.Test(t, func(t *testing.T) {
+		openedStore, err := store.Open(t.TempDir())
+		require.NoError(t, err)
+		defer openedStore.Close()
 
-	clock := newControllableClock(time.Date(2026, 12, 21, 17, 0, 0, 0, time.UTC))
-	service, err := NewService(ServiceOptions{
-		Mode:                       ServiceModeOrchestrator,
-		Store:                      openedStore,
-		Token:                      "quiet-secret",
-		Now:                        clock.Now,
-		DoorbellDebounce:           20 * time.Millisecond,
-		LobbyPresenceGracePeriod:   5 * time.Second,
-		LobbyPresenceCheckInterval: time.Hour,
-	})
-	require.NoError(t, err)
-	defer service.Close()
+		clock := newControllableClock(time.Date(2026, 12, 21, 17, 0, 0, 0, time.UTC))
+		service, err := NewService(ServiceOptions{
+			Mode:                       ServiceModeOrchestrator,
+			Store:                      openedStore,
+			Token:                      "quiet-secret",
+			Now:                        clock.Now,
+			DoorbellDebounce:           20 * time.Millisecond,
+			LobbyPresenceGracePeriod:   5 * time.Second,
+			LobbyPresenceCheckInterval: time.Hour,
+		})
+		require.NoError(t, err)
+		defer service.Close()
 
-	httpServer := httptest.NewServer(service.Handler())
-	defer httpServer.Close()
+		httpServer := newInMemoryServer(t, service.Handler())
+		defer httpServer.Close()
 
-	// Connect a live WebSocket orchestrator client whose handle matches the host component ("macbook")
-	// of another joining client's address ("builder@macbook") to verify presence never parses mentions
-	// or pushes doorbells.
-	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/orchestrator-client"
-	wsConnection, dialResponse, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer quiet-secret"}},
-	})
-	if dialResponse != nil && dialResponse.Body != nil {
-		_ = dialResponse.Body.Close()
-	}
-	require.NoError(t, err)
-	defer wsConnection.Close(websocket.StatusNormalClosure, "done")
-
-	registerBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
-		Type:            "register",
-		ProtocolVersion: protocol.ProtocolVersion,
-		ClientID:        "client-observer",
-		SessionID:       "sess-observer",
-		Mail: &protocol.ClientMailRegistration{
-			RequestedName: "macbook",
-			Host:          "local",
-			PushCapable:   true,
-		},
-		At: clock.Now().Format(time.RFC3339Nano),
-	})
-	require.NoError(t, err)
-	require.NoError(t, wsConnection.Write(t.Context(), websocket.MessageText, registerBytes))
-
-	_, welcomeBytes, err := wsConnection.Read(t.Context())
-	require.NoError(t, err)
-	var welcome protocol.OrchestratorServerMessage
-	require.NoError(t, json.Unmarshal(welcomeBytes, &welcome))
-	require.Equal(t, "welcome", welcome.Type)
-	require.NotNil(t, welcome.Mailbox)
-
-	// Seed an idle resident instance whose handle matches "builder" so any accidental wake would create a task.
-	observerCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-observer", SessionID: "sess-observer"}
-	workThread, _, err := service.CreateThread(observerCaller, CreateThreadInput{Title: "Quiet Thread"})
-	require.NoError(t, err)
-
-	nowText := service.nowUTC()
-	_, err = openedStore.Mutate(func(state *store.State, _ *store.Mutation) error {
-		instance := protocol.AgentInstance{
-			ID:          "inst-idle-builder",
-			ThreadID:    workThread.ID,
-			Handle:      "builder",
-			Status:      "idle",
-			AutoManaged: false,
-			CreatedAt:   nowText,
-			UpdatedAt:   nowText,
+		// Connect a live WebSocket orchestrator client whose handle matches the host component ("macbook")
+		// of another joining client's address ("builder@macbook") to verify presence never parses mentions
+		// or pushes doorbells.
+		wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/orchestrator-client"
+		wsConnection, dialResponse, err := websocket.Dial(t.Context(), wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer quiet-secret"}},
+			HTTPClient: httpServer.Client(),
+		})
+		if dialResponse != nil && dialResponse.Body != nil {
+			_ = dialResponse.Body.Close()
 		}
-		allocation := protocol.InstanceAllocation{
-			ID:         "alloc-idle-builder",
-			InstanceID: instance.ID,
-			NodeID:     "node-1",
-			HarnessID:  protocol.HarnessCodexCLI,
-			Status:     "active",
-			CreatedAt:  nowText,
-			UpdatedAt:  nowText,
-		}
-		state.Instances[instance.ID] = instance
-		state.Allocations[allocation.ID] = allocation
-		service.ensureInstanceMailboxInState(state, instance, allocation, nowText)
-		return nil
-	})
-	require.NoError(t, err)
+		require.NoError(t, err)
+		defer wsConnection.Close(websocket.StatusNormalClosure, "done")
 
-	// Start listening for any unexpected server messages on the WebSocket.
-	unexpectedMessages := make(chan protocol.OrchestratorServerMessage, 8)
-	readContext, cancelRead := context.WithCancel(t.Context())
-	defer cancelRead()
-	go func() {
-		for {
-			_, payload, readErr := wsConnection.Read(readContext)
-			if readErr != nil {
-				return
+		registerBytes, err := json.Marshal(protocol.OrchestratorClientMessage{
+			Type:            "register",
+			ProtocolVersion: protocol.ProtocolVersion,
+			ClientID:        "client-observer",
+			SessionID:       "sess-observer",
+			Mail: &protocol.ClientMailRegistration{
+				RequestedName: "macbook",
+				Host:          "local",
+				PushCapable:   true,
+			},
+			At: clock.Now().Format(time.RFC3339Nano),
+		})
+		require.NoError(t, err)
+		require.NoError(t, wsConnection.Write(t.Context(), websocket.MessageText, registerBytes))
+
+		_, welcomeBytes, err := wsConnection.Read(t.Context())
+		require.NoError(t, err)
+		var welcome protocol.OrchestratorServerMessage
+		require.NoError(t, json.Unmarshal(welcomeBytes, &welcome))
+		require.Equal(t, "welcome", welcome.Type)
+		require.NotNil(t, welcome.Mailbox)
+
+		// Seed an idle resident instance whose handle matches "builder" so any accidental wake would create a task.
+		observerCaller := CallerIdentity{Kind: "orchestrator-client", ClientID: "client-observer", SessionID: "sess-observer"}
+		workThread, _, err := service.CreateThread(observerCaller, CreateThreadInput{Title: "Quiet Thread"})
+		require.NoError(t, err)
+
+		nowText := service.nowUTC()
+		_, err = openedStore.Mutate(func(state *store.State, _ *store.Mutation) error {
+			instance := protocol.AgentInstance{
+				ID:          "inst-idle-builder",
+				ThreadID:    workThread.ID,
+				Handle:      "builder",
+				Status:      "idle",
+				AutoManaged: false,
+				CreatedAt:   nowText,
+				UpdatedAt:   nowText,
 			}
-			var incoming protocol.OrchestratorServerMessage
-			if json.Unmarshal(payload, &incoming) == nil {
-				unexpectedMessages <- incoming
+			allocation := protocol.InstanceAllocation{
+				ID:         "alloc-idle-builder",
+				InstanceID: instance.ID,
+				NodeID:     "node-1",
+				HarnessID:  protocol.HarnessCodexCLI,
+				Status:     "active",
+				CreatedAt:  nowText,
+				UpdatedAt:  nowText,
 			}
+			state.Instances[instance.ID] = instance
+			state.Allocations[allocation.ID] = allocation
+			service.ensureInstanceMailboxInState(state, instance, allocation, nowText)
+			return nil
+		})
+		require.NoError(t, err)
+
+		// Start listening for any unexpected server messages on the WebSocket.
+		unexpectedMessages := make(chan protocol.OrchestratorServerMessage, 8)
+		readContext, cancelRead := context.WithCancel(t.Context())
+		defer cancelRead()
+		go func() {
+			for {
+				_, payload, readErr := wsConnection.Read(readContext)
+				if readErr != nil {
+					return
+				}
+				var incoming protocol.OrchestratorServerMessage
+				if json.Unmarshal(payload, &incoming) == nil {
+					unexpectedMessages <- incoming
+				}
+			}
+		}()
+
+		// Register and later expire a client whose address mentions both "builder" and "@macbook".
+		_, err = service.RegisterClientMailbox("client-joiner", "sess-joiner", &protocol.ClientMailRegistration{
+			RequestedName: "builder",
+			Host:          "macbook",
+			Repository:    "Orchestra",
+			Branch:        "main",
+		})
+		require.NoError(t, err)
+
+		service.DisconnectClientMailbox("sess-joiner")
+		clock.Advance(5 * time.Second)
+		require.Equal(t, 1, service.processExpiredLobbyPresence())
+
+		// Give any async doorbell debounce timers time to fire if they were erroneously scheduled.
+		synctest.Sleep(time.Second)
+		select {
+		case unexpected := <-unexpectedMessages:
+			t.Fatalf("received unexpected WebSocket message %q for presence entry: %+v", unexpected.Type, unexpected)
+		default:
 		}
-	}()
 
-	// Register and later expire a client whose address mentions both "builder" and "@macbook".
-	_, err = service.RegisterClientMailbox("client-joiner", "sess-joiner", &protocol.ClientMailRegistration{
-		RequestedName: "builder",
-		Host:          "macbook",
-		Repository:    "Orchestra",
-		Branch:        "main",
+		// Verify no wake tasks, no mail messages, and no unread counts were produced.
+		require.NoError(t, openedStore.Read(func(state *store.State) error {
+			assert.Empty(t, state.Tasks)
+			assert.Empty(t, state.MailMessages)
+			assert.Equal(t, int64(0), state.Instances["inst-idle-builder"].LastReadRoomSequence)
+			return nil
+		}))
+		observerMailbox, err := service.GetMailIdentity(observerCaller)
+		require.NoError(t, err)
+		assert.Equal(t, 0, observerMailbox.UnreadCount)
+
+		// Verify WaitForActivity on the lobby by an agent does not wake on presence entries.
+		afterZero := int64(0)
+		waitResult, err := service.WaitForActivity(t.Context(), observerCaller, WaitForActivityInput{
+			ThreadID:            protocol.LobbyThreadID,
+			AfterRoomSequence:   &afterZero,
+			TimeoutMilliseconds: 50,
+		})
+		require.NoError(t, err)
+		assert.True(t, waitResult.TimedOut)
+		assert.Empty(t, waitResult.RoomMessages)
+		assert.Empty(t, waitResult.Events)
+		assert.Empty(t, waitResult.WakeSources)
 	})
-	require.NoError(t, err)
-
-	service.DisconnectClientMailbox("sess-joiner")
-	clock.Advance(5 * time.Second)
-	require.Equal(t, 1, service.processExpiredLobbyPresence())
-
-	// Give any async doorbell debounce timers time to fire if they were erroneously scheduled.
-	select {
-	case unexpected := <-unexpectedMessages:
-		t.Fatalf("received unexpected WebSocket message %q for presence entry: %+v", unexpected.Type, unexpected)
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	// Verify no wake tasks, no mail messages, and no unread counts were produced.
-	require.NoError(t, openedStore.Read(func(state *store.State) error {
-		assert.Empty(t, state.Tasks)
-		assert.Empty(t, state.MailMessages)
-		assert.Equal(t, int64(0), state.Instances["inst-idle-builder"].LastReadRoomSequence)
-		return nil
-	}))
-	observerMailbox, err := service.GetMailIdentity(observerCaller)
-	require.NoError(t, err)
-	assert.Equal(t, 0, observerMailbox.UnreadCount)
-
-	// Verify WaitForActivity on the lobby by an agent does not wake on presence entries.
-	afterZero := int64(0)
-	waitResult, err := service.WaitForActivity(t.Context(), observerCaller, WaitForActivityInput{
-		ThreadID:            protocol.LobbyThreadID,
-		AfterRoomSequence:   &afterZero,
-		TimeoutMilliseconds: 50,
-	})
-	require.NoError(t, err)
-	assert.True(t, waitResult.TimedOut)
-	assert.Empty(t, waitResult.RoomMessages)
-	assert.Empty(t, waitResult.Events)
-	assert.Empty(t, waitResult.WakeSources)
 }
 
 func TestLobbyPresence_WriteFailureLoggedWithoutFailingRegistrationOrDisconnect(t *testing.T) {
