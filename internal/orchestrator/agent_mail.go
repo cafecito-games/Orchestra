@@ -312,6 +312,9 @@ func (service *Service) DisconnectClientMailbox(sessionID string) {
 }
 
 func (service *Service) GetMailIdentity(caller CallerIdentity) (protocol.AgentMailbox, error) {
+	if caller.Observer {
+		return protocol.AgentMailbox{}, observerForbiddenError("call get_mail_identity")
+	}
 	var mailbox protocol.AgentMailbox
 	_, err := service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 		nowText := service.nowUTC()
@@ -342,6 +345,9 @@ func (service *Service) SetMailIdentity(
 	caller CallerIdentity,
 	input SetMailIdentityInput,
 ) (protocol.AgentMailbox, error) {
+	if caller.Observer {
+		return protocol.AgentMailbox{}, observerForbiddenError("call set_mail_identity")
+	}
 	rawName := strings.TrimSpace(input.Name)
 	if rawName == "" {
 		return protocol.AgentMailbox{}, invalidRequest("name is required")
@@ -461,6 +467,9 @@ func (service *Service) setStatusAndPrepareClaim(
 	caller CallerIdentity,
 	input SetStatusInput,
 ) (protocol.AgentMailbox, *resolvedIssueClaim, error) {
+	if caller.Observer {
+		return protocol.AgentMailbox{}, nil, observerForbiddenError("call set_status")
+	}
 	if err := requireScopeOperation(caller, protocol.AccessOpPost); err != nil {
 		return protocol.AgentMailbox{}, nil, err
 	}
@@ -578,7 +587,7 @@ func (service *Service) ListMailboxesForCaller(caller CallerIdentity, input List
 
 	allowLobbyCounts := protocol.ScopeAllowsThread(caller.Scope, protocol.LobbyThreadID)
 	shouldResolveLobbyCaller := false
-	if allowLobbyCounts {
+	if allowLobbyCounts && !caller.Observer {
 		switch caller.Kind {
 		case "orchestrator-client":
 			shouldResolveLobbyCaller = caller.SessionID != "" || caller.ClientID != ""
@@ -689,6 +698,9 @@ func (service *Service) SendMail(
 	caller CallerIdentity,
 	input SendMailInput,
 ) (SendMailResult, error) {
+	if caller.Observer {
+		return SendMailResult{}, observerForbiddenError("call send_mail")
+	}
 	if err := service.validateConversationID(input.ConversationID); err != nil {
 		return SendMailResult{}, err
 	}
@@ -919,6 +931,9 @@ func (service *Service) ReadMail(
 	caller CallerIdentity,
 	input ReadMailInput,
 ) (ReadMailResult, error) {
+	if caller.Observer {
+		return ReadMailResult{}, observerForbiddenError("call read_mail")
+	}
 	if err := requireScopeOperation(caller, protocol.AccessOpRead); err != nil {
 		return ReadMailResult{}, err
 	}
@@ -1066,6 +1081,9 @@ func (service *Service) WaitForMail(
 	caller CallerIdentity,
 	input WaitForMailInput,
 ) (WaitForMailResult, error) {
+	if caller.Observer {
+		return WaitForMailResult{}, observerForbiddenError("call wait_for_mail")
+	}
 	waitMilliseconds := input.TimeoutMilliseconds
 	if waitMilliseconds == 0 && input.WaitMilliseconds > 0 {
 		waitMilliseconds = input.WaitMilliseconds
@@ -1832,6 +1850,9 @@ func (service *Service) ensureCallerMailboxInState(
 		return service.ensureInstanceMailboxInState(state, instance, allocation, nowText), nil
 
 	case "orchestrator-client":
+		if caller.Observer {
+			return protocol.AgentMailbox{}, observerForbiddenError("use agent mail")
+		}
 		return service.upsertClientMailboxInState(state, caller.ClientID, caller.SessionID, nil, nowText), nil
 
 	case "operator":

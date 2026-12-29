@@ -242,6 +242,7 @@ const (
 	ServerCapabilityInboxCheckpoint  = "inbox.checkpoint"
 	ServerCapabilitySessionStatus    = "session.status"
 	ServerCapabilityStatusIssueClaim = "status.issue_claim"
+	ServerCapabilityObserver         = "client.observer"
 )
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.
@@ -250,6 +251,7 @@ type OrchestratorClientMessage struct {
 	ProtocolVersion   string                  `json:"protocolVersion,omitempty"`
 	ClientID          string                  `json:"clientId,omitempty"`
 	SessionID         string                  `json:"sessionId,omitempty"`
+	Observer          bool                    `json:"observer,omitempty"`
 	Mail              *ClientMailRegistration `json:"mail,omitempty"`
 	RequestID         string                  `json:"requestId,omitempty"`
 	Tool              string                  `json:"tool,omitempty"`

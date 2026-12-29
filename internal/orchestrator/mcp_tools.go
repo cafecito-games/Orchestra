@@ -614,6 +614,7 @@ type mcpSessionBinding struct {
 
 type mcpSessionBindingEntry struct {
 	identity        mcpSessionBinding
+	observer        bool
 	activeRequests  int
 	expired         bool
 	closing         bool
@@ -774,6 +775,8 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 	)
 	var registerInitializedSession func(sessionID string, binding mcpSessionBinding)
 	var abortInitializedSession func(sessionID string)
+	var markObserverSession func(sessionID string)
+	var isObserverSession func(sessionID string) bool
 	protocolServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(operationContext context.Context, method string, request mcp.Request) (mcp.Result, error) {
 			result, err := next(operationContext, method, request)
@@ -804,12 +807,20 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 				clientID := sessionID
 				requestedName := ""
 				requestedHost := ""
+				observerMode := false
 				if extra := request.GetExtra(); extra != nil && extra.Header != nil {
 					if headerClient := strings.TrimSpace(extra.Header.Get("X-Orchestra-Client-Id")); protocol.IsIdentifier(headerClient) {
 						clientID = headerClient
 					}
 					requestedName = strings.TrimSpace(extra.Header.Get("X-Orchestra-Mail-Name"))
 					requestedHost = strings.TrimSpace(extra.Header.Get("X-Orchestra-Mail-Host"))
+					observerMode = parseObserverHeader(extra.Header.Get("X-Orchestra-Observer"))
+				}
+				if observerMode {
+					if rawSessionID != "" && markObserverSession != nil {
+						markObserverSession(rawSessionID)
+					}
+					return result, err
 				}
 				harnessName := ""
 				if initializeParameters, ok := request.GetParams().(*mcp.InitializeParams); ok && initializeParameters != nil && initializeParameters.ClientInfo != nil {
@@ -837,6 +848,13 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 			caller, callerErr := callerFromMCPRequest(operationContext, request)
 			if callerErr != nil {
 				return orchestratorMCPResult(nil, callerErr), nil
+			}
+			rawSessionID := caller.SessionID
+			if request != nil && request.Session != nil && request.Session.ID() != "" {
+				rawSessionID = request.Session.ID()
+			}
+			if isObserverSession != nil && isObserverSession(rawSessionID) {
+				caller.Observer = true
 			}
 			resultBytes, err := service.ExecuteOrchestratorTool(
 				operationContext,
@@ -877,9 +895,11 @@ func (service *Service) newMCPHTTPHandler() (http.Handler, func()) {
 		}
 	}
 
-	handler, registerSession, abortSession, clearBindings := wrapMCPHTTPHandler(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
+	handler, registerSession, abortSession, markObserver, checkObserver, clearBindings := wrapMCPHTTPHandlerWithObserver(streamableHandler, sessionTimeout, liveSessionSet, closeSession)
 	registerInitializedSession = registerSession
 	abortInitializedSession = abortSession
+	markObserverSession = markObserver
+	isObserverSession = checkObserver
 	closeSessions := func() {
 		clearBindings()
 		for session := range protocolServer.Sessions() {
@@ -895,6 +915,21 @@ func wrapMCPHTTPHandler(
 	liveSessionSet func() map[string]struct{},
 	closeSession func(sessionID string),
 ) (http.Handler, func(sessionID string, binding mcpSessionBinding), func(sessionID string), func()) {
+	handler, registerSession, abortSession, _, _, clearBindings := wrapMCPHTTPHandlerWithObserver(
+		streamableHandler,
+		sessionTimeout,
+		liveSessionSet,
+		closeSession,
+	)
+	return handler, registerSession, abortSession, clearBindings
+}
+
+func wrapMCPHTTPHandlerWithObserver(
+	streamableHandler http.Handler,
+	sessionTimeout time.Duration,
+	liveSessionSet func() map[string]struct{},
+	closeSession func(sessionID string),
+) (http.Handler, func(sessionID string, binding mcpSessionBinding), func(sessionID string), func(sessionID string), func(sessionID string) bool, func()) {
 	var bindingsMutex sync.Mutex
 	sessionBindings := map[string]*mcpSessionBindingEntry{}
 
@@ -1158,7 +1193,27 @@ func wrapMCPHTTPHandler(
 		clear(sessionBindings)
 		bindingsMutex.Unlock()
 	}
-	return handler, registerSession, abortSession, clearBindings
+	markObserver := func(sessionID string) {
+		if sessionID == "" {
+			return
+		}
+		bindingsMutex.Lock()
+		if entry, exists := sessionBindings[sessionID]; exists && !entry.expired {
+			entry.observer = true
+		}
+		bindingsMutex.Unlock()
+	}
+	checkObserver := func(sessionID string) bool {
+		if sessionID == "" {
+			return false
+		}
+		bindingsMutex.Lock()
+		entry, exists := sessionBindings[sessionID]
+		isObserver := exists && !entry.expired && entry.observer
+		bindingsMutex.Unlock()
+		return isObserver
+	}
+	return handler, registerSession, abortSession, markObserver, checkObserver, clearBindings
 }
 
 func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToolRequest) (CallerIdentity, error) {
@@ -1168,16 +1223,18 @@ func callerFromMCPRequest(operationContext context.Context, request *mcp.CallToo
 	}
 	var requestHeader http.Header
 	clientID := ""
+	observerMode := false
 	if request.Extra != nil {
 		requestHeader = request.Extra.Header
 		if requestHeader != nil {
 			clientID = strings.TrimSpace(requestHeader.Get("X-Orchestra-Client-Id"))
+			observerMode = parseObserverHeader(requestHeader.Get("X-Orchestra-Observer"))
 		}
 	}
 	if !protocol.IsIdentifier(clientID) {
 		clientID = sessionID
 	}
-	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: clientID, SessionID: sessionID}
+	caller := CallerIdentity{Kind: "orchestrator-client", ClientID: clientID, SessionID: sessionID, Observer: observerMode}
 	if auth, ok := authContextFromContext(operationContext); ok {
 		effectiveAuth, err := effectiveMCPAuthContext(auth, requestHeader)
 		if err != nil {
@@ -1246,6 +1303,9 @@ func (service *Service) ExecuteOrchestratorTool(
 	}
 	if service.mode == ServiceModeRelay && !protocol.IsRelayToolName(toolName) {
 		return nil, forbiddenError(fmt.Sprintf("tool %q is unavailable in relay mode", toolName))
+	}
+	if err := checkObserverToolAllowed(caller, toolName, rawArguments); err != nil {
+		return nil, err
 	}
 
 	var responseValue any

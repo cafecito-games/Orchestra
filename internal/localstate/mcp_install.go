@@ -11,13 +11,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 )
 
 const (
-	HarnessTargetAntigravity = "antigravity"
-	HarnessTargetClaude      = "claude"
-	HarnessTargetCodex       = "codex"
-	HarnessTargetOpenCode    = "opencode"
+	HarnessTargetAntigravity    = "antigravity"
+	HarnessTargetClaude         = "claude"
+	HarnessTargetCodex          = "codex"
+	HarnessTargetOpenCode       = "opencode"
+	ObserverEnvironmentVariable = "ORCHESTRA_OBSERVER"
 )
 
 var SupportedHarnessTargets = []string{
@@ -681,13 +684,20 @@ func installCodexTOMLMCP(configPath string, binaryPath string, arguments []strin
 		return false, err
 	}
 
-	renderedSection := formatCodexOrchestraTOMLSection(binaryPath, arguments)
+	var lines []string
+	var spans []lineSpan
+	if exists && strings.TrimSpace(originalContent) != "" {
+		lines = splitPreservingLines(originalContent)
+		spans = findOrchestraTOMLTableSpans(lines)
+	}
+	forwardedEnvironmentVariables := mergeCodexOrchestraEnvironmentVariables(
+		extractCodexOrchestraEnvironmentVariables(lines, spans),
+	)
+	renderedSection := formatCodexOrchestraTOMLSection(binaryPath, arguments, forwardedEnvironmentVariables)
 	var updatedContent string
 	if !exists || strings.TrimSpace(originalContent) == "" {
 		updatedContent = renderedSection
 	} else {
-		lines := splitPreservingLines(originalContent)
-		spans := findOrchestraTOMLTableSpans(lines)
 		if len(spans) == 0 {
 			trimmedRight := strings.TrimRight(originalContent, "\r\n")
 			updatedContent = trimmedRight + "\n\n" + renderedSection
@@ -923,15 +933,68 @@ func detectUnclosedMultilineDelimiter(line string) string {
 	return ""
 }
 
-func formatCodexOrchestraTOMLSection(binaryPath string, arguments []string) string {
+func extractCodexOrchestraEnvironmentVariables(lines []string, spans []lineSpan) []string {
+	for _, span := range spans {
+		if span.start < 0 || span.start >= len(lines) || span.end > len(lines) {
+			continue
+		}
+		headerLine := strings.TrimSpace(stripTOMLComment(lines[span.start]))
+		isHeader, keyPath := parseTOMLTableHeader(headerLine)
+		if !isHeader || len(keyPath) != 2 || keyPath[0] != "mcp_servers" || keyPath[1] != "orchestra" {
+			continue
+		}
+		sectionText := strings.Join(lines[span.start:span.end], "\n")
+		var decoded struct {
+			MCPServers map[string]struct {
+				EnvironmentVariables []string `toml:"env_vars"`
+			} `toml:"mcp_servers"`
+		}
+		if _, err := toml.Decode(sectionText, &decoded); err == nil {
+			if serverTable, ok := decoded.MCPServers["orchestra"]; ok && len(serverTable.EnvironmentVariables) > 0 {
+				return serverTable.EnvironmentVariables
+			}
+			return nil
+		}
+		for lineIndex := span.start + 1; lineIndex < span.end; lineIndex++ {
+			stripped := stripTOMLComment(lines[lineIndex])
+			key, value, hasEquals := strings.Cut(stripped, "=")
+			if !hasEquals || strings.TrimSpace(key) != "env_vars" {
+				continue
+			}
+			return parseTOMLStringArray(strings.TrimSpace(value))
+		}
+	}
+	return nil
+}
+
+func mergeCodexOrchestraEnvironmentVariables(existing []string) []string {
+	merged := make([]string, 0, len(existing)+1)
+	for _, variableName := range existing {
+		trimmed := strings.TrimSpace(variableName)
+		if trimmed != "" && !slices.Contains(merged, trimmed) {
+			merged = append(merged, trimmed)
+		}
+	}
+	if !slices.Contains(merged, ObserverEnvironmentVariable) {
+		merged = append(merged, ObserverEnvironmentVariable)
+	}
+	return merged
+}
+
+func formatCodexOrchestraTOMLSection(binaryPath string, arguments []string, environmentVariables []string) string {
 	quotedArguments := make([]string, 0, len(arguments))
 	for _, argument := range arguments {
 		quotedArguments = append(quotedArguments, strconv.Quote(argument))
 	}
+	quotedEnvironmentVariables := make([]string, 0, len(environmentVariables))
+	for _, variableName := range environmentVariables {
+		quotedEnvironmentVariables = append(quotedEnvironmentVariables, strconv.Quote(variableName))
+	}
 	return fmt.Sprintf(
-		"[mcp_servers.orchestra]\ncommand = %s\nargs = [%s]\n",
+		"[mcp_servers.orchestra]\ncommand = %s\nargs = [%s]\nenv_vars = [%s]\n",
 		strconv.Quote(binaryPath),
 		strings.Join(quotedArguments, ", "),
+		strings.Join(quotedEnvironmentVariables, ", "),
 	)
 }
 

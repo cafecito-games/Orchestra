@@ -9,6 +9,9 @@ import (
 // session. It only reads the store, unlike GetMailIdentity, so a status line can
 // ask repeatedly without causing writes. It returns nil without an online mailbox.
 func (service *Service) sessionStatus(session *orchestratorClientSession) (*protocol.SessionStatus, error) {
+	if session == nil || session.observer {
+		return nil, nil
+	}
 	var status *protocol.SessionStatus
 	err := service.store.Read(func(state *store.State) error {
 		if !sessionCanReadInState(state, session, service.now()) {

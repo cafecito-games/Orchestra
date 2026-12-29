@@ -19,6 +19,9 @@ func (service *Service) inboxCheckpoint(session *orchestratorClientSession) *pro
 }
 
 func (service *Service) inboxCheckpointWithError(session *orchestratorClientSession) (*protocol.InboxCheckpoint, error) {
+	if session == nil || session.observer {
+		return nil, nil
+	}
 	var checkpoint protocol.InboxCheckpoint
 	err := service.store.Read(func(state *store.State) error {
 		if !sessionCanReadInState(state, session, service.now()) {
@@ -82,6 +85,9 @@ func (service *Service) inboxCheckpointWithError(session *orchestratorClientSess
 func (service *Service) recordInboxHint(session *orchestratorClientSession, report *protocol.InboxHintReport) error {
 	if session == nil {
 		return forbiddenError("live session is required")
+	}
+	if session.observer {
+		return observerForbiddenError("record inbox hints")
 	}
 	if report == nil || report.MailboxID == "" {
 		return invalidRequest("mailboxId is required")

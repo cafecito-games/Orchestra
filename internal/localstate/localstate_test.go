@@ -186,6 +186,7 @@ trust_level = "trusted"
 	updatedCodex := string(updatedCodexBytes)
 	require.Contains(t, updatedCodex, `# User codex settings`)
 	require.Contains(t, updatedCodex, `[mcp_servers.github]`)
+	require.Contains(t, updatedCodex, `env_vars = ["ORCHESTRA_OBSERVER"]`)
 	require.Contains(t, updatedCodex, `[projects."/Users/test/repo"]`)
 	require.NotContains(t, updatedCodex, "stale-token")
 	require.NotContains(t, updatedCodex, `[mcp_servers.orchestra.env]`)
@@ -216,6 +217,53 @@ trust_level = "trusted"
 	for _, entry := range afterUninstall {
 		require.False(t, entry.Configured, entry.Target)
 	}
+}
+
+func TestInstallCodexMCPConfig_PreservesExistingForwardedEnvironmentVariables(t *testing.T) {
+	temporaryHome := t.TempDir()
+	codexDirectory := filepath.Join(temporaryHome, ".codex")
+	require.NoError(t, os.MkdirAll(codexDirectory, 0o755))
+	codexPath := filepath.Join(codexDirectory, "config.toml")
+	require.NoError(t, os.WriteFile(codexPath, []byte(`[mcp_servers.orchestra]
+command = "orchestra"
+args = ["mcp"]
+env_vars = ["XDG_DATA_HOME", "ORCHESTRA_CONFIG"]
+`), 0o600))
+
+	lookupEnvironment := func(name string) (string, bool) {
+		if name == "HOME" {
+			return temporaryHome, true
+		}
+		return "", false
+	}
+	lookPathNone := func(string) (string, error) {
+		return "", errors.New("not on path")
+	}
+
+	binaryPath := filepath.Join(temporaryHome, "bin", "orchestra")
+	installed, err := localstate.InstallHarnessMCPConfigs(localstate.MCPInstallOptions{
+		Targets:           []string{"codex"},
+		BinaryPath:        binaryPath,
+		LookupEnvironment: lookupEnvironment,
+		LookPath:          lookPathNone,
+	})
+	require.NoError(t, err)
+	require.Len(t, installed, 1)
+	assert.Equal(t, "configured", installed[0].Action)
+
+	updatedBytes, err := os.ReadFile(codexPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(updatedBytes), `env_vars = ["XDG_DATA_HOME", "ORCHESTRA_CONFIG", "ORCHESTRA_OBSERVER"]`)
+
+	reinstalled, err := localstate.InstallHarnessMCPConfigs(localstate.MCPInstallOptions{
+		Targets:           []string{"codex"},
+		BinaryPath:        binaryPath,
+		LookupEnvironment: lookupEnvironment,
+		LookPath:          lookPathNone,
+	})
+	require.NoError(t, err)
+	require.Len(t, reinstalled, 1)
+	assert.Equal(t, "unchanged", reinstalled[0].Action)
 }
 
 func TestResolveConnectionFilePath_XDGAndDisabledPaths(t *testing.T) {

@@ -732,6 +732,7 @@ func subcommandSpecifications(subcommand string) []flagSpecification {
 			{targetFlag: "client-id", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_CLIENT_ID"}},
 			{targetFlag: "name", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_MAIL_NAME", "ORCHESTRA_AGENT_NAME"}},
 			{targetFlag: "host", kind: valueKindString, environmentVariables: []string{"ORCHESTRA_MAIL_HOST"}},
+			{targetFlag: "observer", kind: valueKindBool, environmentVariables: []string{"ORCHESTRA_OBSERVER"}},
 			{targetFlag: "tls-ca", kind: valueKindString, pathMode: pathExpansionStandard, environmentVariables: []string{"ORCHESTRA_TLS_CA"}},
 			{targetFlag: "tls-insecure", kind: valueKindBool, environmentVariables: []string{"ORCHESTRA_TLS_INSECURE"}},
 		}

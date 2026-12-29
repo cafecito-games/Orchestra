@@ -277,10 +277,12 @@ func (service *Service) GetThreadEvents(
 		response.Cursor = nextCursor
 		response.HasMore = hasMore
 
-		if attachment, attached := state.ActiveAttachmentForThread(input.ThreadID); attached &&
-			caller.ClientID != "" && attachment.ClientID == caller.ClientID && lastScannedSequence > attachment.AcknowledgedSeq {
-			acknowledgeSeq = lastScannedSequence
-			shouldAcknowledge = true
+		if !caller.Observer {
+			if attachment, attached := state.ActiveAttachmentForThread(input.ThreadID); attached &&
+				caller.ClientID != "" && attachment.ClientID == caller.ClientID && lastScannedSequence > attachment.AcknowledgedSeq {
+				acknowledgeSeq = lastScannedSequence
+				shouldAcknowledge = true
+			}
 		}
 		return nil
 	})
@@ -288,7 +290,7 @@ func (service *Service) GetThreadEvents(
 		return ThreadEventsResponse{}, err
 	}
 
-	if shouldAcknowledge {
+	if shouldAcknowledge && !caller.Observer {
 		_, _ = service.store.Mutate(func(state *store.State, mutation *store.Mutation) error {
 			attachment, attached := state.ActiveAttachmentForThread(input.ThreadID)
 			if attached && attachment.ClientID == caller.ClientID && acknowledgeSeq > attachment.AcknowledgedSeq {

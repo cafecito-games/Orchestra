@@ -98,6 +98,9 @@ func (cache *sessionStatusCache) refresh(fetch func() (*protocol.SessionStatus, 
 // sessionStatusSnapshot must stay free of side effects on the agent: it never
 // opens the hub connection gate, records a hint, or claims a conversation.
 func (bridge *Bridge) sessionStatusSnapshot(operationContext context.Context) SessionStatusSnapshot {
+	if bridge.configuration.Observer {
+		return SessionStatusSnapshot{}
+	}
 	connection := bridge.currentConnection()
 	if connection == nil {
 		return bridge.disconnectedStatusSnapshot()

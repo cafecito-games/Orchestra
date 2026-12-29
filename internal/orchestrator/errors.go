@@ -109,6 +109,7 @@ type CallerIdentity struct {
 	OperatorID    string
 	ClientID      string
 	SessionID     string
+	Observer      bool
 	RunID         string
 	TaskID        string
 	ThreadID      string
