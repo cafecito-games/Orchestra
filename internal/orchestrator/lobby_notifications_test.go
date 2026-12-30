@@ -827,6 +827,16 @@ func TestLobbyNotifications_OfflineCatchUpOnReconnectAndIdentify(t *testing.T) {
 		_, err = service.ReadRoom(alphaCaller, ReadRoomInput{ThreadID: protocol.LobbyThreadID})
 		require.NoError(t, err)
 		alphaReconnect.close()
+		require.Eventually(t, func() bool {
+			offline := false
+			_ = openedStore.Read(func(state *store.State) error {
+				if mailbox, ok := state.Mailboxes[alphaReconnect.mailbox.ID]; ok {
+					offline = mailbox.Status == "offline"
+				}
+				return nil
+			})
+			return offline
+		}, 2*time.Second, 10*time.Millisecond)
 
 		alphaCleanReconnect := connectTestLobbySession(t, server, "lobby-notify-secret", "client-alpha", "sess-alpha-3", &protocol.ClientMailRegistration{
 			RequestedName: "alpha",
@@ -834,6 +844,7 @@ func TestLobbyNotifications_OfflineCatchUpOnReconnectAndIdentify(t *testing.T) {
 			Repository:    "orchestra",
 			PushCapable:   true,
 		})
+		assert.Equal(t, alphaFirst.mailbox.ID, alphaCleanReconnect.mailbox.ID)
 		assert.Empty(t, alphaCleanReconnect.drainDoorbells(100*time.Millisecond))
 
 		// 4. Fresh session connects unnamed (no unread mentions on register), then identifies via mail.identify

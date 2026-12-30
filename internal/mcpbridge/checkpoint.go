@@ -211,6 +211,18 @@ func (bridge *Bridge) evaluateCheckpointHook(
 		return "", false
 	}
 
+	if !bridge.acquireIdentifySlot(checkpointContext) {
+		return "", false
+	}
+	identifySlotHeld := true
+	releaseSlot := func() {
+		if identifySlotHeld {
+			identifySlotHeld = false
+			bridge.releaseIdentifySlot()
+		}
+	}
+	defer releaseSlot()
+
 	bridge.mailMutex.Lock()
 	if isAllowedLocked != nil && !isAllowedLocked() {
 		bridge.mailMutex.Unlock()
@@ -221,7 +233,7 @@ func (bridge *Bridge) evaluateCheckpointHook(
 		registrationSnapshot := bridge.mailRegistration
 		bridge.mailMutex.Unlock()
 		if rebindNeeded {
-			_ = bridge.identifyMailboxWithRegistration(checkpointContext, registrationSnapshot)
+			_ = bridge.identifyMailboxWithRegistrationLocked(checkpointContext, registrationSnapshot)
 		}
 		return "", false
 	}
@@ -231,7 +243,7 @@ func (bridge *Bridge) evaluateCheckpointHook(
 	bridge.mailMutex.Unlock()
 
 	if needIdentify {
-		identified := bridge.identifyMailboxWithRegistration(checkpointContext, registrationWithHook)
+		identified := bridge.identifyMailboxWithRegistrationLocked(checkpointContext, registrationWithHook)
 		var retractRegistration *protocol.ClientMailRegistration
 		bridge.mailMutex.Lock()
 		if isAllowedLocked != nil && !isAllowedLocked() {
@@ -242,6 +254,7 @@ func (bridge *Bridge) evaluateCheckpointHook(
 			bridge.mailRegistration.CheckpointHook = true
 		}
 		bridge.mailMutex.Unlock()
+		releaseSlot()
 		if retractRegistration != nil {
 			if onRetract != nil {
 				onRetract(*retractRegistration)
@@ -251,6 +264,8 @@ func (bridge *Bridge) evaluateCheckpointHook(
 		if checkpointContext.Err() != nil || operationContext.Err() != nil {
 			return "", false
 		}
+	} else {
+		releaseSlot()
 	}
 
 	bridge.mailMutex.Lock()

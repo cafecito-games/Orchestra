@@ -262,6 +262,8 @@ type Bridge struct {
 	connection        *websocket.Conn
 	connected         chan struct{}
 	sessionSuperseded atomic.Bool
+	identifySlotOnce  sync.Once
+	identifySlot      chan struct{}
 	activeEndpoint    string
 	activeToken       string
 	activeHTTPClient  *http.Client
@@ -1389,12 +1391,54 @@ func (bridge *Bridge) snapshotMailRegistration() (protocol.ClientMailRegistratio
 	return bridge.mailRegistration, bridge.mailIdentified
 }
 
+func (bridge *Bridge) acquireIdentifySlot(operationContext context.Context) bool {
+	if operationContext != nil && operationContext.Err() != nil {
+		return false
+	}
+	bridge.identifySlotOnce.Do(func() {
+		bridge.identifySlot = make(chan struct{}, 1)
+	})
+	if operationContext == nil {
+		bridge.identifySlot <- struct{}{}
+		return true
+	}
+	select {
+	case bridge.identifySlot <- struct{}{}:
+		if operationContext.Err() != nil {
+			<-bridge.identifySlot
+			return false
+		}
+		return true
+	case <-operationContext.Done():
+		return false
+	}
+}
+
+func (bridge *Bridge) releaseIdentifySlot() {
+	<-bridge.identifySlot
+}
+
 func (bridge *Bridge) identifyMailbox(operationContext context.Context) bool {
+	if bridge.configuration.Observer || !bridge.acquireIdentifySlot(operationContext) {
+		return false
+	}
+	defer bridge.releaseIdentifySlot()
 	registration, _ := bridge.snapshotMailRegistration()
-	return bridge.identifyMailboxWithRegistration(operationContext, registration)
+	return bridge.identifyMailboxWithRegistrationLocked(operationContext, registration)
 }
 
 func (bridge *Bridge) identifyMailboxWithRegistration(
+	operationContext context.Context,
+	registration protocol.ClientMailRegistration,
+) bool {
+	if bridge.configuration.Observer || !bridge.acquireIdentifySlot(operationContext) {
+		return false
+	}
+	defer bridge.releaseIdentifySlot()
+	return bridge.identifyMailboxWithRegistrationLocked(operationContext, registration)
+}
+
+func (bridge *Bridge) identifyMailboxWithRegistrationLocked(
 	operationContext context.Context,
 	registration protocol.ClientMailRegistration,
 ) bool {
