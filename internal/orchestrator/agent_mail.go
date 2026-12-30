@@ -248,20 +248,9 @@ func (service *Service) logMalformedRegistrationFieldOnce(clientID string, sessi
 	if subject == "" {
 		subject = strings.TrimSpace(sessionID)
 	}
-	key := subject + "\x00" + field
-	service.malformedRegistrationMutex.Lock()
-	if service.malformedRegistrationSeen == nil {
-		service.malformedRegistrationSeen = map[string]struct{}{}
-	}
-	if _, seen := service.malformedRegistrationSeen[key]; seen {
-		service.malformedRegistrationMutex.Unlock()
+	if !service.isFirstRegistrationWarning(subject + "\x00" + field) {
 		return
 	}
-	if len(service.malformedRegistrationSeen) >= 1024 {
-		clear(service.malformedRegistrationSeen)
-	}
-	service.malformedRegistrationSeen[key] = struct{}{}
-	service.malformedRegistrationMutex.Unlock()
 
 	service.logger.Warn(
 		"mail",
@@ -270,6 +259,39 @@ func (service *Service) logMalformedRegistrationFieldOnce(clientID string, sessi
 		activitylog.String("session", sessionID),
 		activitylog.String("field", field),
 	)
+}
+
+// logRefusedRegistrationOnce warns once per session and reason, because a
+// refused bridge keeps retrying every few seconds.
+func (service *Service) logRefusedRegistrationOnce(session *orchestratorClientSession, reason string) {
+	if !service.isFirstRegistrationWarning("refused\x00" + session.sessionID + "\x00" + reason) {
+		return
+	}
+	service.logger.Warn(
+		"client",
+		"registration refused",
+		activitylog.String("client", session.currentClientID()),
+		activitylog.String("session", session.sessionID),
+		activitylog.String("principal", session.owner.principalID),
+		activitylog.String("node", session.owner.verifiedNode),
+		activitylog.String("reason", reason),
+	)
+}
+
+func (service *Service) isFirstRegistrationWarning(key string) bool {
+	service.registrationWarningMutex.Lock()
+	defer service.registrationWarningMutex.Unlock()
+	if _, seen := service.registrationWarningSeen[key]; seen {
+		return false
+	}
+	if service.registrationWarningSeen == nil {
+		service.registrationWarningSeen = map[string]struct{}{}
+	}
+	if len(service.registrationWarningSeen) >= 1024 {
+		clear(service.registrationWarningSeen)
+	}
+	service.registrationWarningSeen[key] = struct{}{}
+	return true
 }
 
 func (service *Service) DisconnectClientMailbox(sessionID string) {

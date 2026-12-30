@@ -11,6 +11,8 @@ const (
 	StatusStateConnecting = "connecting"
 	StatusStateOnline     = "online"
 	StatusStateOffline    = "offline"
+	// StatusStateRejected means the hub answered but refused this session.
+	StatusStateRejected = "rejected, restart session"
 
 	statusLineSeparator       = " · "
 	statusLineMaxCount        = 99
