@@ -262,11 +262,14 @@ type Bridge struct {
 	connection        *websocket.Conn
 	connected         chan struct{}
 	sessionSuperseded atomic.Bool
-	identifySlotOnce  sync.Once
-	identifySlot      chan struct{}
-	activeEndpoint    string
-	activeToken       string
-	activeHTTPClient  *http.Client
+	// registrationRejected holds the outcome of the latest connection attempt.
+	// The bridge keeps retrying, because a hub upgrade can lift the rejection.
+	registrationRejected atomic.Bool
+	identifySlotOnce     sync.Once
+	identifySlot         chan struct{}
+	activeEndpoint       string
+	activeToken          string
+	activeHTTPClient     *http.Client
 
 	connectGateMutex  sync.Mutex
 	connectGateReady  chan struct{}
@@ -374,6 +377,7 @@ func (bridge *Bridge) Run(operationContext context.Context, input io.Reader, out
 	defer cancelBridge()
 
 	bridge.sessionSuperseded.Store(false)
+	bridge.registrationRejected.Store(false)
 	connectGateReady := bridge.resetConnectGate()
 	defer bridge.stopCodexConnectTimer()
 	bridge.antigravityHook.reset()
@@ -1083,6 +1087,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 		_ = httpResponse.Body.Close()
 	}
 	if err != nil {
+		bridge.registrationRejected.Store(false)
 		return false
 	}
 	connection.SetReadLimit(16 * 1024 * 1024)
@@ -1136,6 +1141,7 @@ func (bridge *Bridge) runSingleWebSocketSession(operationContext context.Context
 	welcomeContext, cancelWelcome := context.WithTimeout(operationContext, 10*time.Second)
 	_, welcomePayload, readErr := connection.Read(welcomeContext)
 	cancelWelcome()
+	bridge.registrationRejected.Store(isSessionOwnerMismatchWebSocketError(readErr))
 	if readErr != nil {
 		if isSessionSupersededWebSocketError(readErr) {
 			bridge.markSessionSuperseded()

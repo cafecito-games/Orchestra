@@ -245,7 +245,8 @@ const (
 	ServerCapabilityObserver         = "client.observer"
 	ServerCapabilitySessionIdentity  = "mail.session_identity"
 
-	WebSocketCloseReasonSessionSuperseded = "mailbox reclaimed by resumed session"
+	WebSocketCloseReasonSessionSuperseded    = "mailbox reclaimed by resumed session"
+	WebSocketCloseReasonSessionOwnerMismatch = "session belongs to another principal"
 )
 
 // Orchestrator-client WebSocket messages exchanged between `orchestra mcp` and `/orchestrator-client`.

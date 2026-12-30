@@ -156,6 +156,26 @@ func canReclaimMailbox(existing protocol.AgentMailbox, owner mailboxOwner) bool 
 	return !owner.fullAuthority && equalAccessGrantScopes(existing.OwnerScope, owner.scope)
 }
 
+// canAdoptOwnerlessSessionMailbox lets a bridge that outlived a hub upgrade
+// return to the mailbox it registered before the hub recorded owners. Mailbox
+// listings expose session and client IDs, so a match on those proves nothing by
+// itself: the Tailscale-verified node must also be the mailbox's own host.
+func canAdoptOwnerlessSessionMailbox(candidate protocol.AgentMailbox, clientID string, owner mailboxOwner) bool {
+	if mailboxHasRecordedOwner(candidate) || isActiveMailboxStatus(candidate.Status) ||
+		clientID == "" || candidate.ClientID != clientID {
+		return false
+	}
+	if !owner.authenticated || !owner.fullAuthority || owner.grantID != "" || owner.scope != nil || owner.verifiedNode == "" {
+		return false
+	}
+	switch owner.principalKind {
+	case protocol.PrincipalKindTailscaleUser, protocol.PrincipalKindTailscaleTag, protocol.PrincipalKindTailscaleNode:
+		return candidate.Host == protocol.NormalizeHostnameSlug(owner.verifiedNode)
+	default:
+		return false
+	}
+}
+
 func canMatchMailboxBySessionID(
 	candidate protocol.AgentMailbox,
 	sessionID string,
@@ -167,6 +187,9 @@ func canMatchMailboxBySessionID(
 		return false
 	}
 	if canReclaimMailbox(candidate, owner) {
+		return true
+	}
+	if isRegistration && canAdoptOwnerlessSessionMailbox(candidate, clientID, owner) {
 		return true
 	}
 	// Allow direct in-process unit-test tool lookups (where neither the fixture
@@ -208,7 +231,7 @@ func (service *Service) authorizeAndRegisterClientSession(session *orchestratorC
 				continue
 			}
 			if !canMatchMailboxBySessionID(candidate, session.sessionID, clientID, session.owner, true) {
-				rejectionReason = "session belongs to another principal"
+				rejectionReason = protocol.WebSocketCloseReasonSessionOwnerMismatch
 				return nil
 			}
 		}
@@ -229,7 +252,7 @@ func (service *Service) authorizeAndRegisterClientSession(session *orchestratorC
 		}
 		if !sameMailboxSessionOwner(previous.owner, session.owner) {
 			service.clientsMutex.Unlock()
-			return false, "session belongs to another principal"
+			return false, protocol.WebSocketCloseReasonSessionOwnerMismatch
 		}
 		previous.markSuperseded()
 		previous.cancel()

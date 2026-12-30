@@ -193,8 +193,8 @@ type Service struct {
 	mailSubscriberMutex    sync.Mutex
 	mailSubscribers        map[int64]chan protocol.MailMessage
 
-	malformedRegistrationMutex sync.Mutex
-	malformedRegistrationSeen  map[string]struct{}
+	registrationWarningMutex sync.Mutex
+	registrationWarningSeen  map[string]struct{}
 
 	supersededSessionsMutex sync.RWMutex
 	supersededSessions      map[string]struct{}
@@ -325,7 +325,7 @@ func NewService(options ServiceOptions) (*Service, error) {
 		clients:                    map[string]*orchestratorClientSession{},
 		replayWindows:              map[string]*replayWindow{},
 		mailSubscribers:            map[int64]chan protocol.MailMessage{},
-		malformedRegistrationSeen:  map[string]struct{}{},
+		registrationWarningSeen:    map[string]struct{}{},
 		supersededSessions:         map[string]struct{}{},
 		cursorSigningKey:           cursorSigningKey,
 	}
@@ -795,6 +795,7 @@ func (service *Service) serveOrchestratorClientConnection(requestContext context
 
 	if authorized, rejectionReason := service.authorizeAndRegisterClientSession(session); !authorized {
 		cancelSession()
+		service.logRefusedRegistrationOnce(session, rejectionReason)
 		_ = connection.Close(websocket.StatusPolicyViolation, rejectionReason)
 		return
 	}

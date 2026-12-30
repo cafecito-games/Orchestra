@@ -161,10 +161,14 @@ func (bridge *Bridge) disconnectedStatusSnapshot() SessionStatusSnapshot {
 	startedAt := bridge.statusCache.startedAt
 	status := bridge.statusCache.status
 	bridge.statusCache.mutex.Unlock()
-	if !everConnected && time.Since(startedAt) < sessionStatusStartupGrace {
+	isRejected := bridge.registrationRejected.Load()
+	if !isRejected && !everConnected && time.Since(startedAt) < sessionStatusStartupGrace {
 		return SessionStatusSnapshot{State: StatusStateConnecting}
 	}
 	snapshot := SessionStatusSnapshot{State: StatusStateOffline}
+	if isRejected {
+		snapshot.State = StatusStateRejected
+	}
 	if mailbox := bridge.Mailbox(); mailbox != nil {
 		snapshot.Handle = mailbox.Handle
 		if status != nil && status.MailboxID == mailbox.ID {

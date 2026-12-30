@@ -33,6 +33,8 @@ func TestSessionStatusSnapshot_Text(t *testing.T) {
 		{name: "connecting", snapshot: SessionStatusSnapshot{State: StatusStateConnecting}, expected: "♪ orchestra connecting"},
 		{name: "offline before identity", snapshot: SessionStatusSnapshot{State: StatusStateOffline}, expected: "♪ orchestra offline"},
 		{name: "offline hides counts", snapshot: SessionStatusSnapshot{State: StatusStateOffline, Handle: "valentin", UnreadMail: new(3)}, expected: "♪ valentin · offline"},
+		{name: "rejected", snapshot: SessionStatusSnapshot{State: StatusStateRejected, Handle: "valentin", UnreadMail: new(3)}, expected: "♪ valentin · rejected, restart session"},
+		{name: "rejected before identity", snapshot: SessionStatusSnapshot{State: StatusStateRejected}, expected: "♪ orchestra rejected, restart session"},
 		{name: "unknown counts", snapshot: SessionStatusSnapshot{State: StatusStateOnline, Handle: "valentin"}, expected: "♪ valentin · online"},
 		{name: "zero counts", snapshot: SessionStatusSnapshot{State: StatusStateOnline, Handle: "valentin", UnreadMail: new(0), LobbyMention: new(0), LobbyUnread: new(0)}, expected: "♪ valentin · online"},
 		{name: "all counts", snapshot: SessionStatusSnapshot{State: StatusStateOnline, Handle: "valentin", UnreadMail: new(2), LobbyMention: new(1), LobbyUnread: new(99)}, expected: "♪ valentin · online · ✉ 2 · @ 1 · lobby 99"},
@@ -273,6 +275,54 @@ func TestSessionStatus_OlderHubThenSlowHubThenOffline(t *testing.T) {
 		time.AfterFunc(50*time.Millisecond, func() { _ = second.CloseNow() })
 		assert.Equal(t, "♪ valentin · offline", harness.statusText(t))
 		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · offline" }, 5*time.Second, 20*time.Millisecond)
+	})
+}
+
+func TestSessionStatus_RejectedUntilAcceptedOrUnreachable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			hubRejects = iota
+			hubAccepts
+			hubFails
+		)
+		var behavior atomic.Int32
+		connections := make(chan *websocket.Conn, 1)
+		hub := httptest.NewTestServer(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			current := behavior.Load()
+			if current == hubFails {
+				writer.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			connection, err := websocket.Accept(writer, request, nil)
+			if err != nil {
+				return
+			}
+			if _, _, err = connection.Read(request.Context()); err != nil {
+				return
+			}
+			if current == hubRejects {
+				_ = connection.Close(websocket.StatusPolicyViolation, protocol.WebSocketCloseReasonSessionOwnerMismatch)
+				return
+			}
+			encoded, _ := json.Marshal(protocol.OrchestratorServerMessage{Type: "welcome", Mailbox: &protocol.AgentMailbox{ID: "mbox-1", Handle: "valentin"}})
+			_ = connection.Write(request.Context(), websocket.MessageText, encoded)
+			connections <- connection
+			_, _, _ = connection.Read(request.Context())
+		}))
+
+		harness := startBridgeHarness(t, Configuration{Endpoint: hub.URL, HTTPClient: hub.Client(), ClientID: "claude", Workspace: t.TempDir(), ProcessID: 114}, nil)
+		harness.initialize(t, "claude-code")
+		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ orchestra rejected, restart session" }, 5*time.Second, 20*time.Millisecond)
+
+		behavior.Store(hubAccepts)
+		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · online" }, 10*time.Second, 20*time.Millisecond, "the bridge must keep retrying after a rejection")
+
+		behavior.Store(hubRejects)
+		_ = (<-connections).CloseNow()
+		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · rejected, restart session" }, 10*time.Second, 20*time.Millisecond)
+
+		behavior.Store(hubFails)
+		require.Eventually(t, func() bool { return harness.statusText(t) == "♪ valentin · offline" }, 10*time.Second, 20*time.Millisecond)
 	})
 }
 

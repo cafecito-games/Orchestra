@@ -15,9 +15,17 @@ import (
 var errBridgeSessionSuperseded = errors.New("bridge session was superseded by a resumed connection")
 
 func isSessionSupersededWebSocketError(err error) bool {
+	return isPolicyViolationWebSocketError(err, protocol.WebSocketCloseReasonSessionSuperseded)
+}
+
+func isSessionOwnerMismatchWebSocketError(err error) bool {
+	return isPolicyViolationWebSocketError(err, protocol.WebSocketCloseReasonSessionOwnerMismatch)
+}
+
+func isPolicyViolationWebSocketError(err error, reason string) bool {
 	return err != nil &&
 		websocket.CloseStatus(err) == websocket.StatusPolicyViolation &&
-		strings.Contains(err.Error(), protocol.WebSocketCloseReasonSessionSuperseded)
+		strings.Contains(err.Error(), reason)
 }
 
 func (bridge *Bridge) markSessionSuperseded() {
