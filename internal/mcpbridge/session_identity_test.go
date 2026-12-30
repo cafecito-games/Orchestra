@@ -686,3 +686,133 @@ func TestSessionIdentity_OlderHubWithoutCapabilityDoesNotSpinMailIdentify(t *tes
 		require.FailNow(t, "bridge did not reconnect after connection close")
 	}
 }
+
+func TestSessionIdentity_CheckpointDuringWelcomeDoesNotClobberCheckpointHook(t *testing.T) {
+	service, upstreamServer := startSessionIdentityTestHub(t)
+
+	registerReceived := make(chan struct{}, 1)
+	releaseWelcome := make(chan struct{})
+	proxyServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/orchestrator-client" {
+			service.Handler().ServeHTTP(writer, request)
+			return
+		}
+		downstream, acceptErr := websocket.Accept(writer, request, nil)
+		if acceptErr != nil {
+			return
+		}
+		defer downstream.CloseNow()
+
+		upstreamURL := "ws" + upstreamServer.URL[len("http"):] + "/orchestrator-client"
+		upstream, upstreamResponse, dialErr := websocket.Dial(request.Context(), upstreamURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{request.Header.Get("Authorization")}},
+		})
+		if upstreamResponse != nil && upstreamResponse.Body != nil {
+			_ = upstreamResponse.Body.Close()
+		}
+		if dialErr != nil {
+			return
+		}
+		defer upstream.CloseNow()
+
+		messageType, registerPayload, readErr := downstream.Read(request.Context())
+		if readErr != nil {
+			return
+		}
+		if upstream.Write(request.Context(), messageType, registerPayload) != nil {
+			return
+		}
+		select {
+		case registerReceived <- struct{}{}:
+		default:
+		}
+
+		welcomeType, welcomePayload, welcomeErr := upstream.Read(request.Context())
+		if welcomeErr != nil {
+			return
+		}
+		select {
+		case <-releaseWelcome:
+		case <-request.Context().Done():
+			return
+		}
+		if downstream.Write(request.Context(), welcomeType, welcomePayload) != nil {
+			return
+		}
+
+		done := make(chan struct{}, 2)
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for {
+				kind, frame, err := downstream.Read(request.Context())
+				if err != nil || upstream.Write(request.Context(), kind, frame) != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for {
+				kind, frame, err := upstream.Read(request.Context())
+				if err != nil || downstream.Write(request.Context(), kind, frame) != nil {
+					return
+				}
+			}
+		}()
+		<-done
+	}))
+	t.Cleanup(proxyServer.Close)
+
+	configuration := parseProvisionalTestConfiguration(t, proxyServer.URL, t.TempDir())
+	bridgeHarnessInstance := startBridgeHarness(t, configuration, nil)
+	bridgeHarnessInstance.initialize(t, "opencode")
+
+	select {
+	case <-registerReceived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "bridge did not send initial register")
+	}
+
+	type checkpointCallOutcome struct {
+		response map[string]any
+		err      error
+	}
+	checkpointDone := make(chan checkpointCallOutcome, 1)
+	go func() {
+		response, callErr := bridgeHarnessInstance.callRPCNoAssert("tools/call", map[string]any{
+			"name":      "inbox_checkpoint",
+			"arguments": map[string]any{"client": "opencode", "event": "session.context", "sessionId": "ses_opencode_welcome_race"},
+			"_meta":     map[string]any{"ai.opencode/sessionID": "ses_opencode_welcome_race"},
+		})
+		checkpointDone <- checkpointCallOutcome{response: response, err: callErr}
+	}()
+
+	// Wait until inbox_checkpoint has latched the OpenCode session ID while welcome is still held.
+	require.Eventually(t, func() bool {
+		return protocol.IsHarnessSessionClientID(bridgeHarnessInstance.bridge.currentClientID())
+	}, 2*time.Second, 5*time.Millisecond)
+	close(releaseWelcome)
+
+	select {
+	case outcome := <-checkpointDone:
+		require.NoError(t, outcome.err)
+		require.Nil(t, outcome.response["error"])
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "inbox_checkpoint did not finish")
+	}
+
+	// Verify both CheckpointHook=true and the rebound harness client ID persist on the hub
+	// and are never overwritten back to CheckpointHook=false by post-welcome identifyMailbox.
+	require.Eventually(t, func() bool {
+		listed, err := service.ListMailboxes(orchestrator.ListMailboxesInput{OnlineOnly: true})
+		return err == nil &&
+			len(listed.Mailboxes) == 1 &&
+			listed.Mailboxes[0].CheckpointHook &&
+			protocol.IsHarnessSessionClientID(listed.Mailboxes[0].ClientID)
+	}, 2*time.Second, 10*time.Millisecond)
+
+	require.Never(t, func() bool {
+		listed, err := service.ListMailboxes(orchestrator.ListMailboxesInput{OnlineOnly: true})
+		return err != nil || len(listed.Mailboxes) != 1 || !listed.Mailboxes[0].CheckpointHook
+	}, 150*time.Millisecond, 15*time.Millisecond)
+}

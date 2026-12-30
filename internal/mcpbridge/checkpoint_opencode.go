@@ -283,6 +283,13 @@ func (bridge *Bridge) clearOpenCodeCheckpointHook() {
 	if !bridge.isConnected() {
 		return
 	}
+	clearContext, cancel := context.WithTimeout(context.Background(), checkpointWriteTimeout)
+	defer cancel()
+	if !bridge.acquireIdentifySlot(clearContext) {
+		return
+	}
+	defer bridge.releaseIdentifySlot()
+
 	bridge.mailMutex.Lock()
 	if bridge.mailRegistration.CheckpointHook {
 		bridge.mailMutex.Unlock()
@@ -292,7 +299,5 @@ func (bridge *Bridge) clearOpenCodeCheckpointHook() {
 	registration.CheckpointHook = false
 	bridge.mailMutex.Unlock()
 
-	clearContext, cancel := context.WithTimeout(context.Background(), checkpointWriteTimeout)
-	defer cancel()
-	bridge.identifyMailboxWithRegistration(clearContext, registration)
+	bridge.identifyMailboxWithRegistrationLocked(clearContext, registration)
 }
